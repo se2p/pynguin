@@ -3,17 +3,20 @@
 # SPDX-License-Identifier: MIT
 """Parses LLM-generated STF files into Pynguin Statements."""
 
+import ast
 import re
 from pathlib import Path
 from typing import Any
 
 from pynguin.analyses.typesystem import AnyType
 from pynguin.testcase.statement import (
+    ASTAssignStatement,
     BooleanPrimitiveStatement,
     DictStatement,
     FloatPrimitiveStatement,
     IntPrimitiveStatement,
     ListStatement,
+    NoneStatement,
     Statement,
     StringPrimitiveStatement,
 )
@@ -21,6 +24,8 @@ from pynguin.testcase.statement import (
 
 class STFParseError(Exception):
     """Exception raised for STF format errors."""
+
+    # TODO
 
 
 class STFTemplateParser:
@@ -65,7 +70,7 @@ class STFTemplateParser:
 
         return content[start_index + len(block_start) : end_index].strip()
 
-    def parse_execution_line(self, execution_line: str, test_case) -> Statement:
+    def parse_execution_line(self, execution_line: str, test_case) -> list[Statement]:
         """Parses the EXECUTION line into a Statement Object."""
         match = self.PRIMITIVE_REGEX.match(execution_line)
         if match:
@@ -88,7 +93,7 @@ class STFTemplateParser:
             target_var, method_name, args_str = match.groups()
             return self.handle_method_call(target_var, method_name, args_str, test_case)
 
-        raise STFParseError(f"Unbekannte STF-Syntax generiert: '{execution_line}'")
+        raise STFParseError(f"Unknown STF-Syntax generated: '{execution_line}'")
 
     def handle_primitives(self, variable_type: str, variable_name: str, test_case):
         """Maps the STF Placeholders to a Pynguin PrimitiveStatement."""
@@ -104,7 +109,7 @@ class STFTemplateParser:
             raise STFParseError(f"Unknown primitive type: '{variable_type}'")
 
         self.symbol_table[variable_name] = statement.ret_val
-        return statement
+        return [statement]
 
     def handle_constructor(self, var_name: str, class_name: str, args_str: str, test_case):
         """Instantiates Lists, Dictionaries or Object Classes."""
@@ -117,34 +122,36 @@ class STFTemplateParser:
         elif class_name == "dict":
             statement = DictStatement(test_case, AnyType(), [])
         else:
-            # TODO
-            raise NotImplementedError
+            # TODO: Implement handling for other class types
+            statement = NoneStatement(test_case)
 
         self.symbol_table[var_name] = statement.ret_val
-        return statement
+        return [statement]
 
     def handle_assignment(
         self, target_var: str, key_str: str, value_str: str, test_case
-    ) -> Statement:
+    ) -> list[Statement]:
         """Translates dictionary assignments and resolves inline lists."""
         if target_var not in self.symbol_table:
             raise STFParseError(f"Variable '{target_var}' was used before declaration!")
-        _target_ref = self.symbol_table[target_var]
+        target_ref = self.symbol_table[target_var]
 
         key_refs = self._resolve_args(key_str)
         if not key_refs:
             raise STFParseError(f"Missing key in assignment: '{key_str}'")
-        _key_ref = key_refs[0]
+        key_ref = key_refs[0]
 
         is_inline_list = value_str.strip().startswith("[") and value_str.strip().endswith("]")
+
+        statements = []
 
         if is_inline_list:
             clean_value_str = value_str.strip()[1:-1]
             inner_value_refs = self._resolve_args(clean_value_str)
 
             list_stmt = ListStatement(test_case, AnyType(), inner_value_refs)
-            _value_ref = list_stmt.ret_val
-
+            value_ref = list_stmt.ret_val
+            statements.append(list_stmt)
             # WICHTIG: list_stmt müsste eigentlich auch an den test_case angehängt werden.
             # Da parse_execution_line aktuell nur EIN Statement zurückgibt,
             # muss die Rückgabe-Architektur später auf eine Liste angepasst werden.
@@ -152,16 +159,20 @@ class STFTemplateParser:
             value_refs = self._resolve_args(value_str)
             if not value_refs:
                 raise STFParseError(f"Invalid value in assignment: '{value_str}'")
-            _value_ref = value_refs[0]
+            value_ref = value_refs[0]
 
-        raise NotImplementedError(
-            "Das ASTAssignStatement erfordert in Pynguin die Konstruktion eines "
-            "Python 'ast.Assign' Knotens."
-        )
+        ast_string = f"{target_var}[{key_str}] = TEMP_VAL"
+        ast_node = ast.parse(ast_string).body[0]
+
+        ref_dict = {target_var: target_ref, key_str: key_ref, "TEMP_VAL": value_ref}
+
+        statement = ASTAssignStatement(test_case, ast_node, ref_dict)
+        statements.append(statement)
+        return statements
 
     def handle_method_call(
         self, target_var: str, method_name: str, args_str: str, test_case
-    ) -> Statement:
+    ) -> list[Statement]:
         """Translates method calls into a Pynguin MethodStatement."""
         if target_var not in self.symbol_table:
             raise STFParseError(
@@ -171,10 +182,9 @@ class STFTemplateParser:
 
         _resolved_args = self._resolve_args(args_str)
 
-        raise NotImplementedError(
-            f"Der Methodenaufruf '{method_name}' auf '{target_var}' erfordert Zugriff auf "
-            f"Pynguins TestCluster, um die Signatur der Methode zu laden. "
-        )
+        # ToDo: Dummy until we connect it to the test cluster
+        statement = NoneStatement(test_case)
+        return [statement]
 
     def _resolve_args(self, args_str: str) -> list:
         """Creates a list of resolved references from the STF argument string."""
