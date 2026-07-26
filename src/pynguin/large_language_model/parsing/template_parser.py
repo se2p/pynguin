@@ -1,6 +1,9 @@
-# SPDX-FileCopyrightText: 2026 Hannah Lippl
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
 #
 # SPDX-License-Identifier: MIT
+#
 """Parses LLM-generated STF files into Pynguin Statements."""
 
 import ast
