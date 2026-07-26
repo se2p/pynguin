@@ -54,9 +54,9 @@ class STFTemplateParser:
             if not line:
                 continue
 
-            statement = self.parse_execution_line(line, test_case)
-            if statement:
-                statements.append(statement)
+            stmts = self.parse_execution_line(line, test_case)
+            if stmts:
+                statements.extend(stmts)
 
         return statements
 
