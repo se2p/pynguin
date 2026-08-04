@@ -8,21 +8,24 @@
 
 import ast
 import re
-from pathlib import Path
 from typing import Any
 
+from pynguin.analyses.module import TestCluster
 from pynguin.analyses.typesystem import AnyType
 from pynguin.testcase.statement import (
     ASTAssignStatement,
     BooleanPrimitiveStatement,
+    ConstructorStatement,
     DictStatement,
     FloatPrimitiveStatement,
     IntPrimitiveStatement,
     ListStatement,
+    MethodStatement,
     NoneStatement,
     Statement,
     StringPrimitiveStatement,
 )
+from pynguin.utils.generic.genericaccessibleobject import GenericConstructor, GenericMethod
 
 
 class STFParseError(Exception):
@@ -39,14 +42,13 @@ class STFTemplateParser:
     METHOD_CALL_REGEX = re.compile(r"^(\w+)\.([a-zA-Z0-9_]+)\((.*)\)$")
     ASSIGNMENT_REGEX = re.compile(r"^(\w+)\[(.*)\]\s*=\s*(.*)$")
 
-    def __init__(self):
+    def __init__(self, test_cluster: TestCluster):
         """Initializes the parser and its symbol table."""
         self.symbol_table: dict[str, Any] = {}
+        self.test_cluster = test_cluster
 
-    def parse_file(self, file_path: str, test_case) -> list[Statement]:
-        """Reads the STF file and parses the EXECUTION block into a list of Statements."""
-        content = Path(file_path).read_text(encoding="utf-8")
-
+    def parse_content(self, content: str, test_case) -> list[Statement]:
+        """Reads the STF content and parses the EXECUTION block into a list of Statements."""
         _analysis_block = self.extract_block(content, "ANALYSIS:", "EXECUTION:")
         execution_block = self.extract_block(content, "EXECUTION:", "PLACEHOLDERS:")
         _placeholder_block = self.extract_block(content, "PLACEHOLDERS:", "")
@@ -125,8 +127,22 @@ class STFTemplateParser:
         elif class_name == "dict":
             statement = DictStatement(test_case, AnyType(), [])
         else:
-            # TODO: Implement handling for other class types
-            statement = NoneStatement(test_case)
+            constructor_obj = None
+            for obj in self.test_cluster.accessible_objects_under_test:
+                if isinstance(obj, GenericConstructor) and obj.owner.name == class_name:
+                    constructor_obj = obj
+                    break
+
+            if constructor_obj:
+                kwargs = {}
+                param_names = list(constructor_obj.inferred_signature.signature.parameters.keys())
+                for i, param_name in enumerate(param_names):
+                    if i < len(resolved_args):
+                        kwargs[param_name] = resolved_args[i]
+
+                statement = ConstructorStatement(test_case, constructor_obj, kwargs)
+            else:
+                statement = NoneStatement(test_case)
 
         self.symbol_table[var_name] = statement.ret_val
         return [statement]
@@ -155,9 +171,7 @@ class STFTemplateParser:
             list_stmt = ListStatement(test_case, AnyType(), inner_value_refs)
             value_ref = list_stmt.ret_val
             statements.append(list_stmt)
-            # WICHTIG: list_stmt müsste eigentlich auch an den test_case angehängt werden.
-            # Da parse_execution_line aktuell nur EIN Statement zurückgibt,
-            # muss die Rückgabe-Architektur später auf eine Liste angepasst werden.
+
         else:
             value_refs = self._resolve_args(value_str)
             if not value_refs:
@@ -181,12 +195,26 @@ class STFTemplateParser:
             raise STFParseError(
                 f"Objekt '{target_var}' for method call '{method_name}' not in symbol table!"
             )
-        _callee_ref = self.symbol_table[target_var]
+        callee_ref = self.symbol_table[target_var]
 
-        _resolved_args = self._resolve_args(args_str)
+        resolved_args = self._resolve_args(args_str)
 
-        # ToDo: Dummy until we connect it to the test cluster
-        statement = NoneStatement(test_case)
+        method_obj = None
+        for obj in self.test_cluster.accessible_objects_under_test:
+            if isinstance(obj, GenericMethod) and obj.method_name == method_name:
+                method_obj = obj
+                break
+
+        if not method_obj:
+            raise STFParseError(f"Method '{method_name}' wasn't found in test cluster!")
+
+        kwargs = {}
+        param_names = [p for p in method_obj.inferred_signature.signature.parameters if p != "self"]
+        for i, param_name in enumerate(param_names):
+            if i < len(resolved_args):
+                kwargs[param_name] = resolved_args[i]
+
+        statement = MethodStatement(test_case, method_obj, callee_ref, kwargs)
         return [statement]
 
     def _resolve_args(self, args_str: str) -> list:
