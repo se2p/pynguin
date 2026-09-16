@@ -21,13 +21,14 @@ class TemplateGenerationPrompt(Prompt):
 
     _resource_name = "logos_template"
 
-    def __init__(
+    def __init__(  # noqa: PLR0917
         self,
         module_code: str,
         module_path: str,
         target_method: str,
         unknown_parameters: list[str],
         error_feedback: str = "",
+        templates_number: int = 1,
     ):
         """Initializes the TemplateGenerationPrompt."""
         self.module_code = module_code
@@ -35,6 +36,7 @@ class TemplateGenerationPrompt(Prompt):
         self.target_method = target_method
 
         self.unknown_parameters = ", ".join(unknown_parameters)
+        self.templates_number = templates_number
 
         self.error_feedback = (
             f"\n\nCRITICAL - PREVIOUS ATTEMPT FAILED WITH ERROR:\n{error_feedback}\n"
@@ -52,6 +54,7 @@ class TemplateGenerationPrompt(Prompt):
             "target_method",
             "unknown_parameters",
             "error_feedback",
+            "templates_number",
         ]
 
     def render_request(self) -> RenderedRequest:
@@ -62,4 +65,5 @@ class TemplateGenerationPrompt(Prompt):
             target_method=self.target_method,
             unknown_parameters=self.unknown_parameters,
             error_feedback=self.error_feedback,
+            templates_number=self.templates_number,
         )

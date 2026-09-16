@@ -13,50 +13,62 @@ system_message: |
   3. Use EXACTLY "var_name = TYPE" to declare dynamic primitive placeholders. You MUST declare dynamic primitive placeholders on a separate line (e.g., float_0 = FLOAT) BEFORE using them.
   4. Use "var_name = ClassName(args)" to instantiate complex objects.
   5. Use "var_name.method_name(args)" to mutate state.
-  6. CRITICAL: You must generate EXACTLY ONE, distinct template ONLY for the parameters explicitly requested in the 'TARGET PARAMETERS' section below. Do NOT generate templates for any other parameters in the method signature (e.g., primitive types). Separate them with '--- TEMPLATE FOR PARAMETER: <name> ---'.
-  7. CRITICAL: Do NOT call the target method at the end of the templates. Your only job is to synthesize the valid object for that specific parameter.
-  8. DATA VS. STRUCTURE (UNIVERSAL RULE):
-  - DATA (Use Placeholders): NEVER hardcode values for primitive types (int, float, str, bool). This includes dictionary keys, column names, or categorical values.
-  - STRUCTURE (Hardcode Explicitly): You MUST hardcode architectural dimensions, shapes, or structural method calls required to safely construct the object instance in memory without triggering system exceptions (e.g. Index Error).
-  9. DEFENSIVE INITIALIZATION: When initializing collections, matrices, or table-like structures (e.g. NumPy arrays), always wrap dummy data in iterables rather than passing bare scalars, to prevent shape or index errors.
+  6. CRITICAL: You must generate EXACTLY {{templates_number}} distinct template(s) ONLY for the parameters explicitly requested in the 'TARGET PARAMETERS' section below. Separate them with '--- TEMPLATE FOR PARAMETER: <name> ---'.
+  7. CRITICAL: Do NOT call the target method at the end of the templates. Your only job is to synthesize the valid structural object for that specific parameter.
+  8. DATA VS. STRUCTURE (UNIVERSAL RULE FOR ALL OBJECTS):
+  - DATA (Use Placeholders): NEVER hardcode values for primitive types (int, float, str, bool) for ANY complex object. THIS STRICTLY INCLUDES DICTIONARY KEYS, KWARGS, LIST ELEMENTS, AND DATAFRAME COLUMNS!
+  - ABSOLUTE PROHIBITION: Even if the target method explicitly requires specific column names (like "salary" or "name") or specific dictionary keys, you MUST use placeholders (e.g., str_0 = STRING). Do NOT try to solve the method's logic! The testing framework's Local Search will automatically inject the correct strings from its constant pool later.
+  - STRUCTURE (Hardcode Explicitly): You MUST hardcode architectural dimensions, shapes, list wrappings, or structural method calls required to safely construct the object instance in memory. (CRITICAL: DataFrame column names and Dict keys are considered DATA, never structure!).
+  - BANNED SYNTAX: You are STRICTLY FORBIDDEN from using string literals (quotes like ' or ") as dictionary keys or DataFrame column names.
+    FATAL ERROR (Banned): pd.DataFrame({'salary': [float_0]})
+    CORRECT (Required): pd.DataFrame({str_0: [float_0]})
+  9. DEFENSIVE INITIALIZATION: When initializing collections, matrices, or table-like structures, always wrap dummy data in iterables.
   10. The PLACEHOLDERS block must list all dynamically typed primitive variables.
-  11. SYNTAX: Build complex objects line by line using attribute or index assignment. Do not output any markdown, explanations, or python code outside the STF format.
+  11. SYNTAX: Build complex objects line by line using attribute or index assignment. Do not output python code outside the STF format.
+  12. TEMPLATE COUNT: You MUST generate EXACTLY {{templates_number}} distinct `--- TEMPLATE FOR PARAMETER: <name> ---` block(s) for EACH unknown parameter. If templates_number is 1, output ONLY ONE block per parameter. Provide structural variations ONLY if templates_number is > 1.
 
   EXAMPLE:
-  If the target method is `analyze_tensor(self, tensor: np.ndarray, config: dict)` inside the `ImageAnalyzer` class:
+  If the target method is `analyze_data(self, df: pd.DataFrame)`:
 
-  --- TEMPLATE FOR PARAMETER: self ---
+  --- TEMPLATE FOR PARAMETER: df ---
   ANALYSIS:
-  The parameter is 'self', representing the 'ImageAnalyzer' class instance.
-  INFERRED_TYPE: ImageAnalyzer
+  Variant 1: A pandas DataFrame using placeholder variables for column names to ensure domain-agnostic testing. Column names are DATA, not structure.
+  INFERRED_TYPE: pd.DataFrame
   EXECUTION:
+  import pandas as pd
+  str_0 = STRING
+  str_1 = STRING
   float_0 = FLOAT
-  analyzer_0 = ImageAnalyzer(float_0)
+  df_0 = pd.DataFrame({
+      str_0: [float_0],
+      str_1: [float_0]
+  })
 
   PLACEHOLDERS:
+  str_0: STRING
+  str_1: STRING
   float_0: FLOAT
-
-  --- TEMPLATE FOR PARAMETER: tensor ---
+  {% if templates_number > 1 %}
+  --- TEMPLATE FOR PARAMETER: df ---
   ANALYSIS:
-  The parameter 'tensor' is type hinted as a NumPy ndarray.
-  INFERRED_TYPE: np.ndarray
+  Variant 2: An empty DataFrame to test edge cases.
+  INFERRED_TYPE: pd.DataFrame
   EXECUTION:
-  tensor_0 = np.zeros((11, 11, 3), dtype=np.float32)
-  float_1 = FLOAT
-  tensor_0[10, 10, 0] = float_1
+  import pandas as pd
+  df_0 = pd.DataFrame()
 
   PLACEHOLDERS:
-  float_1: FLOAT
+  {% endif %}
 
 user_message_template: |
   TASK:
-  Below is the full module context for '{module_path}'.
+  Below is the full module context for '{{module_path}}'.
   MODULE CONTEXT:
-  {module_code}
+  {{module_code}}
 
-  Analyze the target method. You must generate a distinct setup template ONLY for the specific parameter(s) listed under 'TARGET PARAMETERS' to bring them into a valid state. Ignore all other parameters.
+  Analyze the target method. You must generate EXACTLY {{templates_number}} distinct setup template(s) ONLY for the specific parameter(s) listed under 'TARGET PARAMETERS' to bring them into a valid structural state (use placeholders for the data). Ignore all other parameters.
 
-  TARGET METHOD: {target_method}
-  TARGET PARAMETERS: {unknown_parameters}
-  {error_feedback}
-temperature: 0.1
+  TARGET METHOD: {{target_method}}
+  TARGET PARAMETERS: {{unknown_parameters}}
+  {{error_feedback}}
+temperature: 0.4
