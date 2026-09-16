@@ -6,128 +6,545 @@
 #
 """Assembles LLM-generated templates into valid Pynguin TestCases."""
 
-import logging
+from __future__ import annotations
 
-from pynguin.analyses.module import TestCluster
-from pynguin.large_language_model.generation.template_generator import TemplateGenerator
+import itertools
+import logging
+import re
+from typing import TYPE_CHECKING, Any
+
+import libcst as cst
+
+import pynguin.configuration as config
+from pynguin.analyses.typesystem import Instance, TupleType, is_primitive_type
+from pynguin.large_language_model.generation.type_knowledge_cache import TypeKnowledgeCache
 from pynguin.large_language_model.parsing.template_parser import STFTemplateParser
 from pynguin.large_language_model.parsing.template_validator import STFTemplateValidator
-from pynguin.testcase.defaulttestcase import DefaultTestCase
-from pynguin.testcase.statement import ConstructorStatement, FunctionStatement, MethodStatement
-from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
+from pynguin.testcase.testcase import Statement, TestCase
+from pynguin.utils.generic.genericaccessibleobject import (
+    GenericCallableAccessibleObject,
+    GenericConstructor,
+    GenericFunction,
+    GenericMethod,
+)
+from pynguin.utils.naming import get_module_alias
+
+# TC001: Move application imports into TYPE_CHECKING blocks to save memory at runtime
+if TYPE_CHECKING:
+    from pynguin.analyses.module import TestCluster
+    from pynguin.large_language_model.generation.template_generator import TemplateGenerator
+    from pynguin.testcase.execution import TestCaseExecutor
 
 _logger = logging.getLogger(__name__)
 
 
 class TestCaseAssembler:
-    """Assembles full test cases using a-priori generated STF templates."""
+    """Assembles Pynguin TestCases based on LLM generated templates."""
 
-    def __init__(self, test_cluster: TestCluster, template_manager: TemplateGenerator):
+    def __init__(
+        self,
+        test_cluster: TestCluster,
+        template_manager: TemplateGenerator,
+        executor: TestCaseExecutor,
+    ) -> None:
         """Initializes the assembler.
 
         Args:
-            test_cluster: Pynguin's memory about the module under test.
-            template_manager: The manager to fetch or generate STF templates.
+            test_cluster: The test cluster representing the module under test.
+            template_manager: The manager to fetch or generate LLM templates.
+            executor: The test case executor for validation.
         """
         self.test_cluster = test_cluster
         self.template_manager = template_manager
-        self.validator = STFTemplateValidator(test_cluster=self.test_cluster)
+        self.executor = executor
+        self.parser = STFTemplateParser(test_cluster=self.test_cluster)
+        self.validator = STFTemplateValidator(
+            test_cluster=self.test_cluster, executor=self.executor
+        )
+        self.type_cache = TypeKnowledgeCache()
 
-    def assemble_test_case(
-        self, target_callable: GenericCallableAccessibleObject, module_code: str, module_path: str
-    ) -> DefaultTestCase | None:
-        """Assembles a test case with a 3-try repair loop for validation failures."""
-        complex_params = [
-            param_name
-            for param_name in target_callable.inferred_signature.signature.parameters
-            if param_name != "self"
-        ]
+    def assemble_test_cases(
+        self,
+        target_callable: GenericCallableAccessibleObject,
+        module_code: str,
+        module_path: str,
+    ) -> list[TestCase]:
+        """Builds a list of TestCases (Cartesian product) from generated templates.
 
-        if not complex_params:
-            _logger.info(
-                "Keine komplexen Parameter für %s gefunden. Überspringe STF-Generierung.",
-                target_callable.callable.__name__,
+        Args:
+            target_callable: The method or function to generate tests for.
+            module_code: The source code of the module.
+            module_path: The file path of the module.
+
+        Returns:
+            A list of constructed and validated TestCase objects.
+        """
+        method_name = target_callable.callable.__name__
+        n_templates = getattr(config.configuration.large_language_model, "logos_n_templates", 2)
+        parameters = target_callable.inferred_signature.original_parameters
+
+        _logger.debug("============================================================")
+        _logger.debug("BUILDING TEST CASES FOR METHOD: %s", method_name)
+        _logger.debug("REQUIRED PARAMETERS: %s", list(parameters.keys()))
+        _logger.debug("============================================================")
+
+        # 1. Batch Pre-Pass
+        missing_params = self._get_missing_cache_parameters(method_name, parameters)
+        batch_templates = self._generate_batch_templates(
+            missing_params, method_name, module_code, module_path, n_templates
+        )
+
+        # 2. Process each parameter individually
+        param_options: list[list[tuple[TestCase, str, str]]] = []
+        for param_name, param_type in parameters.items():
+            options = self._process_single_parameter(
+                param_name,
+                param_type,
+                method_name,
+                module_code,
+                module_path,
+                target_callable,
+                missing_params,
+                batch_templates,
+                n_templates,
             )
-            return None
+            if not options:
+                _logger.debug("ERROR: Could not extract statements. Aborting.")
+                return []
+            param_options.append(options)
 
-        target_method_str = target_callable.callable.__name__
-        target_type = f"{target_method_str}_params"
+        # 3. Cartesian Product assembly
+        final_test_cases = self._build_cartesian_product(param_options, target_callable)
 
-        test_case = DefaultTestCase(self.test_cluster)
-        parser = STFTemplateParser(self.test_cluster)
+        _logger.debug("Successfully created %d combination(s)!", len(final_test_cases))
 
-        # --- DIE 3-FACHE REPAIR-SCHLEIFE ---
-        error_feedback = None
-        is_valid = False
+        for i, tc in enumerate(final_test_cases):
+            _logger.debug("\n---> FINISHED TEST CASE %d <---", i + 1)
+            for stmt in tc.statements():
+                _logger.debug("    %s", stmt)
 
-        for attempt in range(3):
-            if attempt > 0:
-                _logger.info("Starte Repair-Versuch %d für %s", attempt, target_method_str)
+        _logger.debug("\n============================================================\n")
+        return final_test_cases
 
-            stf_template = self.template_manager.get_or_generate_template(
-                target_type=target_type,
+    def _get_missing_cache_parameters(self, method_name: str, parameters: dict) -> list[str]:
+        """Identifies which complex parameters are not yet cached."""
+        missing_params = []
+        for param_name, param_type in parameters.items():
+            if param_type.accept(is_primitive_type):
+                continue
+            cache_key = self._build_cache_key(method_name, param_name, str(param_type))
+            if not self.type_cache.get(cache_key):
+                missing_params.append(param_name)
+        return missing_params
+
+    def _generate_batch_templates(
+        self,
+        missing_params: list[str],
+        method_name: str,
+        module_code: str,
+        module_path: str,
+        n_templates: int,
+    ) -> dict[str, list[str]]:
+        """Performs a batch LLM request to generate templates for missing parameters."""
+        batch_templates: dict[str, list[str]] = {}
+        if missing_params:
+            _logger.debug("Batch generation started for %s.", missing_params)
+            raw_batch = self.template_manager.get_or_generate_template(
                 module_code=module_code,
                 module_path=module_path,
-                target_method=target_method_str,
-                unknown_parameters=complex_params,
-                error_feedback=error_feedback,
+                target_method=method_name,
+                unknown_parameters=missing_params,
+                error_feedback="",
+                n_templates=n_templates,
+            )
+            if raw_batch:
+                fallback_param = missing_params[0] if len(missing_params) == 1 else None
+                batch_templates = self._split_stf_response(raw_batch, expected_param=fallback_param)
+                _logger.debug(
+                    "Successfully split batch parameters: %s",
+                    list(batch_templates.keys()),
+                )
+        return batch_templates
+
+    def _process_single_parameter(  # noqa: C901, PLR0917
+        self,
+        param_name: str,
+        param_type: Any,
+        method_name: str,
+        module_code: str,
+        module_path: str,
+        target_callable: GenericCallableAccessibleObject,
+        missing_params: list[str],
+        batch_templates: dict[str, list[str]],
+        n_templates: int,
+    ) -> list[tuple[TestCase, str, str]]:
+        """Processes a single parameter, utilizing cache or triggering the LLM repair loop."""
+        current_param_options = []
+        type_str = str(param_type)
+        cache_key = self._build_cache_key(method_name, param_name, type_str)
+
+        _logger.debug(
+            "-> Examining parameter: '%s' (Type: %s) | Cache-Key: '%s'",
+            param_name,
+            type_str,
+            cache_key,
+        )
+
+        if param_type.accept(is_primitive_type):
+            temp_tc = TestCase()
+            var_name = self._inject_primitive(temp_tc, param_type)
+            if var_name:
+                current_param_options.append((temp_tc, param_name, var_name))
+            _logger.debug("   Is a primitive. Skipped.")
+            return current_param_options
+
+        cached_val = self.type_cache.get(cache_key)
+
+        if cached_val:
+            _logger.debug("   Successfully found in cache!")
+            if cached_val.startswith("PRIMITIVE:"):
+                valid_templates = [cached_val]
+            else:
+                split_cached = self._split_stf_response(cached_val)
+                valid_templates = split_cached.get(param_name, split_cached.get("UNKNOWN", []))
+        else:
+            _logger.debug("   Not in cache! Fetching from batch/LLM...")
+            pre_gen_list = batch_templates.get(param_name, [])
+            if not pre_gen_list and len(missing_params) == 1 and "UNKNOWN" in batch_templates:
+                pre_gen_list = batch_templates["UNKNOWN"]
+
+            valid_templates = self._generate_and_repair_parameter(
+                param_name,
+                module_code,
+                module_path,
+                target_callable,
+                cache_key,
+                pre_gen_list,
+                n_templates,
             )
 
-            if not stf_template:
-                continue
+        if not valid_templates:
+            _logger.debug(
+                "   ERROR: No valid template generated for '%s'. Aborting test case.",
+                param_name,
+            )
+            return []
 
-            test_case.statements.clear()
-            parser = STFTemplateParser(self.test_cluster)
-            statements = parser.parse_content(stf_template, test_case)
+        for tpl in valid_templates:
+            temp_tc = TestCase()
+            if tpl.startswith("PRIMITIVE:"):
+                var_name = self._inject_primitive(temp_tc, tpl.split(":")[1])
+                if var_name:
+                    current_param_options.append((temp_tc, param_name, var_name))
+            else:
+                try:
+                    for stmt in self.parser.parse_content(tpl):
+                        temp_tc.add_statement(stmt)
 
-            if not statements:
-                error_feedback = "Parser error: Could not parse statements."
-                continue
+                    renamed_var = None
+                    for stmt in reversed(temp_tc.statements()):
+                        if stmt.bound_variable is not None:
+                            renamed_var = stmt.bound_variable
+                            break
 
-            for stmt in statements:
-                test_case.add_statement(stmt)
+                    if renamed_var:
+                        current_param_options.append((temp_tc, param_name, renamed_var))
+                    else:
+                        _logger.debug("   ERROR: No variable assignment found in %s!", param_name)
 
-            validation_result = self.validator.validate_test_case(test_case)
+                except Exception as error:  # noqa: BLE001
+                    _logger.debug("   ERROR during AST parsing for '%s': %s", param_name, error)
 
-            if validation_result.is_valid:
-                is_valid = True
-                break
-            error_feedback = str(validation_result.exception)
-            _logger.warning("Validierung fehlgeschlagen: %s", error_feedback)
+        return current_param_options
 
-        if not is_valid:
-            _logger.error("Alle 3 Repair-Versuche für %s sind fehlgeschlagen.", target_method_str)
-            return None
-
-        return self._append_target_call(test_case, target_callable, parser)
-
-    def _append_target_call(
+    def _build_cartesian_product(
         self,
-        test_case: DefaultTestCase,
+        param_options: list[list[tuple[TestCase, str, str]]],
         target_callable: GenericCallableAccessibleObject,
-        parser: STFTemplateParser,
-    ) -> DefaultTestCase | None:
-        """Helper method to construct the final statement call."""
-        kwargs = {}
-        for param_name in target_callable.inferred_signature.signature.parameters:
-            if param_name in parser.symbol_table:
-                kwargs[param_name] = parser.symbol_table[param_name]
+    ) -> list[TestCase]:
+        """Combines parameter options into a Cartesian product of valid test cases."""
+        final_test_cases = []
+        for combination in itertools.product(*param_options):
+            main_test_case = TestCase()
+            param_vars = {}
 
-        if target_callable.is_function():
-            final_stmt = FunctionStatement(test_case, target_callable, kwargs)
-        elif target_callable.is_method() or target_callable.is_classmethod():
-            callee = kwargs.pop("self", None)
-            if not callee and not target_callable.is_classmethod():
-                _logger.warning("MethodStatement erfordert 'self', aber nicht im Parser gefunden.")
-                return None
-            final_stmt = MethodStatement(test_case, target_callable, callee, kwargs)
-        elif target_callable.is_constructor():
-            final_stmt = ConstructorStatement(test_case, target_callable, kwargs)
+            # B007: Rename original_var to _original_var
+            for temp_tc, p_name, _original_var in combination:
+                start_idx = len(main_test_case.statements())
+                main_test_case.append_test_case(temp_tc)
+                renamed_var = None
+                for stmt in reversed(main_test_case.statements()[start_idx:]):
+                    if stmt.bound_variable:
+                        renamed_var = stmt.bound_variable
+                        break
+                param_vars[p_name] = renamed_var
+
+            if isinstance(target_callable, GenericMethod) and "self" not in param_vars:
+                receiver_var = main_test_case.next_var_name()
+                class_name = target_callable.owner.name if target_callable.owner else "object"
+                instantiate_node = cst.SimpleStatementLine(
+                    body=[
+                        cst.Assign(
+                            targets=[cst.AssignTarget(target=cst.Name(receiver_var))],
+                            value=cst.Call(
+                                func=cst.Attribute(
+                                    value=cst.Name(
+                                        get_module_alias(config.configuration.module_name)
+                                    ),
+                                    attr=cst.Name(class_name),
+                                )
+                            ),
+                        )
+                    ]
+                )
+                main_test_case.add_statement(
+                    Statement(
+                        node=instantiate_node,
+                        bound_variable=receiver_var,
+                        bound_type=target_callable.owner,
+                    )
+                )
+                param_vars["self"] = receiver_var
+
+            final_call_stmt = self._create_target_call_statement(
+                target_callable, param_vars, main_test_case
+            )
+            if final_call_stmt:
+                main_test_case.add_statement(final_call_stmt)
+                final_test_cases.append(main_test_case)
+            else:
+                _logger.debug(
+                    "ERROR: final_call_stmt was None! Method call could not be generated."
+                )
+        return final_test_cases
+
+    def _generate_and_repair_parameter(  # noqa: C901, PLR0917
+        self,
+        param_name: str,
+        module_code: str,
+        module_path: str,
+        target_callable: GenericCallableAccessibleObject,
+        cache_key: str,
+        pre_generated_templates: list[str],
+        n_templates: int,
+    ) -> list[str] | None:
+        """Runs the validation and repair loop for a specific parameter."""
+        error_feedback = ""
+
+        for attempt in range(1, 5):
+            _logger.debug(
+                "   -> Starting repair loop for '%s' (Attempt %d/4)",
+                param_name,
+                attempt,
+            )
+            raw_templates = []
+
+            if attempt == 1 and pre_generated_templates:
+                _logger.debug("      Using pre-generated batch template for attempt 1.")
+                raw_templates = pre_generated_templates
+            else:
+                _logger.debug("      Generating new template via LLM (including error feedback).")
+                raw_response = self.template_manager.get_or_generate_template(
+                    module_code=module_code,
+                    module_path=module_path,
+                    target_method=target_callable.callable.__name__,
+                    unknown_parameters=[param_name],
+                    error_feedback=error_feedback,
+                    n_templates=n_templates,
+                )
+                if not raw_response:
+                    return None
+                split_res = self._split_stf_response(raw_response, expected_param=param_name)
+                raw_templates = split_res.get(param_name, split_res.get("UNKNOWN", []))
+
+            if not raw_templates:
+                _logger.debug("      ERROR: No usable raw_templates found.")
+                continue
+
+            match = re.search(r"INFERRED_TYPE:\s*([a-zA-Z0-9_\[\]]+)", raw_templates[0])
+            if match:
+                inf_type = match.group(1).strip().lower()
+                # PLR6201: Using set literal for membership check
+                if inf_type in {
+                    "str",
+                    "string",
+                    "int",
+                    "float",
+                    "bool",
+                    "boolean",
+                    "bytes",
+                    "complex",
+                }:
+                    if inf_type == "string":
+                        inf_type = "str"
+                    if inf_type == "boolean":
+                        inf_type = "bool"
+                    marker = f"PRIMITIVE:{inf_type}"
+                    self.type_cache.set(cache_key, marker)
+                    return [marker]
+
+            valid_templates = []
+            last_error = ""
+
+            for i, tpl in enumerate(raw_templates):
+                try:
+                    temp_tc = TestCase()
+                    for stmt in self.parser.parse_content(tpl):
+                        temp_tc.add_statement(stmt)
+
+                    validation_result = self.validator.validate_test_case(temp_tc)
+
+                    if validation_result.is_valid:
+                        valid_templates.append(tpl)
+                        _logger.debug("      Template %d successfully validated!", i + 1)
+                    else:
+                        last_error = str(validation_result.exception)
+                        _logger.debug(
+                            "      ERROR during validation of Template %d: %s",
+                            i + 1,
+                            last_error,
+                        )
+                # PERF203 / BLE001: Suppressing the exceptions intentionally
+                except Exception as error:  # noqa: BLE001, PERF203
+                    last_error = str(error)
+                    _logger.debug("      CRITICAL ERROR parsing Template %d: %s", i + 1, error)
+
+            if valid_templates:
+                _logger.debug("   -> SAVING '%s' in cache under key: '%s'", param_name, cache_key)
+                formatted_templates = [
+                    f"--- TEMPLATE FOR PARAMETER: {param_name} ---\n{tpl}"
+                    for tpl in valid_templates
+                ]
+                self.type_cache.set(cache_key, "\n\n".join(formatted_templates))
+                return valid_templates
+            error_feedback = last_error
+            _logger.warning(
+                "LOGOS REPAIR LOOP for '%s' (Attempt %d/4): %s",
+                param_name,
+                attempt,
+                error_feedback,
+            )
+
+        _logger.debug("   -> ERROR: All 4 repair attempts for '%s' failed.", param_name)
+        return None
+
+    def _build_cache_key(self, method_name: str, param_name: str, type_str: str) -> str:
+        """Builds a standardized cache key based on type presence."""
+        # PLR6201: Using set literal for membership check
+        if type_str in {"Any", "None", "Unknown", "Optional[Any]"}:
+            return f"{method_name}.{param_name}"
+        return type_str
+
+    def _split_stf_response(
+        self, stf_string: str, expected_param: str | None = None
+    ) -> dict[str, list[str]]:
+        """Splits a multi-parameter STF string into distinct blocks."""
+        template_dict: dict[str, list[str]] = {}
+        parts = re.split(r"---\s*TEMPLATE FOR PARAMETER:\s*([a-zA-Z0-9_]+)\s*---", stf_string)
+
+        for i in range(1, len(parts), 2):
+            param_name = parts[i].strip()
+            content = parts[i + 1].strip()
+            if "ANALYSIS:" in content:
+                if param_name not in template_dict:
+                    template_dict[param_name] = []
+                template_dict[param_name].append(content)
+
+        if not template_dict and "ANALYSIS:" in stf_string:
+            target_key = expected_param or "UNKNOWN"
+            return {target_key: [stf_string.strip()]}
+
+        return template_dict
+
+    def _inject_primitive(self, test_case: TestCase, param_type: Any) -> str | None:
+        """Injects a basic primitive type instantiation into the test case."""
+        type_str = str(param_type).lower()
+        cst_node = None
+        raw_type = None
+
+        if "int" in type_str:
+            cst_node, raw_type = cst.Integer("0"), int
+        elif "float" in type_str:
+            cst_node, raw_type = cst.Float("0.0"), float
+        elif "bool" in type_str:
+            cst_node, raw_type = cst.Name("True"), bool
+        elif "str" in type_str or "string" in type_str:
+            cst_node, raw_type = cst.SimpleString('""'), str
+        elif "none" in type_str:
+            cst_node, raw_type = cst.Name("None"), type(None)
         else:
-            _logger.warning("Unbekannter Callable-Typ: %s", type(target_callable))
             return None
 
-        test_case.add_statement(final_stmt)
-        _logger.info("Test Case für %s erfolgreich assembliert!", target_callable.callable.__name__)
+        var_name = test_case.next_var_name()
+        assign_node = cst.SimpleStatementLine(
+            body=[cst.Assign(targets=[cst.AssignTarget(target=cst.Name(var_name))], value=cst_node)]
+        )
 
-        return test_case
+        test_case.add_statement(
+            Statement(node=assign_node, bound_variable=var_name, bound_type=raw_type)
+        )
+        return var_name
+
+    def _create_target_call_statement(
+        self,
+        target_callable: GenericCallableAccessibleObject,
+        param_vars: dict[str, str],
+        test_case: TestCase,
+    ) -> Statement | None:
+        """Creates the final method/function call statement."""
+        module_alias = get_module_alias(config.configuration.module_name)
+        args = []
+        receiver_var = None
+
+        for param_name, var_name in param_vars.items():
+            if param_name == "self":
+                receiver_var = var_name
+            else:
+                args.append(cst.Arg(keyword=cst.Name(param_name), value=cst.Name(var_name)))
+
+        if isinstance(target_callable, GenericFunction):
+            func_name = target_callable.function_name
+            if not func_name:
+                return None
+            func = cst.Attribute(value=cst.Name(module_alias), attr=cst.Name(func_name))
+
+        elif isinstance(target_callable, GenericMethod):
+            method_name = target_callable.method_name
+            if not method_name or not receiver_var:
+                return None
+            func = cst.Attribute(value=cst.Name(receiver_var), attr=cst.Name(method_name))
+
+        elif isinstance(target_callable, GenericConstructor):
+            class_name = target_callable.owner.name if target_callable.owner else "object"
+            func = cst.Attribute(value=cst.Name(module_alias), attr=cst.Name(class_name))
+        else:
+            return None
+
+        call_node = cst.Call(func=func, args=args)
+        result_var = test_case.next_var_name()
+        assign_node = cst.SimpleStatementLine(
+            body=[
+                cst.Assign(
+                    targets=[cst.AssignTarget(target=cst.Name(result_var))],
+                    value=call_node,
+                )
+            ]
+        )
+
+        raw_type = self._extract_raw_type(target_callable.generated_type())
+
+        return Statement(
+            node=assign_node,
+            bound_variable=result_var,
+            bound_type=raw_type,
+            accessible=target_callable,
+        )
+
+    def _extract_raw_type(self, proper_type: Any) -> type | None:
+        """Extracts the underlying python native type from a ProperType."""
+        if isinstance(proper_type, Instance):
+            raw = proper_type.type.raw_type
+            return raw if isinstance(raw, type) else None
+        if isinstance(proper_type, TupleType):
+            return tuple
+        return None
