@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pynguin.configuration as config
 
-logger = logging.getLogger(__name__)
+_logger = logging.getLogger(__name__)
 
 
 class TypeKnowledgeCache:
@@ -33,21 +33,23 @@ class TypeKnowledgeCache:
 
     def _load_cache(self) -> dict[str, str]:
         """Loads the cache from the JSON file."""
-        if self.cache_file.exists():
-            try:
-                with self.cache_file.open("r", encoding="utf-8") as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning("Could not load Type Knowledge Cache: %s", e)
-        return {}
+        if not self.cache_file.exists():
+            return {}
+
+        try:
+            with self.cache_file.open("r", encoding="utf-8") as file:
+                return json.load(file)
+        except (json.JSONDecodeError, OSError) as error:
+            _logger.warning("Could not load Type Knowledge Cache: %s", error)
+            return {}
 
     def _save_cache(self) -> None:
         """Persists the cache to the JSON file."""
         try:
-            with self.cache_file.open("w", encoding="utf-8") as f:
-                json.dump(self._cache, f, indent=4)
-        except OSError as e:
-            logger.warning("Could not save Type Knowledge Cache: %s", e)
+            with self.cache_file.open("w", encoding="utf-8") as file:
+                json.dump(self._cache, file, indent=4)
+        except OSError as error:
+            _logger.warning("Could not save Type Knowledge Cache: %s", error)
 
     def get(self, type_string: str) -> str | None:
         """Retrieves the STF template for a given type string.
@@ -70,8 +72,7 @@ class TypeKnowledgeCache:
         self._cache[type_string] = stf_template
         self._save_cache()
 
-    def clear(self):
-        """Clears all entries in the cache."""
+    def clear(self) -> None:
+        """Clears all entries in the cache and deletes the file."""
         self._cache.clear()
-        if self.cache_file.exists():
-            self.cache_file.unlink()
+        self.cache_file.unlink(missing_ok=True)
