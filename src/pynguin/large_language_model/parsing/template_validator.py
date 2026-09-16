@@ -4,48 +4,79 @@
 #
 # SPDX-License-Identifier: MIT
 #
-"""Validates parsed templates by executing them as Pynguin's TestCase."""
+"""Provides the validator to check STF templates in an isolated execution environment."""
+
+from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from pynguin.testcase.defaulttestcase import DefaultTestCase
-from pynguin.testcase.execution import TestCaseExecutor
+if TYPE_CHECKING:
+    from pynguin.analyses.module import TestCluster
+    from pynguin.testcase.execution import TestCaseExecutor
+    from pynguin.testcase.testcase import TestCase
 
-logger = logging.getLogger(__name__)
+_logger = logging.getLogger(__name__)
 
 
-class STFValidationResult:
-    """Holds the result of a template validation run."""
+@dataclass
+class ValidationResult:
+    """Represents the result of a test case validation run."""
 
-    def __init__(self, *, is_valid: bool, exception: Exception | None = None):
-        """Initializes the validation result."""
-        self.is_valid = is_valid
-        self.exception = exception
+    is_valid: bool
+    exception: str | None = None
 
 
 class STFTemplateValidator:
-    """Executes created statements in a sandbox to validate their runtime behavior."""
+    """Executes the parsed libcst statements in an isolated sandbox."""
 
-    def __init__(self, subject_properties=None, test_cluster=None):
-        """Initializes the validator with subject properties and a test_cluster."""
-        self.subject_properties = subject_properties
+    def __init__(self, test_cluster: TestCluster, executor: TestCaseExecutor) -> None:
+        """Initializes the validator with Pynguin's native executor.
+
+        Args:
+            test_cluster: The test cluster representing the module under test.
+            executor: The test case executor to use for validation.
+        """
         self.test_cluster = test_cluster
-        self.executor = TestCaseExecutor(subject_properties=self.subject_properties)
+        self.executor = executor
 
-    def validate_test_case(self, test_case: DefaultTestCase) -> STFValidationResult:
-        """Validates the given test case, by executing it as Pynguin's TestCase."""
-        execution_result = self.executor.execute(test_case)
+    def validate_test_case(self, test_case: TestCase) -> ValidationResult:
+        """Runs the test case and checks for runtime/structural errors.
 
-        if execution_result.timeout:
-            logger.warning("STF Validation failed due to execution timeout.")
-            return STFValidationResult(
-                is_valid=False, exception=TimeoutError("Execution timed out.")
-            )
+        Args:
+            test_case: The assembled test case to validate.
 
-        if execution_result.has_test_exceptions():
-            pos = execution_result.get_first_position_of_thrown_exception()
-            exc = execution_result.exceptions[pos]
-            logger.warning("STF Validation failed at statement %s: %s", pos, exc)
-            return STFValidationResult(is_valid=False, exception=exc)
+        Returns:
+            A ValidationResult containing the success status and optional error feedback.
+        """
+        if test_case.size() == 0:
+            return ValidationResult(is_valid=False, exception="Test case is empty (0 statements).")
 
-        return STFValidationResult(is_valid=True)
+        try:
+            execution_result = self.executor.execute(test_case)
+
+            # Check for timeouts first to prevent hanging evaluations
+            if execution_result.timeout:
+                return ValidationResult(
+                    is_valid=False,
+                    exception="Test execution timed out (possible infinite loop).",
+                )
+
+            if execution_result.has_test_exceptions():
+                first_exception_idx = execution_result.get_first_position_of_thrown_exception()
+
+                if first_exception_idx is None:
+                    return ValidationResult(
+                        is_valid=False, exception="Unknown runtime exception occurred."
+                    )
+
+                error_msg = str(execution_result.exceptions[first_exception_idx])
+                _logger.debug("Validation failed: %s", error_msg)
+                return ValidationResult(is_valid=False, exception=error_msg)
+
+            return ValidationResult(is_valid=True)
+
+        except Exception as error:  # noqa: BLE001
+            _logger.error("Critical sandbox error during execution: %s", error)
+            return ValidationResult(is_valid=False, exception=str(error))
