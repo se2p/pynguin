@@ -21,21 +21,35 @@ class TemplateGenerator:
         """Initializes the LLM client abstraction."""
         self.agent = LLMAgent()
 
-    def get_or_generate_template(
+    def get_or_generate_template(  # noqa: PLR0917
         self,
         module_code: str,
         module_path: str,
         target_method: str,
         unknown_parameters: list[str],
         error_feedback: str = "",
+        n_templates: int = 1,
     ) -> str | None:
-        """Fetches a template from cache or generates it via LLM."""
+        """Fetches a template from cache or generates it via LLM.
+
+        Args:
+            module_code: The source code of the module under test.
+            module_path: The file path to the module.
+            target_method: The name of the method being tested.
+            unknown_parameters: A list of parameter names that need setup templates.
+            error_feedback: Optional error message from a previous failed attempt.
+            n_templates: The number of distinct setup templates to generate.
+
+        Returns:
+            The generated STF template string, or None if the LLM fails to respond.
+        """
         prompt = TemplateGenerationPrompt(
             module_code=module_code,
             module_path=module_path,
             target_method=target_method,
             unknown_parameters=unknown_parameters,
             error_feedback=error_feedback,
+            templates_number=n_templates,
         )
 
         _logger.info("Ask LLM for Template of method '%s'...", target_method)
@@ -45,5 +59,4 @@ class TemplateGenerator:
         if not llm_response:
             _logger.error("LLM didn't respond for %s.", target_method)
             return None
-
         return llm_response
