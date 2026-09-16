@@ -1,8 +1,8 @@
-#  This file is part of Pynguin.
+# This file is part of Pynguin.
 #
-#  SPDX-FileCopyrightText: 2019–2024 Pynguin Contributors
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
 #
-#  SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 #
 """Manages the a-priori LLM generation and caching of STF templates."""
 
