@@ -12,6 +12,7 @@ import contextlib
 import logging
 import random
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pynguin.configuration as config
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
@@ -21,7 +22,35 @@ from pynguin.large_language_model.generation.template_generator import TemplateG
 from pynguin.large_language_model.llmagent import get_module_source_code
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
+if TYPE_CHECKING:
+    from pynguin.ga.computations import FitnessFunction
+
 _logger = logging.getLogger(__name__)
+
+
+class LogosTestCaseChromosome(TestCaseChromosome):
+    """Custom chromosome wrapper to handle dynamic goal lookups during local search."""
+
+    def get_is_covered(self, fitness_function: FitnessFunction) -> bool:
+        """Check coverage safely even if the goal was added dynamically."""
+        if fitness_function not in self.computation_cache.get_fitness_functions():
+            self.add_fitness_function(fitness_function)
+
+        try:
+            return super().get_is_covered(fitness_function)
+        except KeyError:
+            return False
+
+    def clone(self) -> LogosTestCaseChromosome:
+        """Clones the chromosome preserving the wrapper class."""
+        cloned = LogosTestCaseChromosome(
+            test_case=self.test_case.clone(), test_factory=self._test_factory
+        )
+        cloned.computation_cache = self.computation_cache.clone(cloned)
+        cloned.changed = self.changed
+        cloned.distance = self.distance
+        cloned.rank = self.rank
+        return cloned
 
 
 class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
@@ -58,8 +87,6 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         module_code = get_module_source_code()
         project_path = config.configuration.project_path
         module_name = config.configuration.module_name
-
-        # Modern pathlib concatenation (fixes Ruff PTH118)
         module_path = str(Path(project_path) / f"{module_name.replace('.', '/')}.py")
 
         for target_callable in self._test_cluster.accessible_objects_under_test:
@@ -83,7 +110,11 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         added_count = 0
         for test_case in test_cases:
             if test_case is not None and test_case.size() > 0:
-                chromosome = TestCaseChromosome(test_case=test_case, test_factory=self.test_factory)
+                chromosome = LogosTestCaseChromosome(
+                    test_case=test_case, test_factory=self.test_factory
+                )
+                for fitness_function in self.test_case_fitness_functions:
+                    chromosome.add_fitness_function(fitness_function)
                 population.append(chromosome)
                 added_count += 1
 
@@ -131,9 +162,8 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         return population
 
     def _precalculate_initial_fitness(self, population: list[TestCaseChromosome]) -> None:
-        """Pre-calculates the fitness for the initial population safely."""
+        """Pre-calculates the fitness for the initial population safely and warms the cache."""
         for chromosome in population:
             for fitness_function in self.test_case_fitness_functions:
-                # Exception suppression (fixes Ruff SIM105, S110)
                 with contextlib.suppress(Exception):
                     chromosome.get_fitness_for(fitness_function)
