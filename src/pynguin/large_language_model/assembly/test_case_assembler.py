@@ -29,7 +29,6 @@ from pynguin.utils.generic.genericaccessibleobject import (
 )
 from pynguin.utils.naming import get_module_alias
 
-# TC001: Move application imports into TYPE_CHECKING blocks to save memory at runtime
 if TYPE_CHECKING:
     from pynguin.analyses.module import TestCluster
     from pynguin.large_language_model.generation.template_generator import TemplateGenerator
@@ -88,13 +87,11 @@ class TestCaseAssembler:
         _logger.debug("REQUIRED PARAMETERS: %s", list(parameters.keys()))
         _logger.debug("============================================================")
 
-        # 1. Batch Pre-Pass
         missing_params = self._get_missing_cache_parameters(method_name, parameters)
         batch_templates = self._generate_batch_templates(
             missing_params, method_name, module_code, module_path, n_templates
         )
 
-        # 2. Process each parameter individually
         param_options: list[list[tuple[TestCase, str, str]]] = []
         for param_name, param_type in parameters.items():
             options = self._process_single_parameter(
@@ -113,7 +110,6 @@ class TestCaseAssembler:
                 return []
             param_options.append(options)
 
-        # 3. Cartesian Product assembly
         final_test_cases = self._build_cartesian_product(param_options, target_callable)
 
         _logger.debug("Successfully created %d combination(s)!", len(final_test_cases))
@@ -221,6 +217,7 @@ class TestCaseAssembler:
                 cache_key,
                 pre_gen_list,
                 n_templates,
+                type_str,
             )
 
         if not valid_templates:
@@ -318,7 +315,7 @@ class TestCaseAssembler:
                 )
         return final_test_cases
 
-    def _generate_and_repair_parameter(  # noqa: C901, PLR0917
+    def _generate_and_repair_parameter(  # noqa: C901, PLR0917, PLR0915
         self,
         param_name: str,
         module_code: str,
@@ -327,9 +324,11 @@ class TestCaseAssembler:
         cache_key: str,
         pre_generated_templates: list[str],
         n_templates: int,
+        original_type_str: str,
     ) -> list[str] | None:
         """Runs the validation and repair loop for a specific parameter."""
         error_feedback = ""
+        effective_cache_key = cache_key
 
         for attempt in range(1, 5):
             _logger.debug(
@@ -361,11 +360,25 @@ class TestCaseAssembler:
                 _logger.debug("      ERROR: No usable raw_templates found.")
                 continue
 
-            match = re.search(r"INFERRED_TYPE:\s*([a-zA-Z0-9_\[\]]+)", raw_templates[0])
+            match = re.search(r"INFERRED_TYPE:\s*([a-zA-Z0-9_\[\]\.\, ]+)", raw_templates[0])
             if match:
-                inf_type = match.group(1).strip().lower()
-                # PLR6201: Using set literal for membership check
-                if inf_type in {
+                inf_type = match.group(1).strip()
+
+                if original_type_str in {"Any", "None", "Unknown", "Optional[Any]"}:
+                    if inf_type and inf_type not in {"Any", "None", "Unknown"}:
+                        effective_cache_key = inf_type
+                        _logger.debug(
+                            "   -> LLM inferred real type '%s' for Any/None, updating cache key.",
+                            effective_cache_key,
+                        )
+                else:
+                    _logger.debug(
+                        "   -> Explicit Type Hint '%s' exists. Retaining original cache key.",
+                        original_type_str,
+                    )
+
+                inf_type_lower = inf_type.lower()
+                if inf_type_lower in {
                     "str",
                     "string",
                     "int",
@@ -375,12 +388,12 @@ class TestCaseAssembler:
                     "bytes",
                     "complex",
                 }:
-                    if inf_type == "string":
-                        inf_type = "str"
-                    if inf_type == "boolean":
-                        inf_type = "bool"
-                    marker = f"PRIMITIVE:{inf_type}"
-                    self.type_cache.set(cache_key, marker)
+                    if inf_type_lower == "string":
+                        inf_type_lower = "str"
+                    if inf_type_lower == "boolean":
+                        inf_type_lower = "bool"
+                    marker = f"PRIMITIVE:{inf_type_lower}"
+                    self.type_cache.set(effective_cache_key, marker)
                     return [marker]
 
             valid_templates = []
@@ -404,18 +417,19 @@ class TestCaseAssembler:
                             i + 1,
                             last_error,
                         )
-                # PERF203 / BLE001: Suppressing the exceptions intentionally
                 except Exception as error:  # noqa: BLE001, PERF203
                     last_error = str(error)
                     _logger.debug("      CRITICAL ERROR parsing Template %d: %s", i + 1, error)
 
             if valid_templates:
-                _logger.debug("   -> SAVING '%s' in cache under key: '%s'", param_name, cache_key)
+                _logger.debug(
+                    "   -> SAVING '%s' in cache under key: '%s'", param_name, effective_cache_key
+                )
                 formatted_templates = [
                     f"--- TEMPLATE FOR PARAMETER: {param_name} ---\n{tpl}"
                     for tpl in valid_templates
                 ]
-                self.type_cache.set(cache_key, "\n\n".join(formatted_templates))
+                self.type_cache.set(effective_cache_key, "\n\n".join(formatted_templates))
                 return valid_templates
             error_feedback = last_error
             _logger.warning(
@@ -425,7 +439,7 @@ class TestCaseAssembler:
                 error_feedback,
             )
 
-        _logger.debug("   -> ERROR: All 4 repair attempts for '%s' failed.", param_name)
+        _logger.debug("   -> ERROR: All 3 repair attempts for '%s' failed.", param_name)
         return None
 
     def _build_cache_key(self, method_name: str, param_name: str, type_str: str) -> str:

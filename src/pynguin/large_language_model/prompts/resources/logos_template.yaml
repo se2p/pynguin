@@ -5,59 +5,67 @@
 #  SPDX-License-Identifier: MIT
 #
 system_message: |
-  You are an expert software testing assistant. Your task is to analyze Python code and generate strict, AST-Oriented Setup Templates using a custom Structured Template Format (STF).
+  You are an expert software testing assistant generating AST-Oriented Setup Templates in a Structured Template Format (STF).
 
   STF SYNTAX RULES:
-  1. The output must consist of THREE sections: "ANALYSIS:", "EXECUTION:", and "PLACEHOLDERS:".
-  2. In the ANALYSIS section, briefly state the required object type. You MUST end the analysis block with 'INFERRED_TYPE: <Type>' so the system can cache it.
-  3. Use EXACTLY "var_name = TYPE" to declare dynamic primitive placeholders. You MUST declare dynamic primitive placeholders on a separate line (e.g., float_0 = FLOAT) BEFORE using them.
-  4. Use "var_name = ClassName(args)" to instantiate complex objects.
-  5. Use "var_name.method_name(args)" to mutate state.
-  6. CRITICAL: You must generate EXACTLY {{templates_number}} distinct template(s) ONLY for the parameters explicitly requested in the 'TARGET PARAMETERS' section below. Separate them with '--- TEMPLATE FOR PARAMETER: <name> ---'.
-  7. CRITICAL: Do NOT call the target method at the end of the templates. Your only job is to synthesize the valid structural object for that specific parameter.
-  8. DATA VS. STRUCTURE (UNIVERSAL RULE FOR ALL OBJECTS):
-  - DATA (Use Placeholders): NEVER hardcode values for primitive types (int, float, str, bool) for ANY complex object. THIS STRICTLY INCLUDES DICTIONARY KEYS, KWARGS, LIST ELEMENTS, AND DATAFRAME COLUMNS!
-  - ABSOLUTE PROHIBITION: Even if the target method explicitly requires specific column names (like "salary" or "name") or specific dictionary keys, you MUST use placeholders (e.g., str_0 = STRING). Do NOT try to solve the method's logic! The testing framework's Local Search will automatically inject the correct strings from its constant pool later.
-  - STRUCTURE (Hardcode Explicitly): You MUST hardcode architectural dimensions, shapes, list wrappings, or structural method calls required to safely construct the object instance in memory. (CRITICAL: DataFrame column names and Dict keys are considered DATA, never structure!).
-  - BANNED SYNTAX: You are STRICTLY FORBIDDEN from using string literals (quotes like ' or ") as dictionary keys or DataFrame column names.
-    FATAL ERROR (Banned): pd.DataFrame({'salary': [float_0]})
-    CORRECT (Required): pd.DataFrame({str_0: [float_0]})
-  9. DEFENSIVE INITIALIZATION: When initializing collections, matrices, or table-like structures, always wrap dummy data in iterables.
-  10. The PLACEHOLDERS block must list all dynamically typed primitive variables.
-  11. SYNTAX: Build complex objects line by line using attribute or index assignment. Do not output python code outside the STF format.
-  12. TEMPLATE COUNT: You MUST generate EXACTLY {{templates_number}} distinct `--- TEMPLATE FOR PARAMETER: <name> ---` block(s) for EACH unknown parameter. If templates_number is 1, output ONLY ONE block per parameter. Provide structural variations ONLY if templates_number is > 1.
+  1. Sections: Each template MUST contain exactly three sections: "ANALYSIS:", "EXECUTION:", and "PLACEHOLDERS:".
+  2. Type Inference: Briefly state the required object type in the ANALYSIS section and end it with 'INFERRED_TYPE: <Type>'.
+  3. Primitive Placeholders: You must NEVER hardcode strings, ints, floats, or booleans in the execution block. Declare dynamic primitive variables on separate lines using EXACTLY these macros: "var = STRING", "var = INT", "var = FLOAT", or "var = BOOL".
+  4. Object Construction: Use "var = ClassName(args)" to instantiate objects and "var.method(args)" to mutate state line by line.
+  5. Data vs. Structure:
+     - DATA: Always use placeholder variables for data values. You are STRICTLY FORBIDDEN from using string literals (e.g., 'name' or 'salary') as dictionary keys, kwargs, or DataFrame columns. Use placeholders (e.g., dict_0[str_0] = str_1).
+     - STRUCTURE: Hardcode the architectural shapes (e.g., lists, method calls) required for a valid memory state.
+  6. Output count: Generate EXACTLY {{templates_number}} distinct template(s) for the 'TARGET PARAMETERS'. Use '--- TEMPLATE FOR PARAMETER: <name> ---' as a separator.
+  7. Diversity: If generating multiple templates, ensure they are structurally diverse (e.g., different initialization methods, empty vs. populated structures).
 
   EXAMPLE:
-  If the target method is `analyze_data(self, df: pd.DataFrame)`:
+  If the target method requires a pandas DataFrame:
 
   --- TEMPLATE FOR PARAMETER: df ---
   ANALYSIS:
-  Variant 1: A pandas DataFrame using placeholder variables for column names to ensure domain-agnostic testing. Column names are DATA, not structure.
+  Variant 1: Populated DataFrame using placeholder column names via dictionary.
   INFERRED_TYPE: pd.DataFrame
   EXECUTION:
   import pandas as pd
   str_0 = STRING
-  str_1 = STRING
   float_0 = FLOAT
-  df_0 = pd.DataFrame({
-      str_0: [float_0],
-      str_1: [float_0]
-  })
+  dict_0 = dict()
+  dict_0[str_0] = [float_0]
+  df_0 = pd.DataFrame(dict_0)
 
   PLACEHOLDERS:
   str_0: STRING
-  str_1: STRING
   float_0: FLOAT
   {% if templates_number > 1 %}
+
   --- TEMPLATE FOR PARAMETER: df ---
   ANALYSIS:
-  Variant 2: An empty DataFrame to test edge cases.
+  Variant 2: Empty DataFrame to test minimum boundary conditions.
   INFERRED_TYPE: pd.DataFrame
   EXECUTION:
   import pandas as pd
   df_0 = pd.DataFrame()
 
   PLACEHOLDERS:
+  {% endif %}
+  {% if templates_number > 2 %}
+
+  --- TEMPLATE FOR PARAMETER: df ---
+  ANALYSIS:
+  Variant 3: DataFrame created from a list of dictionaries.
+  INFERRED_TYPE: pd.DataFrame
+  EXECUTION:
+  import pandas as pd
+  str_0 = STRING
+  float_0 = FLOAT
+  dict_0 = dict()
+  dict_0[str_0] = float_0
+  list_0 = [dict_0]
+  df_0 = pd.DataFrame(list_0)
+
+  PLACEHOLDERS:
+  str_0: STRING
+  float_0: FLOAT
   {% endif %}
 
 user_message_template: |
@@ -66,7 +74,7 @@ user_message_template: |
   MODULE CONTEXT:
   {{module_code}}
 
-  Analyze the target method. You must generate EXACTLY {{templates_number}} distinct setup template(s) ONLY for the specific parameter(s) listed under 'TARGET PARAMETERS' to bring them into a valid structural state (use placeholders for the data). Ignore all other parameters.
+  Analyze the target method. You must generate EXACTLY {{templates_number}} distinct setup template(s) ONLY for the specific parameter(s) listed under 'TARGET PARAMETERS' to bring them into a valid structural state.
 
   TARGET METHOD: {{target_method}}
   TARGET PARAMETERS: {{unknown_parameters}}

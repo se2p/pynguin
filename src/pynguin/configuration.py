@@ -1310,7 +1310,7 @@ class LLMConfiguration:
     cache_dir: str = "~/.cache/pynguin/llm"
     """The directory to store cached responses."""
 
-    logos_n_templates: int = 1
+    logos_n_templates: int = 3
     """The number of diverse STF templates the LLM should generate per unknown
     parameter when using the LOGOS_DYNAMOSA algorithm."""
 
