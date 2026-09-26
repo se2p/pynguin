@@ -582,5 +582,17 @@ class RuntimeVariable(str, enum.Enum):
     # Number of migrants skipped as duplicates, either before sending or on arrival
     MigrantsDroppedAsDuplicate = "MigrantsDroppedAsDuplicate"
 
+    # ========= LOGOS Evaluation Metrics =========
+    LogosCacheHits = "LogosCacheHits"
+    LogosCacheMisses = "LogosCacheMisses"
+
+    LogosTemplatesGenerated = "LogosTemplatesGenerated"
+    LogosFirstTrySuccesses = "LogosFirstTrySuccesses"
+
+    LogosRepairLoop1 = "LogosRepairLoop1"
+    LogosRepairLoop2 = "LogosRepairLoop2"
+    LogosRepairLoop3 = "LogosRepairLoop3"
+    LogosRepairLoopFailed = "LogosRepairLoopFailed"
+
     def __repr__(self):
         return f"{self.name}"

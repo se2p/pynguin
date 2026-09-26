@@ -28,6 +28,8 @@ from pynguin.utils.generic.genericaccessibleobject import (
     GenericMethod,
 )
 from pynguin.utils.naming import get_module_alias
+from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+from pynguin.utils.statistics.stats import add_to_runtime_variable
 
 if TYPE_CHECKING:
     from pynguin.analyses.module import TestCluster
@@ -82,10 +84,8 @@ class TestCaseAssembler:
         n_templates = getattr(config.configuration.large_language_model, "logos_n_templates", 2)
         parameters = target_callable.inferred_signature.original_parameters
 
-        _logger.debug("============================================================")
-        _logger.debug("BUILDING TEST CASES FOR METHOD: %s", method_name)
-        _logger.debug("REQUIRED PARAMETERS: %s", list(parameters.keys()))
-        _logger.debug("============================================================")
+        _logger.info("BUILDING TEST CASES FOR METHOD: %s", method_name)
+        _logger.info("REQUIRED PARAMETERS: %s", list(parameters.keys()))
 
         missing_params = self._get_missing_cache_parameters(method_name, parameters)
         batch_templates = self._generate_batch_templates(
@@ -106,20 +106,19 @@ class TestCaseAssembler:
                 n_templates,
             )
             if not options:
-                _logger.debug("ERROR: Could not extract statements. Aborting.")
+                _logger.info("ERROR: Could not extract statements. Aborting.")
                 return []
             param_options.append(options)
 
         final_test_cases = self._build_cartesian_product(param_options, target_callable)
 
-        _logger.debug("Successfully created %d combination(s)!", len(final_test_cases))
+        _logger.info("Successfully created %d combination(s)!", len(final_test_cases))
 
         for i, tc in enumerate(final_test_cases):
-            _logger.debug("\n---> FINISHED TEST CASE %d <---", i + 1)
+            _logger.info("\n---> FINISHED TEST CASE %d <---", i + 1)
             for stmt in tc.statements():
                 _logger.debug("    %s", stmt)
 
-        _logger.debug("\n============================================================\n")
         return final_test_cases
 
     def _get_missing_cache_parameters(self, method_name: str, parameters: dict) -> list[str]:
@@ -179,7 +178,7 @@ class TestCaseAssembler:
         type_str = str(param_type)
         cache_key = self._build_cache_key(method_name, param_name, type_str)
 
-        _logger.debug(
+        _logger.info(
             "-> Examining parameter: '%s' (Type: %s) | Cache-Key: '%s'",
             param_name,
             type_str,
@@ -191,20 +190,25 @@ class TestCaseAssembler:
             var_name = self._inject_primitive(temp_tc, param_type)
             if var_name:
                 current_param_options.append((temp_tc, param_name, var_name))
-            _logger.debug("   Is a primitive. Skipped.")
+            _logger.info("   Is a primitive. Skipped.")
             return current_param_options
 
         cached_val = self.type_cache.get(cache_key)
 
         if cached_val:
-            _logger.debug("   Successfully found in cache!")
+            _logger.info("   Successfully found in cache!")
+            add_to_runtime_variable(RuntimeVariable.LogosCacheHits, 1)
             if cached_val.startswith("PRIMITIVE:"):
                 valid_templates = [cached_val]
             else:
                 split_cached = self._split_stf_response(cached_val)
                 valid_templates = split_cached.get(param_name, split_cached.get("UNKNOWN", []))
+                if not valid_templates and split_cached:
+                    valid_templates = next(iter(split_cached.values()))
+
         else:
-            _logger.debug("   Not in cache! Fetching from batch/LLM...")
+            add_to_runtime_variable(RuntimeVariable.LogosCacheMisses, 1)
+            _logger.info("   Not in cache! Fetching from LLM...")
             pre_gen_list = batch_templates.get(param_name, [])
             if not pre_gen_list and len(missing_params) == 1 and "UNKNOWN" in batch_templates:
                 pre_gen_list = batch_templates["UNKNOWN"]
@@ -221,7 +225,7 @@ class TestCaseAssembler:
             )
 
         if not valid_templates:
-            _logger.debug(
+            _logger.info(
                 "   ERROR: No valid template generated for '%s'. Aborting test case.",
                 param_name,
             )
@@ -247,10 +251,10 @@ class TestCaseAssembler:
                     if renamed_var:
                         current_param_options.append((temp_tc, param_name, renamed_var))
                     else:
-                        _logger.debug("   ERROR: No variable assignment found in %s!", param_name)
+                        _logger.info("   ERROR: No variable assignment found in %s!", param_name)
 
                 except Exception as error:  # noqa: BLE001
-                    _logger.debug("   ERROR during AST parsing for '%s': %s", param_name, error)
+                    _logger.info("   ERROR during AST parsing for '%s': %s", param_name, error)
 
         return current_param_options
 
@@ -310,9 +314,7 @@ class TestCaseAssembler:
                 main_test_case.add_statement(final_call_stmt)
                 final_test_cases.append(main_test_case)
             else:
-                _logger.debug(
-                    "ERROR: final_call_stmt was None! Method call could not be generated."
-                )
+                _logger.info("ERROR: final_call_stmt was None! Method call could not be generated.")
         return final_test_cases
 
     def _generate_and_repair_parameter(  # noqa: C901, PLR0917, PLR0915
@@ -331,18 +333,18 @@ class TestCaseAssembler:
         effective_cache_key = cache_key
 
         for attempt in range(1, 5):
-            _logger.debug(
-                "   -> Starting repair loop for '%s' (Attempt %d/4)",
+            _logger.info(
+                "   -> Starting generation loop for '%s' (Attempt %d/4)",
                 param_name,
                 attempt,
             )
             raw_templates = []
 
             if attempt == 1 and pre_generated_templates:
-                _logger.debug("      Using pre-generated batch template for attempt 1.")
+                _logger.info("      Using pre-generated batch template for attempt 1.")
                 raw_templates = pre_generated_templates
             else:
-                _logger.debug("      Generating new template via LLM (including error feedback).")
+                _logger.info("      Generating new template via LLM (including error feedback).")
                 raw_response = self.template_manager.get_or_generate_template(
                     module_code=module_code,
                     module_path=module_path,
@@ -355,10 +357,14 @@ class TestCaseAssembler:
                     return None
                 split_res = self._split_stf_response(raw_response, expected_param=param_name)
                 raw_templates = split_res.get(param_name, split_res.get("UNKNOWN", []))
+                if not raw_templates and split_res:
+                    raw_templates = next(iter(split_res.values()))
 
             if not raw_templates:
-                _logger.debug("      ERROR: No usable raw_templates found.")
+                _logger.info("      ERROR: No usable raw_templates found.")
                 continue
+
+            add_to_runtime_variable(RuntimeVariable.LogosTemplatesGenerated, len(raw_templates))
 
             match = re.search(r"INFERRED_TYPE:\s*([a-zA-Z0-9_\[\]\.\, ]+)", raw_templates[0])
             if match:
@@ -367,12 +373,12 @@ class TestCaseAssembler:
                 if original_type_str in {"Any", "None", "Unknown", "Optional[Any]"}:
                     if inf_type and inf_type not in {"Any", "None", "Unknown"}:
                         effective_cache_key = inf_type
-                        _logger.debug(
+                        _logger.info(
                             "   -> LLM inferred real type '%s' for Any/None, updating cache key.",
                             effective_cache_key,
                         )
                 else:
-                    _logger.debug(
+                    _logger.info(
                         "   -> Explicit Type Hint '%s' exists. Retaining original cache key.",
                         original_type_str,
                     )
@@ -393,7 +399,7 @@ class TestCaseAssembler:
                     if inf_type_lower == "boolean":
                         inf_type_lower = "bool"
                     marker = f"PRIMITIVE:{inf_type_lower}"
-                    self.type_cache.set(effective_cache_key, marker)
+                    self.type_cache.set(cache_key, marker)
                     return [marker]
 
             valid_templates = []
@@ -409,37 +415,49 @@ class TestCaseAssembler:
 
                     if validation_result.is_valid:
                         valid_templates.append(tpl)
-                        _logger.debug("      Template %d successfully validated!", i + 1)
+                        _logger.info("      Template %d successfully validated!", i + 1)
                     else:
                         last_error = str(validation_result.exception)
-                        _logger.debug(
+                        _logger.info(
                             "      ERROR during validation of Template %d: %s",
                             i + 1,
                             last_error,
                         )
                 except Exception as error:  # noqa: BLE001, PERF203
                     last_error = str(error)
-                    _logger.debug("      CRITICAL ERROR parsing Template %d: %s", i + 1, error)
+                    _logger.info("      CRITICAL ERROR parsing Template %d: %s", i + 1, error)
 
             if valid_templates:
-                _logger.debug(
+                if attempt == 1:
+                    add_to_runtime_variable(RuntimeVariable.LogosFirstTrySuccesses, 1)
+                elif attempt == 2:
+                    add_to_runtime_variable(RuntimeVariable.LogosRepairLoop1, 1)
+                elif attempt == 3:
+                    add_to_runtime_variable(RuntimeVariable.LogosRepairLoop2, 1)
+                elif attempt == 4:
+                    add_to_runtime_variable(RuntimeVariable.LogosRepairLoop3, 1)
+                _logger.info(
                     "   -> SAVING '%s' in cache under key: '%s'", param_name, effective_cache_key
                 )
                 formatted_templates = [
-                    f"--- TEMPLATE FOR PARAMETER: {param_name} ---\n{tpl}"
+                    f"--- TEMPLATE FOR TYPE: {effective_cache_key} ---\n{tpl}"
                     for tpl in valid_templates
                 ]
                 self.type_cache.set(effective_cache_key, "\n\n".join(formatted_templates))
+                if cache_key != effective_cache_key:
+                    self.type_cache.set(cache_key, "\n\n".join(formatted_templates))
+
                 return valid_templates
             error_feedback = last_error
             _logger.warning(
-                "LOGOS REPAIR LOOP for '%s' (Attempt %d/4): %s",
+                "LOGOS REPAIR LOOP for '%s' (Attempt %d/3): %s",
                 param_name,
                 attempt,
                 error_feedback,
             )
 
-        _logger.debug("   -> ERROR: All 3 repair attempts for '%s' failed.", param_name)
+        _logger.info("   -> ERROR: All 3 repair attempts for '%s' failed.", param_name)
+        add_to_runtime_variable(RuntimeVariable.LogosRepairLoopFailed, 1)
         return None
 
     def _build_cache_key(self, method_name: str, param_name: str, type_str: str) -> str:
@@ -454,17 +472,17 @@ class TestCaseAssembler:
     ) -> dict[str, list[str]]:
         """Splits a multi-parameter STF string into distinct blocks."""
         template_dict: dict[str, list[str]] = {}
-        parts = re.split(r"---\s*TEMPLATE FOR PARAMETER:\s*([a-zA-Z0-9_]+)\s*---", stf_string)
+        parts = re.split(r"---\s*TEMPLATE FOR TYPE:\s*(.+?)\s*---", stf_string)
 
         for i in range(1, len(parts), 2):
             param_name = parts[i].strip()
             content = parts[i + 1].strip()
-            if "ANALYSIS:" in content:
+            if "EXECUTION:" in content:
                 if param_name not in template_dict:
                     template_dict[param_name] = []
                 template_dict[param_name].append(content)
 
-        if not template_dict and "ANALYSIS:" in stf_string:
+        if not template_dict and "EXECUTION:" in stf_string:
             target_key = expected_param or "UNKNOWN"
             return {target_key: [stf_string.strip()]}
 

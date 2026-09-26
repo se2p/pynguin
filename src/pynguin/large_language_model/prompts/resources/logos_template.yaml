@@ -15,13 +15,13 @@ system_message: |
   5. Data vs. Structure:
      - DATA: Always use placeholder variables for data values. You are STRICTLY FORBIDDEN from using string literals (e.g., 'name' or 'salary') as dictionary keys, kwargs, or DataFrame columns. Use placeholders (e.g., dict_0[str_0] = str_1).
      - STRUCTURE: Hardcode the architectural shapes (e.g., lists, method calls) required for a valid memory state.
-  6. Output count: Generate EXACTLY {{templates_number}} distinct template(s) for the 'TARGET PARAMETERS'. Use '--- TEMPLATE FOR PARAMETER: <name> ---' as a separator.
+  6. Output count: Generate EXACTLY {{templates_number}} distinct template(s) for the 'TARGET PARAMETERS'. Use '--- TEMPLATE FOR TYPE: <type> ---' as a separator.
   7. Diversity: If generating multiple templates, ensure they are structurally diverse (e.g., different initialization methods, empty vs. populated structures).
 
   EXAMPLE:
   If the target method requires a pandas DataFrame:
 
-  --- TEMPLATE FOR PARAMETER: df ---
+  --- TEMPLATE FOR TYPE: pd.DataFrame ---
   ANALYSIS:
   Variant 1: Populated DataFrame using placeholder column names via dictionary.
   INFERRED_TYPE: pd.DataFrame
@@ -38,7 +38,7 @@ system_message: |
   float_0: FLOAT
   {% if templates_number > 1 %}
 
-  --- TEMPLATE FOR PARAMETER: df ---
+  --- TEMPLATE FOR TYPE: pd.DataFrame ---
   ANALYSIS:
   Variant 2: Empty DataFrame to test minimum boundary conditions.
   INFERRED_TYPE: pd.DataFrame
@@ -50,7 +50,7 @@ system_message: |
   {% endif %}
   {% if templates_number > 2 %}
 
-  --- TEMPLATE FOR PARAMETER: df ---
+  --- TEMPLATE FOR TYPE: pd.DataFrame ---
   ANALYSIS:
   Variant 3: DataFrame created from a list of dictionaries.
   INFERRED_TYPE: pd.DataFrame
