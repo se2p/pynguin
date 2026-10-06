@@ -315,6 +315,11 @@ class TestCaseAssembler:
                 final_test_cases.append(main_test_case)
             else:
                 _logger.info("ERROR: final_call_stmt was None! Method call could not be generated.")
+
+        if final_test_cases:
+            add_to_runtime_variable(
+                RuntimeVariable.LogosTotalCombinedTestCases, len(final_test_cases)
+            )
         for tc in final_test_cases:
             validation_result = self.validator.validate_test_case(tc)
             if not validation_result.is_valid:
