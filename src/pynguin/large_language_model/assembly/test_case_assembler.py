@@ -315,6 +315,11 @@ class TestCaseAssembler:
                 final_test_cases.append(main_test_case)
             else:
                 _logger.info("ERROR: final_call_stmt was None! Method call could not be generated.")
+        for tc in final_test_cases:
+            validation_result = self.validator.validate_test_case(tc)
+            if not validation_result.is_valid:
+                # Counts, how often a combined testcase has an error.
+                add_to_runtime_variable(RuntimeVariable.LogosIntegrationFailures, 1)
         return final_test_cases
 
     def _generate_and_repair_parameter(  # noqa: C901, PLR0917, PLR0915
