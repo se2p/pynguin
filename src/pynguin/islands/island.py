@@ -60,6 +60,11 @@ _CONNECTION_FD_WINDOW = 16
 # File descriptors the island may open above the floor for its own connections.
 _CONNECTION_FD_HEADROOM = 1024
 
+# The island's data size is limited to this multiple of maximum_memory. The search
+# stops once its memory use exceeds maximum_memory, which it checks only after each
+# generation, so a search that grows steadily must still reach that check.
+_DATA_SIZE_LIMIT_FACTOR = 2
+
 
 @dataclasses.dataclass
 class IslandTask:
@@ -157,9 +162,9 @@ def _limit_data_size(task: IslandTask) -> None:
     string or buffer runs in native code, which a test-execution timeout cannot
     stop, and the operating system hands out such memory lazily, so the call keeps
     growing until the job's memory limit kills one of the processes. The island's
-    data size is therefore limited to maximum_memory, the memory after which a
-    search stops anyway. Such an allocation then raises a MemoryError in the test,
-    which records it like any other exception.
+    data size is therefore limited to a multiple of maximum_memory, the memory after
+    which a search stops anyway. Such an allocation then raises a MemoryError in the
+    test, which records it like any other exception.
 
     Args:
         task: The island task whose configuration holds maximum_memory.
@@ -171,14 +176,16 @@ def _limit_data_size(task: IslandTask) -> None:
     import resource  # noqa: PLC0415
 
     _soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
-    limit = maximum_memory * MaxMemoryStoppingCondition.MB_TO_BYTES
+    limit = _DATA_SIZE_LIMIT_FACTOR * maximum_memory * MaxMemoryStoppingCondition.MB_TO_BYTES
     if hard != resource.RLIM_INFINITY:
         limit = min(limit, hard)
     try:
         resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
     except (ValueError, OSError):
         _LOGGER.warning(
-            "Island %d cannot limit its data size to %d MB", task.island_id, maximum_memory
+            "Island %d cannot limit its data size to %d MB",
+            task.island_id,
+            limit // MaxMemoryStoppingCondition.MB_TO_BYTES,
         )
 
 

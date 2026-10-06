@@ -351,6 +351,20 @@ def test_limited_data_size_turns_a_huge_allocation_into_a_memory_error(tmp_path)
     assert outcome == ("MemoryError", 10**6)
 
 
+def test_data_size_limit_leaves_room_above_maximum_memory(tmp_path, monkeypatch):
+    task = _island_task(0, tmp_path)
+    task.configuration.stopping.maximum_memory = 512
+    setrlimit = MagicMock()
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (0, resource.RLIM_INFINITY))
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+    island_module._limit_data_size(task)
+
+    setrlimit.assert_called_once_with(
+        resource.RLIMIT_DATA, (2 * 512 * 1024 * 1024, resource.RLIM_INFINITY)
+    )
+
+
 def test_data_size_stays_unlimited_without_a_maximum_memory(tmp_path, monkeypatch):
     task = _island_task(0, tmp_path)
     task.configuration.stopping.maximum_memory = -1
