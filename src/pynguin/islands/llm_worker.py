@@ -32,6 +32,7 @@ from pynguin.islands.migration import (
     MigrationChannel,
     MigrationMessage,
     compute_test_case_hash,
+    pack,
     portable_test_case,
 )
 from pynguin.large_language_model.llmagent import LLMAgent
@@ -375,11 +376,13 @@ class _LLMQueryWorker:
         routing = self._task.configuration.llm_worker.immigration_routing
         if routing is config.ImmigrationRouting.TARGETED or self._broadcast_channel is None:
             self._task.result_inboxes[target_island].put(
-                LLMWorkerResult(
-                    target_island=target_island,
-                    first_line=first_line,
-                    test_case=migrant,
-                    content_hash=content_hash,
+                pack(
+                    LLMWorkerResult(
+                        target_island=target_island,
+                        first_line=first_line,
+                        test_case=migrant,
+                        content_hash=content_hash,
+                    )
                 )
             )
         else:

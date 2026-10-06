@@ -17,6 +17,7 @@ from pynguin.islands.migration import (
     build_migration_inboxes,
     compute_test_case_hash,
     portable_test_case,
+    unpack,
 )
 from tests.testcase._builders import assign, int_stmt, make_test_case, stmt
 
@@ -112,6 +113,18 @@ def test_broadcaster_has_no_own_inbox_to_drain():
         inboxes = build_migration_inboxes(2, manager)
         broadcaster = MigrationChannel.for_broadcaster(inboxes)
         assert broadcaster.drain_incoming() == []
+
+
+def test_messages_pass_through_the_manager_as_bytes():
+    with mp.Manager() as manager:
+        inboxes = build_migration_inboxes(2, manager)
+        message = _fake_message(0, "def test_0():\n    pass\n")
+
+        MigrationChannel(0, inboxes).broadcast(message)
+
+        raw = inboxes[1].get_nowait()
+        assert isinstance(raw, bytes)
+        assert unpack(raw) == message
 
 
 def test_send_to_reaches_only_the_named_destination():

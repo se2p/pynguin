@@ -16,7 +16,7 @@ import dataclasses
 import functools
 import hashlib
 import queue
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from multiprocess.reduction import ForkingPickler
 
@@ -59,6 +59,35 @@ def _can_be_sent(obj: object) -> bool:
 
 
 _can_part_be_sent = functools.cache(_can_be_sent)
+
+
+def pack(message: object) -> bytes:
+    """Pickle a message to put it into a Manager queue.
+
+    A Manager queue unpickles what is put into it and pickles it again for every
+    get. Pickling a test case again in the Manager process can pull in whole
+    module namespaces, which takes very long and can exhaust the memory. Messages
+    therefore pass through the queues as bytes that the Manager does not unpickle.
+
+    Args:
+        message: The message to put into a Manager queue.
+
+    Returns:
+        The pickled message.
+    """
+    return bytes(ForkingPickler.dumps(message))
+
+
+def unpack(raw: bytes) -> Any:
+    """Unpickle a message taken from a Manager queue.
+
+    Args:
+        raw: The pickled message, as created by pack().
+
+    Returns:
+        The message.
+    """
+    return ForkingPickler.loads(raw)
 
 
 def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
@@ -153,8 +182,9 @@ class MigrationChannel:
         Args:
             message: The message to broadcast.
         """
+        raw = pack(message)
         for inbox in self._other_inboxes:
-            inbox.put(message)
+            inbox.put(raw)
 
     def send_to(self, destination_island_id: int, message: MigrationMessage) -> None:
         """Send a migration message to one island.
@@ -163,7 +193,7 @@ class MigrationChannel:
             destination_island_id: The single island to deliver the message to.
             message: The message to send.
         """
-        self._inboxes[destination_island_id].put(message)
+        self._inboxes[destination_island_id].put(pack(message))
 
     def drain_incoming(self, max_messages: int = 256) -> list[MigrationMessage]:
         """Non-blockingly drains up to max_messages from this island's own inbox.
@@ -187,7 +217,7 @@ class MigrationChannel:
         if self._own_inbox is None:
             return None
         try:
-            return self._own_inbox.get_nowait()
+            return unpack(self._own_inbox.get_nowait())
         except queue.Empty:
             return None
 

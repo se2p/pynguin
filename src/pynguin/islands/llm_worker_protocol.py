@@ -13,6 +13,8 @@ import inspect
 import queue
 from typing import TYPE_CHECKING
 
+from pynguin.islands.migration import unpack
+
 if TYPE_CHECKING:
     import multiprocess.managers as mp_managers
 
@@ -127,7 +129,7 @@ class LLMWorkerChannel:
 
     def _try_get_nowait(self) -> LLMWorkerResult | None:
         try:
-            return self._result_inbox.get_nowait()
+            return unpack(self._result_inbox.get_nowait())
         except queue.Empty:
             return None
 
