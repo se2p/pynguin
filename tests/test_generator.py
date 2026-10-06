@@ -826,6 +826,24 @@ def test_verify_config_periodic_migration_full_per_island_uses_base_population(t
     gen._verify_config()
 
 
+def test_setup_and_check_inspects_sut_objects_with_instrumented_attribute_lookup(tmp_path):
+    project_path = Path().absolute()
+    if project_path.name == "tests":
+        project_path /= ".."  # pragma: no cover
+    gen.set_configuration(
+        config.Configuration(
+            module_name="tests.fixtures.cluster.attribute_dict",
+            project_path=str(project_path),
+            test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+            statistics_output=config.StatisticsOutputConfiguration(
+                report_dir=str(tmp_path), statistics_backend=config.StatisticsBackend.NONE
+            ),
+        )
+    )
+
+    assert gen._setup_and_check() is not None
+
+
 def test_check_sut_uses_random_false_when_random_not_loaded():
     with mock.patch.dict(sys.modules, {"random": None}):
         assert gen._check_sut_uses_random({"some_module"}) is False

@@ -21,6 +21,7 @@ from pynguin import generator
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.generator import ReturnCode, set_configuration
 from pynguin.islands.llm_worker_algorithm import IslandLLMWorkerExtension
+from pynguin.islands.migration import portable_test_case
 from pynguin.islands.migration_algorithm import IslandMigrationExtension
 from pynguin.utils.exceptions import ConfigurationException
 from pynguin.utils.logging_utils import WorkerFormatting
@@ -185,8 +186,9 @@ def island_main(
             )
             generation_result = algorithm.generate_tests()
             test_cases = [
-                chromosome.test_case.clone()
+                portable
                 for chromosome in generation_result.test_case_chromosomes
+                if (portable := portable_test_case(chromosome.test_case)) is not None
             ]
             covered_goals = [
                 cast("bg.BranchGoal", cast("bg.BranchCoverageTestFitness", target).goal)

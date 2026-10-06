@@ -180,6 +180,21 @@ def test_run_pynguin_with_islands_merges_two_islands_into_one_suite(tmp_path):
     assert "def test_" in exported_files[0].read_text()
 
 
+def test_run_pynguin_with_islands_stops_the_islands_when_collecting_a_result_fails(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        orchestrator, "_collect_island_result", MagicMock(side_effect=RuntimeError("collect"))
+    )
+    base_configuration = _base_configuration(tmp_path)
+    gen.set_configuration(base_configuration)
+
+    with pytest.raises(RuntimeError, match="collect"):
+        run_pynguin_with_islands(base_configuration)
+
+    assert mp.active_children() == []
+
+
 def test_run_pynguin_with_islands_goal_triggered_migration_produces_valid_merged_suite(tmp_path):
     base_configuration = _base_configuration(tmp_path)
     base_configuration.island.num_islands = 3
@@ -375,7 +390,19 @@ def test_start_llm_worker_starts_the_worker_and_closes_its_pipe_end():
 
 
 def _send_result(sending_connection):
-    sending_connection.send("result")
+    sending_connection.send(IslandResult(0, [], ReturnCode.OK))
+
+
+def _send_failed_result(sending_connection):
+    sending_connection.send(IslandResult(0, [], ReturnCode.SETUP_FAILED))
+
+
+def _write_a_truncated_message(sending_connection):
+    os.write(sending_connection.fileno(), b"13\n\x80garbage")
+
+
+def _send_an_unpicklable_message(sending_connection):
+    sending_connection.send_bytes(b"not a pickle")
 
 
 def _exit_without_sending(_sending_connection):
@@ -390,6 +417,25 @@ def _start_with_pipe(target):
     return process, receiving_connection
 
 
+def _report_whether_closed(connection, sending_connection):
+    sending_connection.send(connection.closed)
+
+
+def test_result_pipe_receiving_end_is_closed_in_forked_processes():
+    receiving_connection, _sending_connection = orchestrator._result_pipe()
+    probe_receiving_connection, probe_sending_connection = mp.Pipe(duplex=False)
+    process = mp.get_context("fork").Process(
+        target=_report_whether_closed, args=(receiving_connection, probe_sending_connection)
+    )
+    process.start()
+
+    closed_in_child = probe_receiving_connection.recv()
+    process.join(timeout=30)
+
+    assert closed_in_child is True
+    assert not receiving_connection.closed
+
+
 def test_collect_island_result_returns_the_sent_result_and_joins_the_process():
     process, receiving_connection = _start_with_pipe(_send_result)
 
@@ -397,12 +443,21 @@ def test_collect_island_result_returns_the_sent_result_and_joins_the_process():
         process, receiving_connection, time.monotonic() + 30
     )
 
-    assert result == "result"
+    assert result == IslandResult(0, [], ReturnCode.OK)
     assert not process.is_alive()
 
 
-def test_collect_island_result_returns_none_when_the_island_dies_without_sending():
-    process, receiving_connection = _start_with_pipe(_exit_without_sending)
+@pytest.mark.parametrize(
+    "island",
+    [
+        _send_failed_result,
+        _exit_without_sending,
+        _write_a_truncated_message,
+        _send_an_unpicklable_message,
+    ],
+)
+def test_collect_island_result_returns_none_without_a_successful_result(island):
+    process, receiving_connection = _start_with_pipe(island)
 
     result = orchestrator._collect_island_result(
         process, receiving_connection, time.monotonic() + 30

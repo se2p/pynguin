@@ -5,6 +5,8 @@
 #  SPDX-License-Identifier: MIT
 #
 import dataclasses
+import pickle  # noqa: S403
+import typing
 
 import multiprocess as mp
 
@@ -14,7 +16,9 @@ from pynguin.islands.migration import (
     build_migration_channels,
     build_migration_inboxes,
     compute_test_case_hash,
+    portable_test_case,
 )
+from tests.testcase._builders import assign, int_stmt, make_test_case, stmt
 
 
 @dataclasses.dataclass
@@ -121,3 +125,50 @@ def test_send_to_reaches_only_the_named_destination():
         assert channels[2].drain_incoming() == []
         assert channels[3].drain_incoming() == []
         assert channels[0].drain_incoming() == []
+
+
+def test_portable_test_case_keeps_a_picklable_test_case_unchanged():
+    test_case = make_test_case(int_stmt("int_0", 3), assign("list_0", "[int_0]", bound_type=list))
+
+    portable = portable_test_case(test_case)
+
+    assert portable is not None
+    assert portable is not test_case
+    assert portable.to_code() == test_case.to_code()
+    assert [s.bound_type for s in portable.statements()] == [int, list]
+
+
+def test_portable_test_case_drops_an_unpicklable_bound_type():
+    test_case = make_test_case(
+        assign("bytes_0", "b'ab'", bound_type=bytes),
+        stmt("iterator_0 = iter(bytes_0)", "iterator_0", type(iter(b""))),
+    )
+
+    portable = portable_test_case(test_case)
+
+    assert portable is not None
+    assert [s.bound_type for s in portable.statements()] == [bytes, None]
+    assert portable.to_code() == test_case.to_code()
+    restored = pickle.loads(pickle.dumps(portable))  # noqa: S301
+    assert restored.to_code() == test_case.to_code()
+
+
+def test_portable_test_case_drops_an_unpicklable_accessible_and_keeps_the_original():
+    call = stmt("int_0 = len('ab')", "int_0", int)
+    call.accessible = typing.TypeVar("_Unreachable")  # type: ignore[assignment]
+    test_case = make_test_case(call)
+
+    portable = portable_test_case(test_case)
+
+    assert portable is not None
+    assert portable.statements()[0].accessible is None
+    assert portable.statements()[0].bound_type is int
+    assert test_case.statements()[0].accessible is call.accessible
+    assert portable.to_code() == test_case.to_code()
+
+
+def test_portable_test_case_returns_none_when_the_copy_is_still_unpicklable():
+    statement = int_stmt("int_0", 3)
+    statement.assertions.append(lambda: None)  # type: ignore[arg-type]
+
+    assert portable_test_case(make_test_case(statement)) is None

@@ -28,7 +28,12 @@ from pynguin.islands.llm_worker_protocol import (
     WorkerStatsReport,
     callable_first_line,
 )
-from pynguin.islands.migration import MigrationChannel, MigrationMessage, compute_test_case_hash
+from pynguin.islands.migration import (
+    MigrationChannel,
+    MigrationMessage,
+    compute_test_case_hash,
+    portable_test_case,
+)
 from pynguin.large_language_model.llmagent import LLMAgent
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 from pynguin.utils.logging_utils import WorkerFormatting
@@ -363,14 +368,17 @@ class _LLMQueryWorker:
             self._sem.release()
 
     def _deliver(self, target_island: int, first_line: int, test_case: tc.TestCase) -> None:
-        content_hash = compute_test_case_hash(test_case)
+        migrant = portable_test_case(test_case)
+        if migrant is None:
+            return
+        content_hash = compute_test_case_hash(migrant)
         routing = self._task.configuration.llm_worker.immigration_routing
         if routing is config.ImmigrationRouting.TARGETED or self._broadcast_channel is None:
             self._task.result_inboxes[target_island].put(
                 LLMWorkerResult(
                     target_island=target_island,
                     first_line=first_line,
-                    test_case=test_case,
+                    test_case=migrant,
                     content_hash=content_hash,
                 )
             )
@@ -380,6 +388,6 @@ class _LLMQueryWorker:
                     source_island=-1,
                     covered_goal=None,
                     content_hash=content_hash,
-                    test_case=test_case,
+                    test_case=migrant,
                 )
             )

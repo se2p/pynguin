@@ -36,6 +36,12 @@ class _FakeTestCase:
     def to_code(self) -> str:
         return self.source
 
+    def clone(self) -> "_FakeTestCase":
+        return _FakeTestCase(self.source)
+
+    def statements(self) -> list:
+        return []
+
 
 class _StubTestCaseHandler:
     def get_test_cases_from_llm_results(self, raw_result, test_cluster):

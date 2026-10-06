@@ -13,9 +13,12 @@ triggers and migrant selection are handled by the calling components.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import queue
 from typing import TYPE_CHECKING
+
+from pynguin.utils.type_utils import is_type_picklable
 
 if TYPE_CHECKING:
     import multiprocess.managers as mp_managers
@@ -37,6 +40,38 @@ def compute_test_case_hash(test_case: tc.TestCase) -> str:
         The SHA-256 digest of the test case source.
     """
     return hashlib.sha256(test_case.to_code().encode()).hexdigest()
+
+
+_is_picklable = functools.cache(is_type_picklable)
+
+
+def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
+    """Return a copy of a test case that can be sent to another process.
+
+    Test cases are pickled when they cross process boundaries, and pickle refers
+    to classes and type variables by their module attribute. A statement whose
+    callable signature or bound type uses one that is not reachable that way,
+    e.g. a TypeVar not stored under its own name or an internal builtin type,
+    therefore cannot be pickled. The copy drops such a callable or type: the
+    statement keeps its code and becomes an unresolved call, like the ones the
+    LLM test deserializer creates.
+
+    Args:
+        test_case: The test case to send.
+
+    Returns:
+        The copy, or None if it cannot be pickled even so.
+    """
+    copy = test_case.clone()
+    for index, statement in enumerate(copy.statements()):
+        accessible = statement.accessible if _is_picklable(statement.accessible) else None
+        bound_type = statement.bound_type if _is_picklable(statement.bound_type) else None
+        if accessible is not statement.accessible or bound_type is not statement.bound_type:
+            copy.replace_statement(
+                index,
+                dataclasses.replace(statement, accessible=accessible, bound_type=bound_type),
+            )
+    return copy if is_type_picklable(copy) else None
 
 
 @dataclasses.dataclass
