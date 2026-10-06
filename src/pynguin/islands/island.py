@@ -22,6 +22,7 @@ import pynguin.ga.generationalgorithmfactory as gaf
 import pynguin.utils.statistics.stats as stat
 from pynguin import generator
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
+from pynguin.ga.stoppingcondition import MaxMemoryStoppingCondition
 from pynguin.generator import ReturnCode, set_configuration
 from pynguin.islands.llm_worker_algorithm import IslandLLMWorkerExtension
 from pynguin.islands.migration import portable_test_case
@@ -147,6 +148,38 @@ def _new_fds_from(floor: int) -> Iterator[bool]:
     finally:
         for placeholder in placeholders:
             os.close(placeholder)
+
+
+def _limit_data_size(task: IslandTask) -> None:
+    """Make an allocation beyond the island's memory budget fail inside the SUT call.
+
+    The islands share the memory of the job. A SUT call that allocates a huge
+    string or buffer runs in native code, which a test-execution timeout cannot
+    stop, and the operating system hands out such memory lazily, so the call keeps
+    growing until the job's memory limit kills one of the processes. The island's
+    data size is therefore limited to maximum_memory, the memory after which a
+    search stops anyway. Such an allocation then raises a MemoryError in the test,
+    which records it like any other exception.
+
+    Args:
+        task: The island task whose configuration holds maximum_memory.
+    """
+    maximum_memory = task.configuration.stopping.maximum_memory
+    if maximum_memory < 0:
+        return
+    # POSIX only, like the fork start method island mode requires.
+    import resource  # noqa: PLC0415
+
+    _soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    limit = maximum_memory * MaxMemoryStoppingCondition.MB_TO_BYTES
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    try:
+        resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
+    except (ValueError, OSError):
+        _LOGGER.warning(
+            "Island %d cannot limit its data size to %d MB", task.island_id, maximum_memory
+        )
 
 
 def _connection_fd_floor(max_int: int, constant_provider: ConstantProvider) -> int:
@@ -298,6 +331,7 @@ def island_main(
             sending_connection = _move_connections_beyond_sut_reach(
                 task, sending_connection, constant_provider
             )
+            _limit_data_size(task)
             algorithm, migration_extension = _build_algorithm(
                 task, executor, test_cluster, constant_provider
             )

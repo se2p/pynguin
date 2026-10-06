@@ -12,6 +12,7 @@ import os
 import pkgutil
 import queue
 import resource
+import sys
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -321,3 +322,41 @@ def test_island_connections_survive_the_sut_closing_every_fd_it_can_reach(tmp_pa
         assert [message.content_hash for message in drained] == ["peer-hash"]
         assert [message.content_hash for message in channels[1].drain_incoming()] == ["hash"]
         assert process.exitcode == 0
+
+
+def _allocate_after_limiting_data_size(task, sending_connection):
+    island_module._limit_data_size(task)
+    try:
+        " ".center(10**11)
+    except MemoryError:
+        sending_connection.send(("MemoryError", len(" ".center(10**6))))
+    else:
+        sending_connection.send(("allocated", 0))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Only Linux enforces RLIMIT_DATA")
+def test_limited_data_size_turns_a_huge_allocation_into_a_memory_error(tmp_path):
+    task = _island_task(0, tmp_path)
+    task.configuration.stopping.maximum_memory = 512
+    receiving_connection, sending_connection = mp.Pipe(duplex=False)
+    process = mp.get_context("fork").Process(
+        target=_allocate_after_limiting_data_size, args=(task, sending_connection)
+    )
+    process.start()
+    sending_connection.close()
+
+    outcome = receiving_connection.recv()
+    process.join(timeout=30)
+
+    assert outcome == ("MemoryError", 10**6)
+
+
+def test_data_size_stays_unlimited_without_a_maximum_memory(tmp_path, monkeypatch):
+    task = _island_task(0, tmp_path)
+    task.configuration.stopping.maximum_memory = -1
+    setrlimit = MagicMock()
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+    island_module._limit_data_size(task)
+
+    setrlimit.assert_not_called()
