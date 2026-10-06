@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
+import os
 import traceback
 from typing import TYPE_CHECKING, cast
 
 import multiprocess as mp
+import multiprocess.connection as mp_conn
 
 import pynguin.ga.generationalgorithmfactory as gaf
 import pynguin.utils.statistics.stats as stat
@@ -28,7 +31,7 @@ from pynguin.utils.logging_utils import WorkerFormatting
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    import multiprocess.connection as mp_conn
+    from collections.abc import Iterator
 
     import pynguin.configuration as config
     import pynguin.ga.coveragegoals as bg
@@ -43,6 +46,18 @@ if TYPE_CHECKING:
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# Random integers in generated tests lie within +-max_int and drift beyond it only
+# slowly through mutation. The island's own connections get file descriptors above
+# this multiple of max_int.
+_CONNECTION_FD_FLOOR_FACTOR = 4
+
+# The number of file descriptors above the floor that no integer constant of the
+# SUT may take, so that the island's own connections can use them.
+_CONNECTION_FD_WINDOW = 16
+
+# File descriptors the island may open above the floor for its own connections.
+_CONNECTION_FD_HEADROOM = 1024
 
 
 @dataclasses.dataclass
@@ -97,6 +112,105 @@ class IslandResult:
 
     search_time_ns: int = 0
     """The wall-clock time of the island's search in nanoseconds (SearchTime)."""
+
+
+@contextlib.contextmanager
+def _new_fds_from(floor: int) -> Iterator[bool]:
+    """Make the file descriptors opened inside the context get numbers >= floor.
+
+    Every free number below floor is taken by a placeholder until the context
+    exits. The open-file limit is raised for this if needed.
+
+    Args:
+        floor: The smallest file descriptor number to hand out inside the context.
+
+    Yields:
+        Whether new file descriptors get numbers >= floor; False if the open-file
+        limit cannot be raised far enough.
+    """
+    # POSIX only, like the fork start method island mode requires.
+    import resource  # noqa: PLC0415
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = floor + _CONNECTION_FD_HEADROOM
+    if soft < needed:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+        except (ValueError, OSError):
+            yield False
+            return
+    placeholders: list[int] = []
+    try:
+        while not placeholders or placeholders[-1] < floor - 1:
+            placeholders.append(os.open(os.devnull, os.O_RDONLY))
+        yield True
+    finally:
+        for placeholder in placeholders:
+            os.close(placeholder)
+
+
+def _connection_fd_floor(max_int: int, constant_provider: ConstantProvider) -> int:
+    """Find file descriptor numbers that no integer in a generated test takes.
+
+    Generated tests contain random integers within +-max_int and the integer
+    constants the constant provider knows. The floor starts above the former and
+    moves past every constant that would fall into the window of file
+    descriptors above it.
+
+    Args:
+        max_int: The largest magnitude of a random integer in a generated test.
+        constant_provider: The provider of the constants used in generated tests.
+
+    Returns:
+        The floor of the window of file descriptors for the island's connections.
+    """
+    floor = _CONNECTION_FD_FLOOR_FACTOR * max_int
+    for constant in sorted(c for c in constant_provider.get_all_constants_for(int) if c >= floor):
+        if constant >= floor + _CONNECTION_FD_WINDOW:
+            break
+        floor = constant + 1
+    return floor
+
+
+def _move_connections_beyond_sut_reach(
+    task: IslandTask,
+    sending_connection: mp_conn.Connection,
+    constant_provider: ConstantProvider,
+) -> mp_conn.Connection:
+    """Give the island's own connections file descriptors the SUT cannot reach.
+
+    The SUT code an island executes can read from, write to, or close any file
+    descriptor it gets as an integer, e.g., when it opens an int as a file name.
+    A test-execution thread that cannot be stopped can even keep reading one and
+    consume the Manager's replies, so the island waits for them forever. The
+    island's result pipe and its Manager connections therefore get file
+    descriptors that no integer in a generated test takes.
+
+    Args:
+        task: The island task with the channels whose connections to open.
+        sending_connection: The island's end of its result pipe.
+        constant_provider: The provider of the constants used in generated tests.
+
+    Returns:
+        The island's end of its result pipe to send the result through.
+    """
+    floor = _connection_fd_floor(task.configuration.test_creation.max_int, constant_provider)
+    with _new_fds_from(floor) as beyond_reach:
+        if not beyond_reach:
+            _LOGGER.warning(
+                "Island %d cannot raise its open-file limit above %d; the SUT can "
+                "reach its connections",
+                task.island_id,
+                floor,
+            )
+            return sending_connection
+        moved_connection = mp_conn.Connection(os.dup(sending_connection.fileno()), readable=False)
+        if task.migration_channel is not None:
+            task.migration_channel.open_connections()
+        if task.llm_worker_channel is not None:
+            task.llm_worker_channel.open_connections()
+    sending_connection.close()
+    return moved_connection
 
 
 def _build_algorithm(
@@ -181,6 +295,9 @@ def island_main(
             )
             generator._setup_random_number_generator()  # noqa: SLF001
             executor, test_cluster, constant_provider = setup_result
+            sending_connection = _move_connections_beyond_sut_reach(
+                task, sending_connection, constant_provider
+            )
             algorithm, migration_extension = _build_algorithm(
                 task, executor, test_cluster, constant_provider
             )

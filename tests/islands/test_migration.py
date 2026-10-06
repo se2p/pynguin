@@ -167,8 +167,18 @@ def test_portable_test_case_drops_an_unpicklable_accessible_and_keeps_the_origin
     assert portable.to_code() == test_case.to_code()
 
 
+def test_portable_test_case_keeps_an_accessible_only_the_multiprocess_pickler_can_send():
+    call = stmt("int_0 = len('ab')", "int_0", int)
+    call.accessible = lambda: None  # type: ignore[assignment]
+
+    portable = portable_test_case(make_test_case(call))
+
+    assert portable is not None
+    assert portable.statements()[0].accessible is call.accessible
+
+
 def test_portable_test_case_returns_none_when_the_copy_is_still_unpicklable():
     statement = int_stmt("int_0", 3)
-    statement.assertions.append(lambda: None)  # type: ignore[arg-type]
+    statement.assertions.append(_ for _ in ())  # type: ignore[arg-type]
 
     assert portable_test_case(make_test_case(statement)) is None

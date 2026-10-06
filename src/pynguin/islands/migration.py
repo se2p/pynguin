@@ -18,7 +18,7 @@ import hashlib
 import queue
 from typing import TYPE_CHECKING
 
-from pynguin.utils.type_utils import is_type_picklable
+from multiprocess.reduction import ForkingPickler
 
 if TYPE_CHECKING:
     import multiprocess.managers as mp_managers
@@ -42,7 +42,23 @@ def compute_test_case_hash(test_case: tc.TestCase) -> str:
     return hashlib.sha256(test_case.to_code().encode()).hexdigest()
 
 
-_is_picklable = functools.cache(is_type_picklable)
+def _can_be_sent(obj: object) -> bool:
+    """Check whether an object can be pickled the way multiprocess sends it.
+
+    Args:
+        obj: The object to check.
+
+    Returns:
+        Whether multiprocess can pickle the object.
+    """
+    try:
+        ForkingPickler.dumps(obj)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+_can_part_be_sent = functools.cache(_can_be_sent)
 
 
 def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
@@ -54,7 +70,8 @@ def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
     e.g. a TypeVar not stored under its own name or an internal builtin type,
     therefore cannot be pickled. The copy drops such a callable or type: the
     statement keeps its code and becomes an unresolved call, like the ones the
-    LLM test deserializer creates.
+    LLM test deserializer creates. The check uses the pickler multiprocess sends
+    with, which differs from the standard one in what it can pickle.
 
     Args:
         test_case: The test case to send.
@@ -64,14 +81,14 @@ def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
     """
     copy = test_case.clone()
     for index, statement in enumerate(copy.statements()):
-        accessible = statement.accessible if _is_picklable(statement.accessible) else None
-        bound_type = statement.bound_type if _is_picklable(statement.bound_type) else None
+        accessible = statement.accessible if _can_part_be_sent(statement.accessible) else None
+        bound_type = statement.bound_type if _can_part_be_sent(statement.bound_type) else None
         if accessible is not statement.accessible or bound_type is not statement.bound_type:
             copy.replace_statement(
                 index,
                 dataclasses.replace(statement, accessible=accessible, bound_type=bound_type),
             )
-    return copy if is_type_picklable(copy) else None
+    return copy if _can_be_sent(copy) else None
 
 
 @dataclasses.dataclass
@@ -121,6 +138,14 @@ class MigrationChannel:
             A channel that can only broadcast(), never drain_incoming().
         """
         return cls(None, inboxes)
+
+    def open_connections(self) -> None:
+        """Opens this thread's connection to the Manager holding the inboxes now.
+
+        The inbox proxies otherwise open it on first use.
+        """
+        for inbox in self._inboxes.values():
+            inbox.qsize()
 
     def broadcast(self, message: MigrationMessage) -> None:
         """Sends a message to every other island's inbox, not this island's own.

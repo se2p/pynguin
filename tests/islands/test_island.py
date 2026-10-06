@@ -8,8 +8,10 @@
 
 import importlib
 import inspect
+import os
 import pkgutil
 import queue
+import resource
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -23,6 +25,7 @@ import pynguin.ga.generationalgorithmfactory as gaf
 import pynguin.ga.testcasechromosomefactory as tccf
 import pynguin.islands
 from pynguin import generator
+from pynguin.analyses.constants import EmptyConstantProvider
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.generationalgorithm import GenerationAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
@@ -37,7 +40,7 @@ from pynguin.islands import orchestrator
 from pynguin.islands.island import IslandTask, island_main
 from pynguin.islands.llm_worker_algorithm import IslandLLMWorkerExtension
 from pynguin.islands.llm_worker_protocol import LLMWorkerChannel
-from pynguin.islands.migration import MigrationChannel
+from pynguin.islands.migration import MigrationChannel, MigrationMessage, build_migration_channels
 from pynguin.islands.migration_algorithm import IslandMigrationExtension
 from pynguin.utils.exceptions import ConfigurationException
 
@@ -250,3 +253,71 @@ def test_only_lldynamosa_subclasses_dynamosa_across_pynguin():
                 subclasses.add(cls)
 
     assert subclasses == {LLDynaMOSAAlgorithm}
+
+
+def test_new_fds_from_hands_out_numbers_from_the_floor_only_inside_the_context():
+    with island_module._new_fds_from(512) as beyond_floor:
+        inside = os.open(os.devnull, os.O_RDONLY)
+    outside = os.open(os.devnull, os.O_RDONLY)
+    os.close(inside)
+    os.close(outside)
+
+    assert beyond_floor is True
+    assert inside >= 512
+    assert outside < 512
+
+
+def test_new_fds_from_reports_when_the_open_file_limit_cannot_be_raised(monkeypatch):
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (64, 64))
+    monkeypatch.setattr(resource, "setrlimit", MagicMock(side_effect=ValueError))
+
+    with island_module._new_fds_from(512) as beyond_floor:
+        fd = os.open(os.devnull, os.O_RDONLY)
+    os.close(fd)
+
+    assert beyond_floor is False
+    assert fd < 512
+
+
+def test_connection_fd_floor_starts_above_the_random_integers():
+    assert island_module._connection_fd_floor(128, EmptyConstantProvider()) == 512
+
+
+def test_connection_fd_floor_moves_past_constants_in_its_window():
+    provider = MagicMock()
+    provider.get_all_constants_for.return_value = [3, 512, 515, 600]
+
+    assert island_module._connection_fd_floor(128, provider) == 516
+
+
+def _island_whose_sut_closes_every_reachable_fd(task, sending_connection, floor):
+    sending_connection = island_module._move_connections_beyond_sut_reach(
+        task, sending_connection, EmptyConstantProvider()
+    )
+    os.closerange(3, floor)
+    task.migration_channel.broadcast(MigrationMessage(0, None, "hash", "migrant"))  # type: ignore[arg-type]
+    sending_connection.send(task.migration_channel.drain_incoming())
+
+
+def test_island_connections_survive_the_sut_closing_every_fd_it_can_reach(tmp_path):
+    task = _island_task(0, tmp_path)
+    task.configuration.test_creation.max_int = 128
+    floor = island_module._CONNECTION_FD_FLOOR_FACTOR * 128
+    with mp.Manager() as manager:
+        channels = build_migration_channels(2, manager)
+        channels[1].broadcast(MigrationMessage(1, None, "peer-hash", "peer"))  # type: ignore[arg-type]
+        task.migration_channel = channels[0]
+        receiving_connection, sending_connection = mp.Pipe(duplex=False)
+        process = mp.get_context("fork").Process(
+            target=_island_whose_sut_closes_every_reachable_fd,
+            args=(task, sending_connection, floor),
+        )
+        process.start()
+        sending_connection.close()
+
+        drained = receiving_connection.recv()
+        process.join(timeout=30)
+
+        assert [message.content_hash for message in drained] == ["peer-hash"]
+        assert [message.content_hash for message in channels[1].drain_incoming()] == ["hash"]
+        assert process.exitcode == 0

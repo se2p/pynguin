@@ -92,6 +92,14 @@ class LLMWorkerChannel:
         self._status_queue = status_queue
         self._result_inbox = result_inbox
 
+    def open_connections(self) -> None:
+        """Opens this thread's connection to the Manager holding the queues now.
+
+        The queue proxies otherwise open it on first use.
+        """
+        self._status_queue.qsize()
+        self._result_inbox.qsize()
+
     def report(self, status: StatusReport) -> None:
         """Sends a status report to the worker's shared inbox.
 
