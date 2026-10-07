@@ -319,12 +319,17 @@ MODULE_LOGGING_REDIRECT = "tests.fixtures.examples.logging_redirect"
 
 
 def test_timed_out_thread_that_cannot_be_stopped_does_not_reach_pynguin_logging(
-    subject_properties: SubjectProperties,
+    subject_properties: SubjectProperties, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pynguin logs nothing through a root logger handler that a stuck SUT thread installed.
 
     The SUT's handler is instrumented and aborts outside the test-execution thread.
+    The thread cannot be stopped because no exception can be raised in it. A real
+    pending exception would make Python 3.11 hang in ``join`` under coverage.
     """
+    monkeypatch.setattr(
+        "pynguin.testcase.execution._raise_in_thread", lambda _thread, _exception_type: False
+    )
     with _executor_for(
         MODULE_LOGGING_REDIRECT, subject_properties, maximum_test_execution_timeout=1
     ) as executor:
