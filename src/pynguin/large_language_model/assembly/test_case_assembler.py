@@ -295,9 +295,9 @@ class TestCaseAssembler:
                 optional_params,
                 param_options_map,
                 req_dict,
-                none_options,
-                target_callable,
-                final_test_cases,
+                none_options=none_options,
+                target_callable=target_callable,
+                final_test_cases=final_test_cases,
             )
 
             # 3. Pairwise interactions
@@ -307,8 +307,8 @@ class TestCaseAssembler:
                     param_options_map,
                     req_dict,
                     none_options,
-                    target_callable,
-                    final_test_cases,
+                    target_callable=target_callable,
+                    final_test_cases=final_test_cases,
                 )
 
         if final_test_cases:
