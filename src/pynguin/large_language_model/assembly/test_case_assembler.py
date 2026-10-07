@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import itertools
 import logging
 import re
@@ -263,69 +265,265 @@ class TestCaseAssembler:
         param_options: list[list[tuple[TestCase, str, str]]],
         target_callable: GenericCallableAccessibleObject,
     ) -> list[TestCase]:
-        """Combines parameter options into a Cartesian product of valid test cases."""
-        final_test_cases = []
-        for combination in itertools.product(*param_options):
-            main_test_case = TestCase()
-            param_vars = {}
+        """Combines parameters intelligently."""
+        final_test_cases: list[TestCase] = []
+        parameters = target_callable.inferred_signature.original_parameters
 
-            # B007: Rename original_var to _original_var
-            for temp_tc, p_name, _original_var in combination:
-                start_idx = len(main_test_case.statements())
-                main_test_case.append_test_case(temp_tc)
-                renamed_var = None
-                for stmt in reversed(main_test_case.statements()[start_idx:]):
-                    if stmt.bound_variable:
-                        renamed_var = stmt.bound_variable
-                        break
-                param_vars[p_name] = renamed_var
+        sig_params = self._get_signature_parameters(target_callable)
+        required_params, optional_params, param_options_map = self._prepare_param_options(
+            parameters, param_options, sig_params
+        )
 
-            if isinstance(target_callable, GenericMethod) and "self" not in param_vars:
-                receiver_var = main_test_case.next_var_name()
-                class_name = target_callable.owner.name if target_callable.owner else "object"
-                instantiate_node = cst.SimpleStatementLine(
-                    body=[
-                        cst.Assign(
-                            targets=[cst.AssignTarget(target=cst.Name(receiver_var))],
-                            value=cst.Call(
-                                func=cst.Attribute(
-                                    value=cst.Name(
-                                        get_module_alias(config.configuration.module_name)
-                                    ),
-                                    attr=cst.Name(class_name),
-                                )
-                            ),
-                        )
-                    ]
-                )
-                main_test_case.add_statement(
-                    Statement(
-                        node=instantiate_node,
-                        bound_variable=receiver_var,
-                        bound_type=target_callable.owner,
-                    )
-                )
-                param_vars["self"] = receiver_var
+        if required_params and any(not param_options_map[p] for p in required_params):
+            return []
 
-            final_call_stmt = self._create_target_call_statement(
-                target_callable, param_vars, main_test_case
+        req_combinations = self._get_required_combinations(required_params, param_options_map)
+
+        for req_combo in req_combinations:
+            req_dict = {required_params[i]: req_combo[i] for i in range(len(required_params))}
+            none_options = self._build_none_options(optional_params)
+
+            # 1. Base combination (all optional parameters set to None)
+            base_dict = {**req_dict, **none_options}
+            base_tc = self._assemble_tc(base_dict, target_callable)
+            if base_tc:
+                self._validate_and_store_tc(base_tc, final_test_cases)
+
+            # 2. Single delta combinations
+            self._process_delta_combinations(
+                required_params,
+                optional_params,
+                param_options_map,
+                req_dict,
+                none_options,
+                target_callable,
+                final_test_cases,
             )
-            if final_call_stmt:
-                main_test_case.add_statement(final_call_stmt)
-                final_test_cases.append(main_test_case)
-            else:
-                _logger.info("ERROR: final_call_stmt was None! Method call could not be generated.")
+
+            # 3. Pairwise interactions
+            if len(optional_params) >= 2:
+                self._process_pairwise_combinations(
+                    optional_params,
+                    param_options_map,
+                    req_dict,
+                    none_options,
+                    target_callable,
+                    final_test_cases,
+                )
 
         if final_test_cases:
             add_to_runtime_variable(
                 RuntimeVariable.LogosTotalCombinedTestCases, len(final_test_cases)
             )
-        for tc in final_test_cases:
-            validation_result = self.validator.validate_test_case(tc)
-            if not validation_result.is_valid:
-                # Counts, how often a combined testcase has an error.
-                add_to_runtime_variable(RuntimeVariable.LogosIntegrationFailures, 1)
+
+        _logger.info(
+            "Successfully created %d valid combination(s) via "
+            "Smart Delta Strategy with Pairwise Interactions!",
+            len(final_test_cases),
+        )
         return final_test_cases
+
+    @staticmethod
+    def _get_signature_parameters(target_callable: GenericCallableAccessibleObject) -> dict:
+        """Safely extracts signature parameters using contextlib.suppress."""
+        sig_params = {}
+        if hasattr(target_callable, "callable") and callable(target_callable.callable):
+            with contextlib.suppress(ValueError, TypeError):
+                sig_params = inspect.signature(target_callable.callable).parameters
+        return sig_params
+
+    def _prepare_param_options(
+        self,
+        parameters: dict,
+        param_options: list[list[tuple[TestCase, str, str]]],
+        sig_params: dict,
+    ) -> tuple[list[str], list[str], dict[str, list[tuple[TestCase, str, str]]]]:
+        """Classifies parameters into required/optional and prepares options."""
+        required_params = []
+        optional_params = []
+        param_options_map = {}
+
+        for idx, (param_name, param_type) in enumerate(parameters.items()):
+            options = param_options[idx] if idx < len(param_options) else []
+
+            is_optional = False
+            sig_param = sig_params.get(param_name)
+            if sig_param is not None and sig_param.default != inspect.Parameter.empty:
+                is_optional = True
+            type_str = str(param_type)
+            if "None" in type_str or "Optional" in type_str:
+                is_optional = True
+
+            if not options and is_optional:
+                temp_tc = TestCase()
+                var_name = self._inject_none(temp_tc)
+                options = [(temp_tc, param_name, var_name)]
+
+            param_options_map[param_name] = options
+
+            if is_optional:
+                optional_params.append(param_name)
+            else:
+                required_params.append(param_name)
+                if not options:
+                    _logger.info(
+                        "ERROR: Required parameter '%s' has no options. Aborting.", param_name
+                    )
+
+        return required_params, optional_params, param_options_map
+
+    @staticmethod
+    def _get_required_combinations(required_params: list[str], param_options_map: dict) -> list:
+        """Generates the Cartesian product for required parameters."""
+        req_options_lists = [param_options_map[p] for p in required_params]
+        return list(itertools.product(*req_options_lists)) if req_options_lists else [()]
+
+    def _build_none_options(self, optional_params: list[str]) -> dict:
+        """Creates a dictionary with None options for all optional parameters."""
+        none_options = {}
+        for opt_p in optional_params:
+            temp_tc = TestCase()
+            var_name = self._inject_none(temp_tc)
+            none_options[opt_p] = (temp_tc, opt_p, var_name)
+        return none_options
+
+    def _assemble_tc(
+        self,
+        chosen_options_dict: dict[str, tuple[TestCase, str, str]],
+        target_callable: GenericCallableAccessibleObject,
+    ) -> TestCase | None:
+        """Assembles a complete test case from the selected parameter options."""
+        main_test_case = TestCase()
+        param_vars = {}
+
+        for p_name, (temp_tc, _, _) in chosen_options_dict.items():
+            start_idx = len(main_test_case.statements())
+            main_test_case.append_test_case(temp_tc)
+            renamed_var = None
+            for stmt in reversed(main_test_case.statements()[start_idx:]):
+                if stmt.bound_variable:
+                    renamed_var = stmt.bound_variable
+                    break
+            param_vars[p_name] = renamed_var
+
+        if isinstance(target_callable, GenericMethod) and "self" not in param_vars:
+            receiver_var = main_test_case.next_var_name()
+            class_name = target_callable.owner.name if target_callable.owner else "object"
+            instantiate_node = cst.SimpleStatementLine(
+                body=[
+                    cst.Assign(
+                        targets=[cst.AssignTarget(target=cst.Name(receiver_var))],
+                        value=cst.Call(
+                            func=cst.Attribute(
+                                value=cst.Name(get_module_alias(config.configuration.module_name)),
+                                attr=cst.Name(class_name),
+                            )
+                        ),
+                    )
+                ]
+            )
+            main_test_case.add_statement(
+                Statement(
+                    node=instantiate_node,
+                    bound_variable=receiver_var,
+                    bound_type=target_callable.owner,
+                )
+            )
+            param_vars["self"] = receiver_var
+
+        final_call_stmt = self._create_target_call_statement(
+            target_callable, param_vars, main_test_case
+        )
+        if final_call_stmt:
+            main_test_case.add_statement(final_call_stmt)
+            return main_test_case
+        return None
+
+    def _validate_and_store_tc(self, tc: TestCase, final_test_cases: list[TestCase]) -> None:
+        """Validates a test case and appends it to the final list upon success."""
+        val_res = self.validator.validate_test_case(tc)
+        if val_res.is_valid:
+            final_test_cases.append(tc)
+            add_to_runtime_variable(RuntimeVariable.LogosIntegrationSuccesses, 1)
+        else:
+            add_to_runtime_variable(RuntimeVariable.LogosIntegrationFailures, 1)
+
+    def _process_delta_combinations(
+        self,
+        required_params: list[str],
+        optional_params: list[str],
+        param_options_map: dict,
+        req_dict: dict,
+        *,
+        none_options: dict,
+        target_callable: GenericCallableAccessibleObject,
+        final_test_cases: list[TestCase],
+    ) -> None:
+        """Performs delta combinations for individual optional parameters."""
+        for opt_p in optional_params:
+            for opt_item in param_options_map[opt_p]:
+                is_none_val = any("None" in str(stmt.node) for stmt in opt_item[0].statements())
+                if is_none_val:
+                    continue
+
+                delta_dict = {**req_dict}
+                for other_p in optional_params:
+                    if other_p == opt_p:
+                        delta_dict[other_p] = opt_item
+                    else:
+                        delta_dict[other_p] = none_options[other_p]
+
+                delta_tc = self._assemble_tc(delta_dict, target_callable)
+                if delta_tc:
+                    self._validate_and_store_tc(delta_tc, final_test_cases)
+
+    def _process_pairwise_combinations(
+        self,
+        optional_params: list[str],
+        param_options_map: dict,
+        req_dict: dict,
+        none_options: dict,
+        *,
+        target_callable: GenericCallableAccessibleObject,
+        final_test_cases: list[TestCase],
+    ) -> None:
+        """Performs pairwise combinations for optional parameters."""
+        for pair in itertools.combinations(optional_params, 2):
+            for item1 in param_options_map[pair[0]]:
+                if any("None" in str(stmt.node) for stmt in item1[0].statements()):
+                    continue
+                for item2 in param_options_map[pair[1]]:
+                    if any("None" in str(stmt.node) for stmt in item2[0].statements()):
+                        continue
+
+                    pair_dict = {**req_dict}
+                    for other_p in optional_params:
+                        if other_p == pair[0]:
+                            pair_dict[other_p] = item1
+                        elif other_p == pair[1]:
+                            pair_dict[other_p] = item2
+                        else:
+                            pair_dict[other_p] = none_options[other_p]
+
+                    pair_tc = self._assemble_tc(pair_dict, target_callable)
+                    if pair_tc:
+                        self._validate_and_store_tc(pair_tc, final_test_cases)
+
+    def _inject_none(self, test_case: TestCase) -> str:
+        """Injects a None declaration."""
+        var_name = test_case.next_var_name()
+        assign_node = cst.SimpleStatementLine(
+            body=[
+                cst.Assign(
+                    targets=[cst.AssignTarget(target=cst.Name(var_name))],
+                    value=cst.Name("None"),
+                )
+            ]
+        )
+        test_case.add_statement(
+            Statement(node=assign_node, bound_variable=var_name, bound_type=type(None))
+        )
+        return var_name
 
     def _generate_and_repair_parameter(  # noqa: C901, PLR0917, PLR0915
         self,
@@ -480,21 +678,30 @@ class TestCaseAssembler:
     def _split_stf_response(
         self, stf_string: str, expected_param: str | None = None
     ) -> dict[str, list[str]]:
-        """Splits a multi-parameter STF string into distinct blocks."""
+        """Splits a multi-parameter STF string into distinct blocks with enhanced robustness."""
         template_dict: dict[str, list[str]] = {}
-        parts = re.split(r"---\s*TEMPLATE FOR TYPE:\s*(.+?)\s*---", stf_string)
+
+        pattern = r"---\s*TEMPLATE FOR (?:TYPE|PARAMETER|VAR):\s*(.+?)\s*---"
+        parts = re.split(pattern, stf_string, flags=re.IGNORECASE)
 
         for i in range(1, len(parts), 2):
             param_name = parts[i].strip()
             content = parts[i + 1].strip()
+
+            content = re.sub(r"^```(?:python)?\s*\n?", "", content, flags=re.MULTILINE)
+            content = re.sub(r"\n?```\s*$", "", content, flags=re.MULTILINE)
+            content = content.strip()
+
             if "EXECUTION:" in content:
                 if param_name not in template_dict:
                     template_dict[param_name] = []
                 template_dict[param_name].append(content)
 
         if not template_dict and "EXECUTION:" in stf_string:
+            cleaned_str = re.sub(r"^```(?:python)?\s*\n?", "", stf_string, flags=re.MULTILINE)
+            cleaned_str = re.sub(r"\n?```\s*$", "", cleaned_str, flags=re.MULTILINE)
             target_key = expected_param or "UNKNOWN"
-            return {target_key: [stf_string.strip()]}
+            return {target_key: [cleaned_str.strip()]}
 
         return template_dict
 

@@ -85,7 +85,7 @@ class STFTemplateParser:
     def _extract_execution_code(self, llm_output: str) -> str | None:
         """Extracts the python execution code block from the STF output."""
         execution_match = re.search(
-            r"EXECUTION:\n(.*?)(?:\n\n|\nPLACEHOLDERS:|$)", llm_output, re.DOTALL
+            r"EXECUTION:\s*\r?\n(.*?)(?:\n\s*PLACEHOLDERS:|$)", llm_output, re.DOTALL
         )
         if not execution_match:
             _logger.warning("No EXECUTION block found in STF output.")
@@ -122,7 +122,6 @@ class STFTemplateParser:
 
             value = first_stmt.value
 
-            # Checks if the assigned value is one of our predefined primitive placeholders
             if isinstance(value, cst.Name) and value.value in PLACEHOLDER_MAP:
                 placeholder_key = value.value
                 cst_literal, python_type = PLACEHOLDER_MAP[placeholder_key]

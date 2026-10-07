@@ -595,6 +595,7 @@ class RuntimeVariable(str, enum.Enum):
     LogosRepairLoopFailed = "LogosRepairLoopFailed"
     LogosIntegrationFailures = "LogosIntegrationFailures"
     LogosTotalCombinedTestCases = "LogosTotalCombinedTestCases"
+    LogosIntegrationSuccesses = "LogosIntegrationSuccesses"
 
     def __repr__(self):
         return f"{self.name}"
