@@ -20,6 +20,7 @@ from pynguin.ga.testcasechromosome import TestCaseChromosome
 from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
 from pynguin.large_language_model.generation.template_generator import TemplateGenerator
 from pynguin.large_language_model.llmagent import get_module_source_code
+from pynguin.utils import randomness
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 if TYPE_CHECKING:
@@ -137,7 +138,21 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
 
         while len(population) < desired_llm_count:
             seed_to_clone = random.choice(llm_seeds_base)  # noqa: S311
-            population.append(seed_to_clone.clone())
+            cloned_ch = seed_to_clone.clone()
+
+            mutated = False
+            for i in range(cloned_ch.test_case.size()):
+                if randomness.next_float() < 0.8 and self.test_factory.mutate_value(
+                    cloned_ch.test_case, i
+                ):
+                    mutated = True
+
+            if not mutated and cloned_ch.test_case.size() > 0:
+                for i in range(cloned_ch.test_case.size()):
+                    if self.test_factory.mutate_value(cloned_ch.test_case, i):
+                        break
+
+            population.append(cloned_ch)
 
         return population
 
