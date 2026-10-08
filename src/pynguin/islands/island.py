@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import logging
 import os
+import signal
+import threading
 import traceback
 from typing import TYPE_CHECKING, cast
 
@@ -36,6 +39,7 @@ if TYPE_CHECKING:
 
     import pynguin.configuration as config
     import pynguin.ga.coveragegoals as bg
+    import pynguin.ga.testsuitechromosome as tsc
     import pynguin.testcase.testcase as tc
     from pynguin.analyses.constants import ConstantProvider
     from pynguin.analyses.module import ModuleTestCluster
@@ -62,8 +66,24 @@ _CONNECTION_FD_HEADROOM = 1024
 
 # The island's data size is limited to this multiple of maximum_memory. The search
 # stops once its memory use exceeds maximum_memory, which it checks only after each
-# generation, so a search that grows steadily must still reach that check.
+# generation, so a search that grows steadily must reach that check well before the
+# limit: close to the limit, Python cannot even raise a MemoryError and aborts.
 _DATA_SIZE_LIMIT_FACTOR = 2
+
+# Seconds an island's search may run beyond maximum_search_time before the island
+# interrupts it, well before the orchestrator stops waiting for its result.
+_SEARCH_OVERRUN_GRACE_SECONDS = 60
+
+# Seconds between two interrupts of an island's search that overran its time.
+_SEARCH_INTERRUPT_INTERVAL_SECONDS = 1
+
+# The message of the RuntimeError raised when no thread can be started, e.g., because
+# the stacks of test-execution threads that could not be stopped used up the data size.
+_CANNOT_START_THREAD = "can't start new thread"
+
+
+class _SearchOverrunError(Exception):
+    """Raised in an island's main thread when its search overran its time."""
 
 
 @dataclasses.dataclass
@@ -155,27 +175,33 @@ def _new_fds_from(floor: int) -> Iterator[bool]:
             os.close(placeholder)
 
 
-def _limit_data_size(task: IslandTask) -> None:
-    """Make an allocation beyond the island's memory budget fail inside the SUT call.
+@contextlib.contextmanager
+def _limited_data_size(task: IslandTask) -> Iterator[None]:
+    """Make an allocation beyond the island's memory budget fail during its search.
 
     The islands share the memory of the job. A SUT call that allocates a huge
     string or buffer runs in native code, which a test-execution timeout cannot
     stop, and the operating system hands out such memory lazily, so the call keeps
     growing until the job's memory limit kills one of the processes. The island's
     data size is therefore limited to a multiple of maximum_memory, the memory after
-    which a search stops anyway. Such an allocation then raises a MemoryError in the
-    test, which records it like any other exception.
+    which a search stops anyway. Such an allocation in a test raises a MemoryError,
+    which the test records like any other exception; one in the search ends it.
+    The previous limit applies again afterwards, when the island builds its result.
 
     Args:
         task: The island task whose configuration holds maximum_memory.
+
+    Yields:
+        Nothing; the limit applies inside the context.
     """
     maximum_memory = task.configuration.stopping.maximum_memory
     if maximum_memory < 0:
+        yield
         return
     # POSIX only, like the fork start method island mode requires.
     import resource  # noqa: PLC0415
 
-    _soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
     limit = _DATA_SIZE_LIMIT_FACTOR * maximum_memory * MaxMemoryStoppingCondition.MB_TO_BYTES
     if hard != resource.RLIM_INFINITY:
         limit = min(limit, hard)
@@ -187,6 +213,97 @@ def _limit_data_size(task: IslandTask) -> None:
             task.island_id,
             limit // MaxMemoryStoppingCondition.MB_TO_BYTES,
         )
+        yield
+        return
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_DATA, (soft, hard))
+
+
+@contextlib.contextmanager
+def _interrupting_overrun(search_time: float) -> Iterator[None]:
+    """Interrupt the island's search once it overran its search time.
+
+    A test-execution thread that is stopped while holding a lock of the SUT, e.g.,
+    tqdm's write lock, leaves the lock held. The garbage collector runs the SUT's
+    finalizers in whichever thread allocates, so the island's main thread can wait
+    forever for that lock in a finalizer and never send its result. Once the search
+    overran its time by a grace period, the main thread is therefore interrupted
+    every second by a signal whose handler raises a _SearchOverrunError. Python
+    ignores an exception raised in a finalizer, so the search goes on and ends at
+    its next check of the search time; elsewhere the exception ends the search.
+
+    Args:
+        search_time: The search time in seconds, negative for none.
+
+    Yields:
+        Nothing; the search runs inside the context.
+    """
+    if search_time < 0:
+        yield
+        return
+    searching = True
+    interrupted = False
+    done = threading.Event()
+    main_thread_id = threading.get_ident()
+
+    def raise_overrun(_signal_number: int, _frame: object) -> None:
+        if searching:
+            raise _SearchOverrunError
+
+    def interrupt_when_overrun() -> None:
+        nonlocal interrupted
+        if done.wait(search_time + _SEARCH_OVERRUN_GRACE_SECONDS):
+            return
+        while True:
+            interrupted = True
+            signal.pthread_kill(main_thread_id, signal.SIGUSR1)
+            if done.wait(_SEARCH_INTERRUPT_INTERVAL_SECONDS):
+                return
+
+    previous_handler = signal.signal(signal.SIGUSR1, raise_overrun)
+    watchdog = threading.Thread(target=interrupt_when_overrun, daemon=True)
+    watchdog.start()
+    try:
+        yield
+    finally:
+        searching = False
+        done.set()
+        watchdog.join()
+        # A signal sent just before can still arrive; the handler then does nothing.
+        if not interrupted:
+            signal.signal(signal.SIGUSR1, previous_handler)
+
+
+def _search(task: IslandTask, algorithm: GenerationAlgorithm) -> tsc.TestSuiteChromosome:
+    """Run the island's search within its memory budget and time.
+
+    A search that runs out of the island's memory, which includes being unable to
+    start a test-execution thread, or overran its time ends early with the archive
+    it has, so the island still sends what it found.
+
+    Args:
+        task: The island task whose configuration holds the memory budget and time.
+        algorithm: The island's search algorithm.
+
+    Returns:
+        The test suite of the search.
+    """
+    try:
+        with (
+            _limited_data_size(task),
+            _interrupting_overrun(task.configuration.stopping.maximum_search_time),
+        ):
+            return algorithm.generate_tests()
+    except (MemoryError, RuntimeError, _SearchOverrunError) as error:
+        if isinstance(error, RuntimeError) and str(error) != _CANNOT_START_THREAD:
+            raise
+        _LOGGER.warning(
+            "Island %d ends its search early after %s", task.island_id, type(error).__name__
+        )
+        algorithm.after_search_finish()
+        return algorithm.create_test_suite(algorithm.archive.solutions)
 
 
 def _connection_fd_floor(max_int: int, constant_provider: ConstantProvider) -> int:
@@ -338,11 +455,14 @@ def island_main(
             sending_connection = _move_connections_beyond_sut_reach(
                 task, sending_connection, constant_provider
             )
-            _limit_data_size(task)
             algorithm, migration_extension = _build_algorithm(
                 task, executor, test_cluster, constant_provider
             )
-            generation_result = algorithm.generate_tests()
+            generation_result = _search(task, algorithm)
+            # The garbage collector would run SUT finalizers, which can wait forever
+            # for a lock a stopped test-execution thread left held; the island exits
+            # right after sending its result.
+            gc.disable()
             test_cases = [
                 portable
                 for chromosome in generation_result.test_case_chromosomes

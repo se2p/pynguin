@@ -13,6 +13,8 @@ import pkgutil
 import queue
 import resource
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -324,14 +326,15 @@ def test_island_connections_survive_the_sut_closing_every_fd_it_can_reach(tmp_pa
         assert process.exitcode == 0
 
 
-def _allocate_after_limiting_data_size(task, sending_connection):
-    island_module._limit_data_size(task)
-    try:
-        " ".center(10**11)
-    except MemoryError:
-        sending_connection.send(("MemoryError", len(" ".center(10**6))))
-    else:
-        sending_connection.send(("allocated", 0))
+def _allocate_with_limited_data_size(task, sending_connection):
+    with island_module._limited_data_size(task):
+        try:
+            " ".center(10**11)
+        except MemoryError:
+            outcome = "MemoryError"
+        else:
+            outcome = "allocated"
+    sending_connection.send((outcome, len(" ".center(6 * 10**8))))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Only Linux enforces RLIMIT_DATA")
@@ -340,7 +343,7 @@ def test_limited_data_size_turns_a_huge_allocation_into_a_memory_error(tmp_path)
     task.configuration.stopping.maximum_memory = 512
     receiving_connection, sending_connection = mp.Pipe(duplex=False)
     process = mp.get_context("fork").Process(
-        target=_allocate_after_limiting_data_size, args=(task, sending_connection)
+        target=_allocate_with_limited_data_size, args=(task, sending_connection)
     )
     process.start()
     sending_connection.close()
@@ -348,21 +351,22 @@ def test_limited_data_size_turns_a_huge_allocation_into_a_memory_error(tmp_path)
     outcome = receiving_connection.recv()
     process.join(timeout=30)
 
-    assert outcome == ("MemoryError", 10**6)
+    assert outcome == ("MemoryError", 6 * 10**8)
 
 
-def test_data_size_limit_leaves_room_above_maximum_memory(tmp_path, monkeypatch):
+def test_data_size_is_limited_above_maximum_memory_during_the_search_only(tmp_path, monkeypatch):
     task = _island_task(0, tmp_path)
     task.configuration.stopping.maximum_memory = 512
     setrlimit = MagicMock()
-    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (0, resource.RLIM_INFINITY))
+    monkeypatch.setattr(resource, "getrlimit", lambda _resource: (7, resource.RLIM_INFINITY))
     monkeypatch.setattr(resource, "setrlimit", setrlimit)
 
-    island_module._limit_data_size(task)
+    with island_module._limited_data_size(task):
+        setrlimit.assert_called_once_with(
+            resource.RLIMIT_DATA, (2 * 512 * 1024 * 1024, resource.RLIM_INFINITY)
+        )
 
-    setrlimit.assert_called_once_with(
-        resource.RLIMIT_DATA, (2 * 512 * 1024 * 1024, resource.RLIM_INFINITY)
-    )
+    setrlimit.assert_called_with(resource.RLIMIT_DATA, (7, resource.RLIM_INFINITY))
 
 
 def test_data_size_stays_unlimited_without_a_maximum_memory(tmp_path, monkeypatch):
@@ -371,6 +375,80 @@ def test_data_size_stays_unlimited_without_a_maximum_memory(tmp_path, monkeypatc
     setrlimit = MagicMock()
     monkeypatch.setattr(resource, "setrlimit", setrlimit)
 
-    island_module._limit_data_size(task)
+    with island_module._limited_data_size(task):
+        pass
 
     setrlimit.assert_not_called()
+
+
+class _WaitsInFinalizer:
+    def __init__(self, lock):
+        self._lock = lock
+
+    def __del__(self):
+        with self._lock:
+            pass
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_overrun_interrupt_releases_a_finalizer_waiting_for_a_lock_left_held(monkeypatch):
+    monkeypatch.setattr(island_module, "_SEARCH_OVERRUN_GRACE_SECONDS", 0)
+    lock = threading.Lock()
+    lock.acquire()
+    searched_on = False
+
+    with island_module._interrupting_overrun(0.1):
+        _WaitsInFinalizer(lock)
+        searched_on = True
+
+    assert searched_on
+
+
+def test_overrun_interrupt_ends_a_search_waiting_outside_a_finalizer(monkeypatch):
+    monkeypatch.setattr(island_module, "_SEARCH_OVERRUN_GRACE_SECONDS", 0)
+    lock = threading.Lock()
+    lock.acquire()
+
+    with (
+        pytest.raises(island_module._SearchOverrunError),
+        island_module._interrupting_overrun(0.1),
+    ):
+        lock.acquire()
+
+
+def test_search_within_its_time_is_not_interrupted():
+    with island_module._interrupting_overrun(60):
+        time.sleep(0.2)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        MemoryError(),
+        RuntimeError("can't start new thread"),
+        island_module._SearchOverrunError(),
+    ],
+)
+def test_search_ending_early_returns_its_archive(tmp_path, error):
+    task = _island_task(0, tmp_path)
+    task.configuration.stopping.maximum_memory = -1
+    algorithm = MagicMock()
+    algorithm.generate_tests.side_effect = error
+
+    result = island_module._search(task, algorithm)
+
+    algorithm.after_search_finish.assert_called_once_with()
+    algorithm.create_test_suite.assert_called_once_with(algorithm.archive.solutions)
+    assert result is algorithm.create_test_suite.return_value
+
+
+def test_search_failing_otherwise_raises(tmp_path):
+    task = _island_task(0, tmp_path)
+    task.configuration.stopping.maximum_memory = -1
+    algorithm = MagicMock()
+    algorithm.generate_tests.side_effect = RuntimeError("broken")
+
+    with pytest.raises(RuntimeError, match="broken"):
+        island_module._search(task, algorithm)
+
+    algorithm.create_test_suite.assert_not_called()
