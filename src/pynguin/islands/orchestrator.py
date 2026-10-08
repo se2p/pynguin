@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import gc
 import logging
 import signal
 import threading
@@ -296,7 +297,16 @@ def run_pynguin_with_islands(base_configuration: config.Configuration) -> Return
     _report_search_effort(results)
     _report_migration_stats(results)
 
-    return assemble_final_suite(results, executor, test_cluster, constant_provider)
+    # The merge executes the tests again. The garbage collector would run SUT
+    # finalizers, which can wait forever for a lock a stopped test-execution thread
+    # left held, so it is off until the merged suite is exported.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return assemble_final_suite(results, executor, test_cluster, constant_provider)
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def _start_islands(

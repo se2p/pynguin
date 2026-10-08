@@ -6,6 +6,7 @@
 #
 """Tests for the island orchestrator."""
 
+import gc
 import os
 import signal
 import subprocess  # noqa: S404
@@ -178,6 +179,24 @@ def test_run_pynguin_with_islands_merges_two_islands_into_one_suite(tmp_path):
     exported_files = list(tmp_path.glob("test_*.py"))
     assert len(exported_files) == 1
     assert "def test_" in exported_files[0].read_text()
+
+
+def test_run_pynguin_with_islands_merges_without_the_garbage_collector(tmp_path, monkeypatch):
+    collector_enabled_during_merge = []
+
+    def assemble(*_args):
+        collector_enabled_during_merge.append(gc.isenabled())
+        return gen.ReturnCode.OK
+
+    monkeypatch.setattr(orchestrator, "assemble_final_suite", assemble)
+    base_configuration = _base_configuration(tmp_path)
+    gen.set_configuration(base_configuration)
+
+    result = run_pynguin_with_islands(base_configuration)
+
+    assert result == gen.ReturnCode.OK
+    assert collector_enabled_during_merge == [False]
+    assert gc.isenabled()
 
 
 def test_run_pynguin_with_islands_stops_the_islands_when_collecting_a_result_fails(
