@@ -22,12 +22,12 @@ from pynguin.instrumentation.tracer import SubjectProperties
 from pynguin.refinement.coverage_checker import (
     CoverageResult,
     _executable_lines,  # noqa: PLC2701
-    _find_test_function_name,  # noqa: PLC2701
     _load_sut_source,  # noqa: PLC2701
     _measure_coverage_pynguin,  # noqa: PLC2701
     _measure_coverage_settrace,  # noqa: PLC2701
     check_coverage_preservation,
     get_covered_lines,
+    measure_suite_coverage,
 )
 
 _SUT_SOURCE = """\
@@ -102,15 +102,6 @@ def test_check_preservation_skips_on_measurement_error():
     # Measurement error -> treated as skipped (non-blocking) and passes.
     assert passed is True
     assert details["status"] == "skipped"
-
-
-def test_find_test_function_name_returns_first_def():
-    code = "\n\n# comment\ndef test_abc(x):\n    return x\n"
-    assert _find_test_function_name(code) == "test_abc"
-
-
-def test_find_test_function_name_returns_empty_when_missing():
-    assert not _find_test_function_name("x = 1\ny = 2\n")
 
 
 def test_load_sut_source_missing_file_returns_error(tmp_path):
@@ -290,3 +281,53 @@ def test_get_covered_lines_on_branch_instrumented_module():
         )
         assert get_covered_lines(code, module) == {13, 14}
     sys.modules.pop(module_name, None)
+
+
+def test_measure_suite_coverage_settrace_accumulates_across_failing_tests(sut_module):
+    code = (
+        "def test_1():\n"
+        "    assert cov_sut_mod.add(1, 2) == 3\n\n"
+        "def test_2():\n"
+        "    cov_sut_mod.unused(5)\n"
+        "    assert False\n"
+    )
+    result = measure_suite_coverage(code, sut_module)
+    assert result.error is None
+    assert result.metric == "line"
+    assert result.coverage_value > 0.0
+
+
+def test_measure_suite_coverage_pynguin_instrumented():
+    module_name = "tests.fixtures.linecoverage.plus"
+    sys.modules.pop(module_name, None)
+    subject_properties = SubjectProperties()
+    with install_import_hook(
+        module_name, subject_properties, coverage_metrics={config.CoverageMetric.BRANCH}
+    ):
+        with subject_properties.instrumentation_tracer:
+            module = importlib.import_module(module_name)
+        subject_properties.instrumentation_tracer.disable()
+        code = (
+            f"import {module_name} as plus\n\n"
+            "def test_1():\n"
+            "    assert plus.Plus().plus_three(1) == 4\n\n"
+            "def test_2():\n"
+            "    assert plus.Plus().plus_four(1) == 5\n"
+        )
+        result = measure_suite_coverage(code, module, subject_properties)
+        assert result.error is None
+        assert result.coverage_value > 0.0
+    sys.modules.pop(module_name, None)
+
+
+def test_measure_suite_coverage_falls_back_when_pynguin_fails(sut_module, monkeypatch):
+    monkeypatch.setattr(
+        "pynguin.refinement.coverage_checker._measure_suite_coverage_pynguin",
+        lambda *_args, **_kwargs: CoverageResult(error="tracer boom"),
+    )
+    subject_properties = types.SimpleNamespace(instrumentation_tracer=object())
+    code = "def test_1():\n    assert cov_sut_mod.add(1, 2) == 3\n"
+    result = measure_suite_coverage(code, sut_module, subject_properties)
+    assert result.error is None
+    assert result.metric == "line"
+    assert result.coverage_value > 0.0
