@@ -16,9 +16,11 @@ from pynguin.islands.migration import (
     build_migration_channels,
     build_migration_inboxes,
     compute_test_case_hash,
+    portable_execution_result,
     portable_test_case,
     unpack,
 )
+from pynguin.testcase.execution_result import ExecutionResult
 from tests.testcase._builders import assign, int_stmt, make_test_case, stmt
 
 
@@ -195,3 +197,37 @@ def test_portable_test_case_returns_none_when_the_copy_is_still_unpicklable():
     statement.assertions.append(_ for _ in ())  # type: ignore[arg-type]
 
     assert portable_test_case(make_test_case(statement)) is None
+
+
+def _result_with_exception(exception: BaseException) -> ExecutionResult:
+    result = ExecutionResult(timeout=True)
+    result.execution_trace.true_distances[0] = 0.0
+    result.report_new_thrown_exception(2, exception)
+    return result
+
+
+def test_portable_execution_result_keeps_the_trace_timeout_and_exceptions():
+    result = _result_with_exception(ValueError("x"))
+
+    portable = portable_execution_result(result)
+
+    assert portable is not None
+    assert portable.timeout
+    assert portable.execution_trace == result.execution_trace
+    assert portable.exceptions == result.exceptions
+
+
+def test_portable_execution_result_replaces_an_unpicklable_exception():
+    portable = portable_execution_result(_result_with_exception(ValueError(_ for _ in ())))
+
+    assert portable is not None
+    assert type(portable.exceptions[2]) is Exception
+    assert portable.exceptions[2].args == ("ValueError",)
+    assert portable.get_first_position_of_thrown_exception() == 2
+
+
+def test_portable_execution_result_returns_none_when_the_trace_is_unpicklable():
+    result = ExecutionResult()
+    result.execution_trace.executed_assertions.append(_ for _ in ())  # type: ignore[arg-type]
+
+    assert portable_execution_result(result) is None

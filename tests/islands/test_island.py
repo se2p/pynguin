@@ -45,6 +45,7 @@ from pynguin.islands.llm_worker_algorithm import IslandLLMWorkerExtension
 from pynguin.islands.llm_worker_protocol import LLMWorkerChannel
 from pynguin.islands.migration import MigrationChannel, MigrationMessage, build_migration_channels
 from pynguin.islands.migration_algorithm import IslandMigrationExtension
+from pynguin.testcase.execution_result import ExecutionResult
 from pynguin.utils.exceptions import ConfigurationException
 
 
@@ -98,7 +99,7 @@ def test_covered_goals_compare_equal_across_islands_sharing_the_orchestrator_set
     assert set(result_a.covered_goals) == set(result_b.covered_goals)
 
 
-def test_island_reports_its_iterations_and_search_time(tmp_path):
+def _island_result(tmp_path):
     task = _island_task(0, tmp_path)
     generator.set_configuration(task.configuration)
     setup_result = generator._setup_and_check()
@@ -111,9 +112,42 @@ def test_island_reports_its_iterations_and_search_time(tmp_path):
 
     result = receiving_connection.recv()
     process.join(timeout=30)
+    return result
+
+
+def test_island_reports_its_iterations_and_search_time(tmp_path):
+    result = _island_result(tmp_path)
+
     assert result.return_code == ReturnCode.OK
     assert result.algorithm_iterations > 0
     assert result.search_time_ns > 0
+
+
+def test_island_sends_the_execution_result_of_each_test_case(tmp_path):
+    result = _island_result(tmp_path)
+
+    assert result.test_cases
+    assert len(result.execution_results) == len(result.test_cases)
+    assert all(
+        execution_result is not None and execution_result.execution_trace.executed_code_objects
+        for execution_result in result.execution_results
+    )
+
+
+@pytest.mark.parametrize(("changed", "sent"), [(False, True), (True, False)])
+def test_portable_last_execution_result_is_sent_only_for_an_unchanged_test_case(changed, sent):
+    chromosome = TestCaseChromosome(MagicMock())
+    chromosome.set_last_execution_result(ExecutionResult())
+    chromosome.changed = changed
+
+    assert (island_module._portable_last_execution_result(chromosome) is not None) is sent
+
+
+def test_portable_last_execution_result_is_none_without_an_execution():
+    chromosome = TestCaseChromosome(MagicMock())
+    chromosome.changed = False
+
+    assert island_module._portable_last_execution_result(chromosome) is None
 
 
 def _migration_channel(island_id: int) -> MigrationChannel:

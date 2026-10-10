@@ -28,7 +28,7 @@ from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.stoppingcondition import MaxMemoryStoppingCondition
 from pynguin.generator import ReturnCode, set_configuration
 from pynguin.islands.llm_worker_algorithm import IslandLLMWorkerExtension
-from pynguin.islands.migration import portable_test_case
+from pynguin.islands.migration import portable_execution_result, portable_test_case
 from pynguin.islands.migration_algorithm import IslandMigrationExtension
 from pynguin.utils.exceptions import ConfigurationException
 from pynguin.utils.logging_utils import WorkerFormatting
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     import pynguin.configuration as config
     import pynguin.ga.coveragegoals as bg
+    import pynguin.ga.testcasechromosome as tcc
     import pynguin.ga.testsuitechromosome as tsc
     import pynguin.testcase.testcase as tc
     from pynguin.analyses.constants import ConstantProvider
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from pynguin.islands.migration import MigrationChannel
     from pynguin.islands.migration_algorithm import MigrationStats
     from pynguin.testcase.execution import TestCaseExecutor
+    from pynguin.testcase.execution_result import ExecutionResult
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -115,6 +117,7 @@ class IslandResult:
     island_id: int
     test_cases: list[tc.TestCase]
     return_code: ReturnCode
+
     covered_goals: list[bg.BranchGoal] = dataclasses.field(default_factory=list)
     """Goals covered by the island's final archive.
     Used for goal verification and migration or statistics logging across
@@ -138,6 +141,11 @@ class IslandResult:
 
     search_time_ns: int = 0
     """The wall-clock time of the island's search in nanoseconds (SearchTime)."""
+
+    execution_results: list[ExecutionResult | None] = dataclasses.field(default_factory=list)
+    """The execution result the search recorded for each of the test cases, at the
+    same position, or None where none can be sent. Empty if none were sent.
+    """
 
 
 @contextlib.contextmanager
@@ -306,6 +314,24 @@ def _search(task: IslandTask, algorithm: GenerationAlgorithm) -> tsc.TestSuiteCh
         return algorithm.create_test_suite(algorithm.archive.solutions)
 
 
+def _portable_last_execution_result(
+    chromosome: tcc.TestCaseChromosome,
+) -> ExecutionResult | None:
+    """Return the sendable execution result the search recorded for a test case.
+
+    Args:
+        chromosome: A test case of the search's final archive.
+
+    Returns:
+        The sendable result, or None if the test case changed since it was last
+        executed or its result cannot be sent.
+    """
+    result = chromosome.get_last_execution_result()
+    if chromosome.changed or result is None:
+        return None
+    return portable_execution_result(result)
+
+
 def _connection_fd_floor(max_int: int, constant_provider: ConstantProvider) -> int:
     """Find file descriptor numbers that no integer in a generated test takes.
 
@@ -463,11 +489,12 @@ def island_main(
             # for a lock a stopped test-execution thread left held; the island exits
             # right after sending its result.
             gc.disable()
-            test_cases = [
-                portable
+            sent = [
+                (portable, _portable_last_execution_result(chromosome))
                 for chromosome in generation_result.test_case_chromosomes
                 if (portable := portable_test_case(chromosome.test_case)) is not None
             ]
+            test_cases = [test_case for test_case, _ in sent]
             covered_goals = [
                 cast("bg.BranchGoal", cast("bg.BranchCoverageTestFitness", target).goal)
                 for target in algorithm.archive.covered_goals
@@ -484,6 +511,7 @@ def island_main(
                     migration_stats,
                     algorithm_iterations=tracked.get(RuntimeVariable.AlgorithmIterations, 0),
                     search_time_ns=tracked.get(RuntimeVariable.SearchTime, 0),
+                    execution_results=[result for _, result in sent],
                 )
             )
             _LOGGER.info("Island %d completed with %d test cases", task.island_id, len(test_cases))

@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 from multiprocess.reduction import ForkingPickler
 
+from pynguin.testcase.execution_result import ExecutionResult
+
 if TYPE_CHECKING:
     import multiprocess.managers as mp_managers
 
@@ -117,6 +119,32 @@ def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
                 index,
                 dataclasses.replace(statement, accessible=accessible, bound_type=bound_type),
             )
+    return copy if _can_be_sent(copy) else None
+
+
+def portable_execution_result(result: ExecutionResult) -> ExecutionResult | None:
+    """Return the parts of an execution result the final merge reuses, sendable.
+
+    The merge computes coverage from the execution results the islands recorded
+    during their search instead of executing the test cases again: a test case can
+    cover a branch only because of state an earlier test case of the same search
+    left behind, so its coverage changes when it runs again in another process.
+    The copy keeps the execution trace, the timeout and the positions of the raised
+    exceptions; an exception that cannot be pickled is replaced by a plain one.
+
+    Args:
+        result: The execution result to send.
+
+    Returns:
+        The copy, or None if it cannot be pickled even so.
+    """
+    copy = ExecutionResult(timeout=result.timeout)
+    copy.execution_trace = result.execution_trace
+    for position, exception in result.exceptions.items():
+        copy.report_new_thrown_exception(
+            position,
+            exception if _can_be_sent(exception) else Exception(type(exception).__name__),
+        )
     return copy if _can_be_sent(copy) else None
 
 
