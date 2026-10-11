@@ -16,6 +16,7 @@ import os
 import signal
 import threading
 import traceback
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import multiprocess as mp
@@ -78,6 +79,9 @@ _SEARCH_OVERRUN_GRACE_SECONDS = 60
 
 # Seconds between two interrupts of an island's search that overran its time.
 _SEARCH_INTERRUPT_INTERVAL_SECONDS = 1
+
+# Where Linux describes which physical core each CPU (hardware thread) belongs to.
+_CPU_TOPOLOGY_ROOT = Path("/sys/devices/system/cpu")
 
 # The message of the RuntimeError raised when no thread can be started, e.g., because
 # the stacks of test-execution threads that could not be stopped used up the data size.
@@ -216,6 +220,10 @@ def _limited_data_size(task: IslandTask) -> Iterator[None]:
     try:
         resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
     except (ValueError, OSError):
+        limited = False
+    else:
+        limited = True
+    if not limited:
         _LOGGER.warning(
             "Island %d cannot limit its data size to %d MB",
             task.island_id,
@@ -355,6 +363,55 @@ def _connection_fd_floor(max_int: int, constant_provider: ConstantProvider) -> i
     return floor
 
 
+def _first_cpu_per_core(topology_root: Path = _CPU_TOPOLOGY_ROOT) -> list[int] | None:
+    """List one CPU of each physical core this process may run on.
+
+    Args:
+        topology_root: Where Linux describes the CPU topology.
+
+    Returns:
+        The first allowed hardware thread of each physical core, in CPU order, or
+        None if the allowed CPUs or their cores cannot be determined.
+    """
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    first_cpus: dict[tuple[str, str], int] = {}
+    try:
+        for cpu in sorted(os.sched_getaffinity(0)):
+            topology = topology_root / f"cpu{cpu}" / "topology"
+            core = (
+                (topology / "physical_package_id").read_text().strip(),
+                (topology / "core_id").read_text().strip(),
+            )
+            first_cpus.setdefault(core, cpu)
+    except OSError:
+        return None
+    return list(first_cpus.values())
+
+
+def _pin_to_own_core(task: IslandTask) -> None:
+    """Run the island on a physical core of its own.
+
+    A job gets whole cores, each with two hardware threads, one core per island.
+    The operating system still often runs two islands on the two threads of one
+    core while another core stays idle, and each of them then gets only part of the
+    core's speed. Each island therefore binds itself, and the test-execution threads
+    it starts, to its own core, if the process may run on a core per island.
+
+    Args:
+        task: The island task with the island's id and the number of islands.
+    """
+    cpus = _first_cpu_per_core()
+    if (
+        not hasattr(os, "sched_setaffinity")
+        or cpus is None
+        or len(cpus) < task.configuration.island.num_islands
+    ):
+        return
+    os.sched_setaffinity(0, {cpus[task.island_id]})
+    _LOGGER.info("Island %d runs on CPU %d", task.island_id, cpus[task.island_id])
+
+
 def _move_connections_beyond_sut_reach(
     task: IslandTask,
     sending_connection: mp_conn.Connection,
@@ -471,6 +528,7 @@ def island_main(
                 "Island %d process started (PID: %d)", task.island_id, mp.current_process().pid
             )
             set_configuration(task.configuration)
+            _pin_to_own_core(task)
             _LOGGER.info(
                 "Island %d population size %d",
                 task.island_id,

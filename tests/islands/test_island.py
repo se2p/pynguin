@@ -415,6 +415,67 @@ def test_data_size_stays_unlimited_without_a_maximum_memory(tmp_path, monkeypatc
     setrlimit.assert_not_called()
 
 
+def _write_topology(root: Path, cores: dict[int, int]) -> None:
+    for cpu, core in cores.items():
+        topology = root / f"cpu{cpu}" / "topology"
+        topology.mkdir(parents=True)
+        (topology / "physical_package_id").write_text("0\n")
+        (topology / "core_id").write_text(f"{core}\n")
+
+
+def test_first_cpu_per_core_takes_one_hardware_thread_of_each_core(tmp_path, monkeypatch):
+    _write_topology(tmp_path, {1: 1, 3: 3, 25: 1, 27: 3})
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {27, 1, 25, 3}, raising=False)
+
+    assert island_module._first_cpu_per_core(tmp_path) == [1, 3]
+
+
+def test_first_cpu_per_core_is_unknown_without_a_topology(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1}, raising=False)
+
+    assert island_module._first_cpu_per_core(tmp_path) is None
+
+
+def test_first_cpu_per_core_is_unknown_without_cpu_affinity(tmp_path, monkeypatch):
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+
+    assert island_module._first_cpu_per_core(tmp_path) is None
+
+
+@pytest.mark.parametrize("island_id", [0, 1])
+def test_island_is_pinned_to_its_own_core(tmp_path, monkeypatch, island_id):
+    monkeypatch.setattr(island_module, "_first_cpu_per_core", lambda: [1, 3])
+    sched_setaffinity = MagicMock()
+    monkeypatch.setattr(os, "sched_setaffinity", sched_setaffinity, raising=False)
+
+    island_module._pin_to_own_core(_island_task(island_id, tmp_path))
+
+    sched_setaffinity.assert_called_once_with(0, {[1, 3][island_id]})
+
+
+@pytest.mark.parametrize("cpus", [None, [1]])
+def test_island_is_not_pinned_without_a_core_per_island(tmp_path, monkeypatch, cpus):
+    monkeypatch.setattr(island_module, "_first_cpu_per_core", lambda: cpus)
+    sched_setaffinity = MagicMock()
+    monkeypatch.setattr(os, "sched_setaffinity", sched_setaffinity, raising=False)
+
+    island_module._pin_to_own_core(_island_task(0, tmp_path))
+
+    sched_setaffinity.assert_not_called()
+
+
+def test_search_error_without_a_settable_data_size_is_not_chained_to_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(resource, "setrlimit", MagicMock(side_effect=ValueError))
+
+    with (
+        pytest.raises(KeyError) as error_info,
+        island_module._limited_data_size(_island_task(0, tmp_path)),
+    ):
+        raise KeyError
+
+    assert error_info.value.__context__ is None
+
+
 class _WaitsInFinalizer:
     def __init__(self, lock):
         self._lock = lock

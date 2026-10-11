@@ -130,7 +130,10 @@ def portable_execution_result(result: ExecutionResult) -> ExecutionResult | None
     cover a branch only because of state an earlier test case of the same search
     left behind, so its coverage changes when it runs again in another process.
     The copy keeps the execution trace, the timeout and the positions of the raised
-    exceptions; an exception that cannot be pickled is replaced by a plain one.
+    exceptions. It holds no object of the SUT: unpickling one runs SUT code, e.g.
+    an exception's constructor, in the receiving process, outside any test
+    execution. Each exception is therefore replaced by a plain one named after its
+    type, and the trace drops the assertions it recorded, which can hold SUT values.
 
     Args:
         result: The execution result to send.
@@ -139,12 +142,9 @@ def portable_execution_result(result: ExecutionResult) -> ExecutionResult | None
         The copy, or None if it cannot be pickled even so.
     """
     copy = ExecutionResult(timeout=result.timeout)
-    copy.execution_trace = result.execution_trace
+    copy.execution_trace = dataclasses.replace(result.execution_trace, executed_assertions=[])
     for position, exception in result.exceptions.items():
-        copy.report_new_thrown_exception(
-            position,
-            exception if _can_be_sent(exception) else Exception(type(exception).__name__),
-        )
+        copy.report_new_thrown_exception(position, Exception(type(exception).__name__))
     return copy if _can_be_sent(copy) else None
 
 

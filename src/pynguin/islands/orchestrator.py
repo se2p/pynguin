@@ -31,6 +31,7 @@ from pynguin.islands.llm_worker_protocol import build_llm_worker_channels
 from pynguin.islands.migration import MigrationChannel, build_migration_inboxes
 from pynguin.islands.migration_algorithm import MigrationStats
 from pynguin.islands.population_allocation import compute_island_population_size
+from pynguin.utils.exceptions import TracingAbortedException
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
@@ -535,7 +536,7 @@ def _receive_and_join(
             )
     except EOFError:
         _LOGGER.error("Process %s died without sending anything", process.name)
-    except Exception as error:  # noqa: BLE001
+    except (Exception, TracingAbortedException) as error:
         _LOGGER.error("Process %s sent a message that cannot be received: %r", process.name, error)
     if message is not None:
         process.join(timeout=_JOIN_TIMEOUT_SECONDS)

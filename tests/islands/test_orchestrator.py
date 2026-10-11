@@ -26,6 +26,7 @@ from pynguin.islands import orchestrator
 from pynguin.islands.island import IslandResult
 from pynguin.islands.migration_algorithm import MigrationStats
 from pynguin.islands.orchestrator import run_pynguin_with_islands
+from pynguin.utils.exceptions import TracingAbortedException
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 _CANNED_LLM_TEST_CASE_SOURCE = (
@@ -424,6 +425,19 @@ def _send_an_unpicklable_message(sending_connection):
     sending_connection.send_bytes(b"not a pickle")
 
 
+def _abort_tracing():
+    raise TracingAbortedException
+
+
+class _AbortsTracingWhenReceived:
+    def __reduce__(self):
+        return _abort_tracing, ()
+
+
+def _send_a_message_that_aborts_tracing_when_received(sending_connection):
+    sending_connection.send(_AbortsTracingWhenReceived())
+
+
 def _exit_without_sending(_sending_connection):
     pass
 
@@ -473,6 +487,7 @@ def test_collect_island_result_returns_the_sent_result_and_joins_the_process():
         _exit_without_sending,
         _write_a_truncated_message,
         _send_an_unpicklable_message,
+        _send_a_message_that_aborts_tracing_when_received,
     ],
 )
 def test_collect_island_result_returns_none_without_a_successful_result(island):

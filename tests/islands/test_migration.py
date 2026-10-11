@@ -7,6 +7,7 @@
 import dataclasses
 import pickle  # noqa: S403
 import typing
+from unittest.mock import MagicMock
 
 import multiprocess as mp
 
@@ -16,6 +17,7 @@ from pynguin.islands.migration import (
     build_migration_channels,
     build_migration_inboxes,
     compute_test_case_hash,
+    pack,
     portable_execution_result,
     portable_test_case,
     unpack,
@@ -199,35 +201,55 @@ def test_portable_test_case_returns_none_when_the_copy_is_still_unpicklable():
     assert portable_test_case(make_test_case(statement)) is None
 
 
+class _RebuiltOnlyWithTwoArgumentsError(Exception):
+    def __init__(self, first, second):
+        super().__init__(first)
+        self.second = second
+
+
 def _result_with_exception(exception: BaseException) -> ExecutionResult:
     result = ExecutionResult(timeout=True)
     result.execution_trace.true_distances[0] = 0.0
+    result.execution_trace.executed_assertions.append(MagicMock())
     result.report_new_thrown_exception(2, exception)
     return result
 
 
-def test_portable_execution_result_keeps_the_trace_timeout_and_exceptions():
+def test_portable_execution_result_keeps_the_coverage_timeout_and_exception_positions():
     result = _result_with_exception(ValueError("x"))
 
     portable = portable_execution_result(result)
 
     assert portable is not None
     assert portable.timeout
-    assert portable.execution_trace == result.execution_trace
-    assert portable.exceptions == result.exceptions
-
-
-def test_portable_execution_result_replaces_an_unpicklable_exception():
-    portable = portable_execution_result(_result_with_exception(ValueError(_ for _ in ())))
-
-    assert portable is not None
+    assert portable.execution_trace.true_distances == {0: 0.0}
+    assert portable.execution_trace.executed_assertions == []
     assert type(portable.exceptions[2]) is Exception
     assert portable.exceptions[2].args == ("ValueError",)
     assert portable.get_first_position_of_thrown_exception() == 2
 
 
+def test_portable_execution_result_leaves_the_original_result_unchanged():
+    result = _result_with_exception(ValueError("x"))
+
+    portable_execution_result(result)
+
+    assert len(result.execution_trace.executed_assertions) == 1
+    assert isinstance(result.exceptions[2], ValueError)
+
+
+def test_portable_execution_result_can_be_received_without_rebuilding_a_sut_exception():
+    result = _result_with_exception(_RebuiltOnlyWithTwoArgumentsError("first", "second"))
+
+    portable = portable_execution_result(result)
+
+    assert portable is not None
+    received = unpack(pack(portable))
+    assert received.exceptions[2].args == ("_RebuiltOnlyWithTwoArgumentsError",)
+
+
 def test_portable_execution_result_returns_none_when_the_trace_is_unpicklable():
     result = ExecutionResult()
-    result.execution_trace.executed_assertions.append(_ for _ in ())  # type: ignore[arg-type]
+    result.execution_trace.executed_instructions.append(_ for _ in ())  # type: ignore[arg-type]
 
     assert portable_execution_result(result) is None
