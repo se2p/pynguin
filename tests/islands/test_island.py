@@ -46,7 +46,7 @@ from pynguin.islands.llm_worker_protocol import LLMWorkerChannel
 from pynguin.islands.migration import MigrationChannel, MigrationMessage, build_migration_channels
 from pynguin.islands.migration_algorithm import IslandMigrationExtension
 from pynguin.testcase.execution_result import ExecutionResult
-from pynguin.utils.exceptions import ConfigurationException
+from pynguin.utils.exceptions import ConfigurationException, TracingAbortedException
 
 
 def _island_task(island_id: int, tmp_path: Path) -> IslandTask:
@@ -533,6 +533,22 @@ def test_search_ending_early_returns_its_archive(tmp_path, error):
     result = island_module._search(task, algorithm)
 
     algorithm.after_search_finish.assert_called_once_with()
+    algorithm.create_test_suite.assert_called_once_with(algorithm.archive.solutions)
+    assert result is algorithm.create_test_suite.return_value
+
+
+def test_search_ending_early_survives_a_logging_handler_of_the_sut(tmp_path, monkeypatch):
+    task = _island_task(0, tmp_path)
+    task.configuration.stopping.maximum_memory = -1
+    algorithm = MagicMock()
+    algorithm.generate_tests.side_effect = island_module._SearchOverrunError()
+    logger = MagicMock()
+    logger.warning.side_effect = TracingAbortedException("aborted")
+    monkeypatch.setattr(island_module, "_LOGGER", logger)
+
+    result = island_module._search(task, algorithm)
+
+    logger.warning.assert_called_once()
     algorithm.create_test_suite.assert_called_once_with(algorithm.archive.solutions)
     assert result is algorithm.create_test_suite.return_value
 

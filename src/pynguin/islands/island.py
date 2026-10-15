@@ -31,7 +31,7 @@ from pynguin.generator import ReturnCode, set_configuration
 from pynguin.islands.llm_worker_algorithm import IslandLLMWorkerExtension
 from pynguin.islands.migration import portable_execution_result, portable_test_case
 from pynguin.islands.migration_algorithm import IslandMigrationExtension
-from pynguin.utils.exceptions import ConfigurationException
+from pynguin.utils.exceptions import ConfigurationException, TracingAbortedException
 from pynguin.utils.logging_utils import WorkerFormatting
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -297,7 +297,9 @@ def _search(task: IslandTask, algorithm: GenerationAlgorithm) -> tsc.TestSuiteCh
 
     A search that runs out of the island's memory, which includes being unable to
     start a test-execution thread, or overran its time ends early with the archive
-    it has, so the island still sends what it found.
+    it has, so the island still sends what it found. The SUT can replace the logging
+    handlers with its own instrumented code, which aborts in this thread while a
+    stopped test-execution thread is still traced, so a failing warning is ignored.
 
     Args:
         task: The island task whose configuration holds the memory budget and time.
@@ -315,9 +317,10 @@ def _search(task: IslandTask, algorithm: GenerationAlgorithm) -> tsc.TestSuiteCh
     except (MemoryError, RuntimeError, _SearchOverrunError) as error:
         if isinstance(error, RuntimeError) and str(error) != _CANNOT_START_THREAD:
             raise
-        _LOGGER.warning(
-            "Island %d ends its search early after %s", task.island_id, type(error).__name__
-        )
+        with contextlib.suppress(TracingAbortedException):
+            _LOGGER.warning(
+                "Island %d ends its search early after %s", task.island_id, type(error).__name__
+            )
         algorithm.after_search_finish()
         return algorithm.create_test_suite(algorithm.archive.solutions)
 
