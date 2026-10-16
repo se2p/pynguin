@@ -311,11 +311,6 @@ class TestCaseAssembler:
                     final_test_cases=final_test_cases,
                 )
 
-        if final_test_cases:
-            add_to_runtime_variable(
-                RuntimeVariable.LogosTotalCombinedTestCases, len(final_test_cases)
-            )
-
         _logger.info(
             "Successfully created %d valid combination(s) via "
             "Smart Delta Strategy with Pairwise Interactions!",
@@ -440,11 +435,17 @@ class TestCaseAssembler:
         return None
 
     def _validate_and_store_tc(self, tc: TestCase, final_test_cases: list[TestCase]) -> None:
-        """Validates a test case and appends it to the final list upon success."""
+        """Classifies and stores a combined test case if it is admissible."""
+        add_to_runtime_variable(RuntimeVariable.LogosTotalCombinedTestCases, 1)
         val_res = self.validator.validate_test_case(tc)
         if val_res.is_valid:
             final_test_cases.append(tc)
             add_to_runtime_variable(RuntimeVariable.LogosIntegrationSuccesses, 1)
+        elif val_res.exception_position == tc.size() - 1 and val_res.ordinary_runtime_exception:
+            # The final statement is the target call. Keeps this seed so DynaMOSA
+            # can mutate its inputs, but count it separately from clean executions.
+            final_test_cases.append(tc)
+            add_to_runtime_variable(RuntimeVariable.LogosIntegrationTargetExceptions, 1)
         else:
             add_to_runtime_variable(RuntimeVariable.LogosIntegrationFailures, 1)
 
@@ -525,7 +526,20 @@ class TestCaseAssembler:
         )
         return var_name
 
-    def _generate_and_repair_parameter(  # noqa: C901, PLR0917, PLR0915
+    def _validate_template_candidate(self, template: str) -> tuple[bool, str]:
+        """Parse and execute one template candidate."""
+        try:
+            test_case = TestCase()
+            for statement in self.parser.parse_content(template):
+                test_case.add_statement(statement)
+            result = self.validator.validate_test_case(test_case)
+            if result.is_valid:
+                return True, ""
+            return False, str(result.exception or "Template validation failed.")
+        except Exception as error:  # noqa: BLE001
+            return False, str(error)
+
+    def _generate_and_repair_parameter(  # noqa: C901, PLR0914, PLR0917, PLR0915
         self,
         param_name: str,
         module_code: str,
@@ -536,63 +550,45 @@ class TestCaseAssembler:
         n_templates: int,
         original_type_str: str,
     ) -> list[str] | None:
-        """Runs the validation and repair loop for a specific parameter."""
-        error_feedback = ""
+        """Repairs each initial template candidate independently."""
         effective_cache_key = cache_key
 
-        for attempt in range(1, 5):
-            _logger.info(
-                "   -> Starting generation loop for '%s' (Attempt %d/4)",
-                param_name,
-                attempt,
+        if pre_generated_templates:
+            initial_templates = pre_generated_templates
+        else:
+            response = self.template_manager.get_or_generate_template(
+                module_code=module_code,
+                module_path=module_path,
+                target_method=target_callable.callable.__name__,
+                unknown_parameters=[param_name],
+                error_feedback="",
+                n_templates=n_templates,
             )
-            raw_templates = []
+            if not response:
+                return None
+            split_response = self._split_stf_response(response, expected_param=param_name)
+            initial_templates = split_response.get(param_name, split_response.get("UNKNOWN", []))
+            if not initial_templates and split_response:
+                initial_templates = next(iter(split_response.values()))
 
-            if attempt == 1 and pre_generated_templates:
-                _logger.info("      Using pre-generated batch template for attempt 1.")
-                raw_templates = pre_generated_templates
-            else:
-                _logger.info("      Generating new template via LLM (including error feedback).")
-                raw_response = self.template_manager.get_or_generate_template(
-                    module_code=module_code,
-                    module_path=module_path,
-                    target_method=target_callable.callable.__name__,
-                    unknown_parameters=[param_name],
-                    error_feedback=error_feedback,
-                    n_templates=n_templates,
-                )
-                if not raw_response:
-                    return None
-                split_res = self._split_stf_response(raw_response, expected_param=param_name)
-                raw_templates = split_res.get(param_name, split_res.get("UNKNOWN", []))
-                if not raw_templates and split_res:
-                    raw_templates = next(iter(split_res.values()))
+        if not initial_templates:
+            return None
 
-            if not raw_templates:
-                _logger.info("      ERROR: No usable raw_templates found.")
-                continue
-
-            add_to_runtime_variable(RuntimeVariable.LogosTemplatesGenerated, len(raw_templates))
-
-            match = re.search(r"INFERRED_TYPE:\s*([a-zA-Z0-9_\[\]\.\, ]+)", raw_templates[0])
+        primitive_marker = None
+        executable_templates = []
+        for candidate in initial_templates:
+            match = re.search(r"INFERRED_TYPE:\s*([a-zA-Z0-9_\[\]\.\, ]+)", candidate)
             if match:
-                inf_type = match.group(1).strip()
+                inferred_type = match.group(1).strip()
+                if (
+                    original_type_str in {"Any", "None", "Unknown", "Optional[Any]"}
+                    and inferred_type
+                    and inferred_type not in {"Any", "None", "Unknown"}
+                ):
+                    effective_cache_key = inferred_type
 
-                if original_type_str in {"Any", "None", "Unknown", "Optional[Any]"}:
-                    if inf_type and inf_type not in {"Any", "None", "Unknown"}:
-                        effective_cache_key = inf_type
-                        _logger.info(
-                            "   -> LLM inferred real type '%s' for Any/None, updating cache key.",
-                            effective_cache_key,
-                        )
-                else:
-                    _logger.info(
-                        "   -> Explicit Type Hint '%s' exists. Retaining original cache key.",
-                        original_type_str,
-                    )
-
-                inf_type_lower = inf_type.lower()
-                if inf_type_lower in {
+                inferred_lower = inferred_type.lower()
+                if inferred_lower in {
                     "str",
                     "string",
                     "int",
@@ -602,71 +598,102 @@ class TestCaseAssembler:
                     "bytes",
                     "complex",
                 }:
-                    if inf_type_lower == "string":
-                        inf_type_lower = "str"
-                    if inf_type_lower == "boolean":
-                        inf_type_lower = "bool"
-                    marker = f"PRIMITIVE:{inf_type_lower}"
-                    self.type_cache.set(cache_key, marker)
-                    return [marker]
+                    inferred_lower = {"string": "str", "boolean": "bool"}.get(
+                        inferred_lower, inferred_lower
+                    )
+                    primitive_marker = primitive_marker or f"PRIMITIVE:{inferred_lower}"
+                    continue
+            executable_templates.append(candidate)
 
-            valid_templates = []
-            last_error = ""
+        if not executable_templates:
+            if primitive_marker:
+                self.type_cache.set(cache_key, primitive_marker)
+                return [primitive_marker]
+            return None
 
-            for i, tpl in enumerate(raw_templates):
-                try:
-                    temp_tc = TestCase()
-                    for stmt in self.parser.parse_content(tpl):
-                        temp_tc.add_statement(stmt)
+        initial_templates = executable_templates
+        add_to_runtime_variable(RuntimeVariable.LogosTemplatesGenerated, len(initial_templates))
+        valid_templates: list[str] = []
 
-                    validation_result = self.validator.validate_test_case(temp_tc)
+        success_counters = {
+            1: RuntimeVariable.LogosFirstTrySuccesses,
+            2: RuntimeVariable.LogosRepairLoop1,
+            3: RuntimeVariable.LogosRepairLoop2,
+            4: RuntimeVariable.LogosRepairLoop3,
+        }
 
-                    if validation_result.is_valid:
-                        valid_templates.append(tpl)
-                        _logger.info("      Template %d successfully validated!", i + 1)
-                    else:
-                        last_error = str(validation_result.exception)
-                        _logger.info(
-                            "      ERROR during validation of Template %d: %s",
-                            i + 1,
-                            last_error,
-                        )
-                except Exception as error:  # noqa: BLE001, PERF203
-                    last_error = str(error)
-                    _logger.info("      CRITICAL ERROR parsing Template %d: %s", i + 1, error)
+        for candidate_index, initial_template in enumerate(initial_templates, start=1):
+            is_valid, error_feedback = self._validate_template_candidate(initial_template)
+            if is_valid:
+                valid_templates.append(initial_template)
+                add_to_runtime_variable(success_counters[1], 1)
+                continue
 
-            if valid_templates:
-                if attempt == 1:
-                    add_to_runtime_variable(RuntimeVariable.LogosFirstTrySuccesses, 1)
-                elif attempt == 2:
-                    add_to_runtime_variable(RuntimeVariable.LogosRepairLoop1, 1)
-                elif attempt == 3:
-                    add_to_runtime_variable(RuntimeVariable.LogosRepairLoop2, 1)
-                elif attempt == 4:
-                    add_to_runtime_variable(RuntimeVariable.LogosRepairLoop3, 1)
-                _logger.info(
-                    "   -> SAVING '%s' in cache under key: '%s'", param_name, effective_cache_key
+            failed_template = initial_template
+            resolved = False
+            for attempt in range(2, 5):
+                feedback = (
+                    f"Template candidate {candidate_index} failed validation. "
+                    f"Repair this candidate.\n\n"
+                    f"Failed template:\n{failed_template}\n\n"
+                    f"Validation error:\n{error_feedback}"
                 )
-                formatted_templates = [
-                    f"--- TEMPLATE FOR TYPE: {effective_cache_key} ---\n{tpl}"
-                    for tpl in valid_templates
-                ]
-                self.type_cache.set(effective_cache_key, "\n\n".join(formatted_templates))
-                if cache_key != effective_cache_key:
-                    self.type_cache.set(cache_key, "\n\n".join(formatted_templates))
+                response = self.template_manager.get_or_generate_template(
+                    module_code=module_code,
+                    module_path=module_path,
+                    target_method=target_callable.callable.__name__,
+                    unknown_parameters=[param_name],
+                    error_feedback=feedback,
+                    n_templates=1,
+                )
+                if not response:
+                    error_feedback = "The LLM returned no template."
+                    continue
 
-                return valid_templates
-            error_feedback = last_error
-            _logger.warning(
-                "LOGOS REPAIR LOOP for '%s' (Attempt %d/3): %s",
-                param_name,
-                attempt,
-                error_feedback,
-            )
+                split_response = self._split_stf_response(response, expected_param=param_name)
+                repair_templates = split_response.get(param_name, split_response.get("UNKNOWN", []))
+                if not repair_templates and split_response:
+                    repair_templates = next(iter(split_response.values()))
+                if not repair_templates:
+                    error_feedback = "The LLM response contained no usable template."
+                    continue
 
-        _logger.info("   -> ERROR: All 3 repair attempts for '%s' failed.", param_name)
-        add_to_runtime_variable(RuntimeVariable.LogosRepairLoopFailed, 1)
-        return None
+                valid_replacements = []
+                replacement_errors = []
+                for repair_template in repair_templates:
+                    candidate_valid, candidate_error = self._validate_template_candidate(
+                        repair_template
+                    )
+                    if candidate_valid:
+                        valid_replacements.append(repair_template)
+                    else:
+                        replacement_errors.append(candidate_error)
+
+                if valid_replacements:
+                    valid_templates.extend(valid_replacements)
+                    add_to_runtime_variable(success_counters[attempt], 1)
+                    resolved = True
+                    break
+
+                failed_template = repair_templates[0]
+                error_feedback = "\n".join(replacement_errors) or (
+                    "All generated replacement templates failed validation."
+                )
+
+            if not resolved:
+                add_to_runtime_variable(RuntimeVariable.LogosRepairLoopFailed, 1)
+
+        if not valid_templates:
+            return None
+
+        formatted_templates = [
+            f"--- TEMPLATE FOR TYPE: {effective_cache_key} ---\n{template}"
+            for template in valid_templates
+        ]
+        self.type_cache.set(effective_cache_key, "\n\n".join(formatted_templates))
+        if cache_key != effective_cache_key:
+            self.type_cache.set(cache_key, "\n\n".join(formatted_templates))
+        return valid_templates
 
     def _build_cache_key(self, method_name: str, param_name: str, type_str: str) -> str:
         """Builds a standardized cache key based on type presence."""

@@ -26,6 +26,8 @@ class ValidationResult:
 
     is_valid: bool
     exception: str | None = None
+    exception_position: int | None = None
+    ordinary_runtime_exception: bool = False
 
 
 class STFTemplateValidator:
@@ -71,9 +73,17 @@ class STFTemplateValidator:
                         is_valid=False, exception="Unknown runtime exception occurred."
                     )
 
-                error_msg = str(execution_result.exceptions[first_exception_idx])
+                exception = execution_result.exceptions[first_exception_idx]
+                error_msg = str(exception)
                 _logger.debug("Validation failed: %s", error_msg)
-                return ValidationResult(is_valid=False, exception=error_msg)
+                return ValidationResult(
+                    is_valid=False,
+                    exception=error_msg,
+                    exception_position=first_exception_idx,
+                    ordinary_runtime_exception=(
+                        isinstance(exception, Exception) and not isinstance(exception, MemoryError)
+                    ),
+                )
 
             return ValidationResult(is_valid=True)
 
