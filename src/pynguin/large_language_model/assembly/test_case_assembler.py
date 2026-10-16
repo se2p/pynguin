@@ -66,6 +66,12 @@ class TestCaseAssembler:
         )
         self.type_cache = TypeKnowledgeCache()
 
+    @staticmethod
+    def _importable_function_name(target_callable: GenericFunction) -> str | None:
+        """Return the module-level identifier used to call a function, if valid."""
+        name = target_callable.function_name or getattr(target_callable.callable, "__name__", None)
+        return name if isinstance(name, str) and name.isidentifier() else None
+
     def assemble_test_cases(
         self,
         target_callable: GenericCallableAccessibleObject,
@@ -82,6 +88,16 @@ class TestCaseAssembler:
         Returns:
             A list of constructed and validated TestCase objects.
         """
+        if (
+            isinstance(target_callable, GenericFunction)
+            and self._importable_function_name(target_callable) is None
+        ):
+            _logger.warning(
+                "Skipping LOGOS template generation for non-importable function name %r.",
+                target_callable.function_name,
+            )
+            return []
+
         method_name = target_callable.callable.__name__
         n_templates = getattr(config.configuration.large_language_model, "logos_n_templates", 2)
         parameters = target_callable.inferred_signature.original_parameters
@@ -779,8 +795,8 @@ class TestCaseAssembler:
                 args.append(cst.Arg(keyword=cst.Name(param_name), value=cst.Name(var_name)))
 
         if isinstance(target_callable, GenericFunction):
-            func_name = target_callable.function_name
-            if not func_name:
+            func_name = self._importable_function_name(target_callable)
+            if func_name is None:
                 return None
             func = cst.Attribute(value=cst.Name(module_alias), attr=cst.Name(func_name))
 
