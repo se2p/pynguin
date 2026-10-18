@@ -10,6 +10,7 @@ import typing
 from unittest.mock import MagicMock
 
 import multiprocess as mp
+import pytest
 
 from pynguin.islands.migration import (
     MigrationChannel,
@@ -184,7 +185,18 @@ def test_portable_test_case_drops_an_unpicklable_accessible_and_keeps_the_origin
     assert portable.to_code() == test_case.to_code()
 
 
+def _multiprocess_pickles_functions_by_value() -> bool:
+    """Whether multiprocess's dill can pickle a lambda, which dill 0.4 cannot on Python 3.15."""
+    try:
+        pack(lambda: None)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
 def test_portable_test_case_keeps_an_accessible_only_the_multiprocess_pickler_can_send():
+    if not _multiprocess_pickles_functions_by_value():
+        pytest.skip("The multiprocess pickler cannot pickle functions by value on this Python")
     call = stmt("int_0 = len('ab')", "int_0", int)
     call.accessible = lambda: None  # type: ignore[assignment]
 
