@@ -79,9 +79,15 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             A list of generated test case chromosomes.
         """
         population: list[TestCaseChromosome] = []
+
+        # Client initialization may indirectly execute instrumented SUT code
+        # through globally patched library functions, such as re.finditer.
+        with self.subject_properties.instrumentation_tracer.temporarily_disable():
+            template_manager = TemplateGenerator()
+
         assembler = TestCaseAssembler(
             test_cluster=self._test_cluster,
-            template_manager=TemplateGenerator(),
+            template_manager=template_manager,
             executor=self._executor,
         )
 
