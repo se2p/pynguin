@@ -80,10 +80,9 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         """
         population: list[TestCaseChromosome] = []
 
-        # Client initialization may indirectly execute instrumented SUT code
-        # through globally patched library functions, such as re.finditer.
-        with self.subject_properties.instrumentation_tracer.temporarily_disable():
-            template_manager = TemplateGenerator()
+        template_manager = TemplateGenerator(
+            tracer=self.subject_properties.instrumentation_tracer,
+        )
 
         assembler = TestCaseAssembler(
             test_cluster=self._test_cluster,
