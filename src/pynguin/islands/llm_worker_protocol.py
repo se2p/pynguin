@@ -71,6 +71,12 @@ class WorkerStatsReport:
     input_tokens: int
     output_tokens: int
     estimated_cost_usd: float
+    logical_queries: int = 0
+    """Logical queries of the worker's LLM agent, cache hits included."""
+    endpoint_requests: int = 0
+    """Requests sent to the LLM endpoint, each retry counted."""
+    cache_hits: int = 0
+    """Logical queries served from the response cache."""
 
 
 class LLMWorkerChannel:

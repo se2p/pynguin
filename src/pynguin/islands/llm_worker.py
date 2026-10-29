@@ -235,6 +235,9 @@ class _LLMQueryWorker:
             input_tokens=self._agent.llm_input_tokens,
             output_tokens=self._agent.llm_output_tokens,
             estimated_cost_usd=self._estimate_cost(),
+            logical_queries=self._agent.llm_logical_queries,
+            endpoint_requests=self._agent.llm_endpoint_requests,
+            cache_hits=self._agent.llm_cache_hits,
         )
 
     def _estimate_cost(self) -> float:

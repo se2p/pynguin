@@ -112,6 +112,31 @@ def test_setup_hook():
 
 
 @pytest.mark.parametrize(
+    "output_variables,expected",
+    [
+        ([], {config.CoverageMetric.BRANCH}),
+        (
+            [RuntimeVariable.LineCoverageTimeline],
+            {config.CoverageMetric.BRANCH, config.CoverageMetric.LINE},
+        ),
+    ],
+)
+def test_setup_hook_traces_lines_for_the_line_coverage_timeline(output_variables, expected):
+    gen.set_configuration(
+        configuration=MagicMock(
+            log_file=None,
+            module_name="test_module",
+            search_algorithm=MagicMock(coverage_metrics=[config.CoverageMetric.BRANCH]),
+            statistics_output=MagicMock(output_variables=output_variables),
+        )
+    )
+    with mock.patch.object(gen, "install_import_hook") as hook_mock:
+        gen._setup_import_hook(None)
+
+    assert hook_mock.call_args.kwargs["coverage_metrics"] == expected
+
+
+@pytest.mark.parametrize(
     "optimize,track,existing,added",
     [
         (

@@ -24,6 +24,7 @@ import pynguin.utils.statistics.stats as stat
 from pynguin.generator import ReturnCode
 from pynguin.islands import orchestrator
 from pynguin.islands.island import IslandResult
+from pynguin.islands.llm_worker_protocol import WorkerStatsReport
 from pynguin.islands.migration_algorithm import MigrationStats
 from pynguin.islands.orchestrator import run_pynguin_with_islands
 from pynguin.utils.exceptions import TracingAbortedException
@@ -635,6 +636,43 @@ def test_report_coverage_timeline_adds_the_best_coverage_so_far_across_islands()
         (3_000_000_000, 0.6),
         (4_000_000_000, 0.9),
     ]
+
+
+def test_report_coverage_timeline_merges_line_coverage_timelines_when_tracked():
+    stat.track_line_coverage_over_time(MagicMock(return_value=0.0))
+    first_timeline = [(1_000_000_000, 0.7), (3_000_000_000, 0.8)]
+    results = [
+        IslandResult(0, [], ReturnCode.OK, line_coverage_timeline=first_timeline),
+        IslandResult(1, [], ReturnCode.OK, line_coverage_timeline=[(2_000_000_000, 0.75)]),
+    ]
+
+    orchestrator._report_coverage_timeline(results)
+
+    assert stat.get_sequence_samples(RuntimeVariable.LineCoverageTimeline) == [
+        (1_000_000_000, 0.7),
+        (2_000_000_000, 0.75),
+        (3_000_000_000, 0.8),
+    ]
+
+
+def test_report_coverage_timeline_leaves_line_coverage_timeline_untracked_by_default():
+    orchestrator._report_coverage_timeline([IslandResult(0, [], ReturnCode.OK)])
+
+    assert not stat.tracks_sequence(RuntimeVariable.LineCoverageTimeline)
+
+
+def test_track_llm_worker_stats_tracks_logical_queries_endpoint_requests_and_cache_hits():
+    orchestrator._track_llm_worker_stats(
+        WorkerStatsReport(
+            4, 12.5, 100, 50, 0.0, logical_queries=4, endpoint_requests=6, cache_hits=1
+        )
+    )
+
+    tracked = dict(stat.statistics_tracker.variables_generator)
+    assert tracked[RuntimeVariable.TotalLLMWorkerQueries] == 4
+    assert tracked[RuntimeVariable.TotalLLMWorkerLogicalQueries] == 4
+    assert tracked[RuntimeVariable.TotalLLMWorkerEndpointRequests] == 6
+    assert tracked[RuntimeVariable.TotalLLMWorkerCacheHits] == 1
 
 
 def test_report_search_effort_sums_iterations_and_takes_the_longest_search_time():

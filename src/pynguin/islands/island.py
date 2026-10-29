@@ -151,6 +151,11 @@ class IslandResult:
     same position, or None where none can be sent. Empty if none were sent.
     """
 
+    line_coverage_timeline: list[tuple[int, float]] = dataclasses.field(default_factory=list)
+    """The island's LineCoverageTimeline samples, like coverage_timeline; empty unless
+    LineCoverageTimeline is an output variable.
+    """
+
 
 @contextlib.contextmanager
 def _new_fds_from(floor: int) -> Iterator[bool]:
@@ -573,6 +578,11 @@ def island_main(
                     algorithm_iterations=tracked.get(RuntimeVariable.AlgorithmIterations, 0),
                     search_time_ns=tracked.get(RuntimeVariable.SearchTime, 0),
                     execution_results=[result for _, result in sent],
+                    line_coverage_timeline=(
+                        stat.get_sequence_samples(RuntimeVariable.LineCoverageTimeline)
+                        if stat.tracks_sequence(RuntimeVariable.LineCoverageTimeline)
+                        else []
+                    ),
                 )
             )
             _LOGGER.info("Island %d completed with %d test cases", task.island_id, len(test_cases))

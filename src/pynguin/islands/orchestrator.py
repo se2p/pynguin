@@ -419,6 +419,23 @@ def _join_or_kill(process: mp.Process) -> None:
         process.join()
 
 
+def _best_so_far(timelines: list[list[tuple[int, float]]]) -> list[tuple[int, float]]:
+    """Merges timelines into the best value any of them has reached at each sample.
+
+    Args:
+        timelines: (time_stamp_ns, value) samples, one list per island.
+
+    Returns:
+        The merged samples in ascending time-stamp order.
+    """
+    best = 0.0
+    merged = []
+    for time_stamp, value in sorted(sample for timeline in timelines for sample in timeline):
+        best = max(best, value)
+        merged.append((time_stamp, best))
+    return merged
+
+
 def _report_coverage_timeline(results: list[IslandResult]) -> None:
     """Merges the islands' CoverageTimelines into the orchestrator's one.
 
@@ -426,10 +443,16 @@ def _report_coverage_timeline(results: list[IslandResult]) -> None:
     never writes statistics. The merged curve is the best coverage any island has
     reached so far, a lower bound of the merged suite's coverage at that time. The
     final merged suite's coverage is added after it when the result is finalized.
+    The LineCoverageTimeline, if tracked, is merged the same way.
 
     Args:
         results: One IslandResult per island.
     """
+    if stat.tracks_sequence(RuntimeVariable.LineCoverageTimeline):
+        stat.add_sequence_samples(
+            RuntimeVariable.LineCoverageTimeline,
+            _best_so_far([result.line_coverage_timeline for result in results]),
+        )
     for result in results:
         _LOGGER.info(
             "Island %d coverage over time (s, coverage): %s",
@@ -440,12 +463,7 @@ def _report_coverage_timeline(results: list[IslandResult]) -> None:
             ],
         )
 
-    merged_samples = sorted(sample for result in results for sample in result.coverage_timeline)
-    best_so_far = 0.0
-    merged_timeline = []
-    for time_stamp, coverage in merged_samples:
-        best_so_far = max(best_so_far, coverage)
-        merged_timeline.append((time_stamp, best_so_far))
+    merged_timeline = _best_so_far([result.coverage_timeline for result in results])
     _LOGGER.info(
         "Best coverage across all islands over time (s, coverage): %s",
         [(time_stamp / 1_000_000_000, coverage) for time_stamp, coverage in merged_timeline],
@@ -593,6 +611,13 @@ def _track_llm_worker_stats(stats_report: WorkerStatsReport) -> None:
         stats_report: The worker's accumulated stats for this run.
     """
     stat.track_output_variable(RuntimeVariable.TotalLLMWorkerQueries, stats_report.queries_issued)
+    stat.track_output_variable(
+        RuntimeVariable.TotalLLMWorkerLogicalQueries, stats_report.logical_queries
+    )
+    stat.track_output_variable(
+        RuntimeVariable.TotalLLMWorkerEndpointRequests, stats_report.endpoint_requests
+    )
+    stat.track_output_variable(RuntimeVariable.TotalLLMWorkerCacheHits, stats_report.cache_hits)
     stat.track_output_variable(
         RuntimeVariable.TotalLLMWorkerQueryTimeSeconds, stats_report.total_latency_seconds
     )

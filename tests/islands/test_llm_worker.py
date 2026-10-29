@@ -52,6 +52,9 @@ class _StubAgent:
     def __init__(self):
         self.llm_input_tokens = 0
         self.llm_output_tokens = 0
+        self.llm_logical_queries = 0
+        self.llm_endpoint_requests = 0
+        self.llm_cache_hits = 0
         self.llm_test_case_handler = _StubTestCaseHandler()
         self.calls = []
         self.concurrent = 0
@@ -66,6 +69,8 @@ class _StubAgent:
         self.calls.append(dict(gao_coverage_map))
         self.llm_input_tokens += 10
         self.llm_output_tokens += 20
+        self.llm_logical_queries += 1
+        self.llm_endpoint_requests += 2
         with self._lock:
             self.concurrent -= 1
         return "raw"
@@ -242,6 +247,9 @@ def test_run_processes_reports_and_returns_stats(tmp_path):
     assert stats.queries_issued == 1
     assert stats.input_tokens == 10
     assert stats.output_tokens == 20
+    assert stats.logical_queries == 1
+    assert stats.endpoint_requests == 2
+    assert stats.cache_hits == 0
     assert len(agent.calls) == 1
 
 
