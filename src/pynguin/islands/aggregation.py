@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     import pynguin.testcase.testcase as tc
     from pynguin.analyses.constants import ConstantProvider
     from pynguin.analyses.module import ModuleTestCluster
+    from pynguin.ga.algorithms.generationalgorithm import GenerationAlgorithm
     from pynguin.islands.island import IslandResult
     from pynguin.testcase.execution import TestCaseExecutor
     from pynguin.testcase.execution_result import ExecutionResult
@@ -92,6 +93,41 @@ def prepare_orchestrator_setup(
     return setup_result
 
 
+def _instantiate_strategy_for_merge(
+    executor: TestCaseExecutor,
+    test_cluster: ModuleTestCluster,
+    constant_provider: ConstantProvider,
+) -> GenerationAlgorithm:
+    """Build the strategy whose test factory and fitness functions the merge uses.
+
+    The strategy is never run, since the islands' own searches found the test cases;
+    it only provides correctly wired test factory, fitness and coverage functions via
+    the existing factory code path. The factory builds these alike for DYNAMOSA and
+    LLDYNAMOSA, so islands that ran LLDYNAMOSA get a DYNAMOSA strategy: constructing
+    LLDYNAMOSA creates an LLM client, which creates its cache directory, and after the
+    islands' searches the SUT may have made that directory inaccessible, e.g., by
+    changing permissions in the home directory, which would abort the run before its
+    statistics are written.
+
+    Args:
+        executor: The orchestrator's executor.
+        test_cluster: The orchestrator's test cluster.
+        constant_provider: The orchestrator's constant provider.
+
+    Returns:
+        The strategy, for the configured algorithm or DYNAMOSA instead of LLDYNAMOSA.
+    """
+    algorithm = config.configuration.algorithm
+    if algorithm is config.Algorithm.LLDYNAMOSA:
+        config.configuration.algorithm = config.Algorithm.DYNAMOSA
+    try:
+        return generator._instantiate_test_generation_strategy(  # noqa: SLF001
+            executor, test_cluster, constant_provider
+        )
+    finally:
+        config.configuration.algorithm = algorithm
+
+
 def assemble_final_suite(
     results: list[IslandResult],
     executor: TestCaseExecutor,
@@ -134,12 +170,7 @@ def assemble_final_suite(
         RuntimeVariable.IslandDuplicateTestCasesRemoved, num_before_dedup - len(deduplicated)
     )
 
-    # Built only to harvest correctly-wired test_factory/fitness/coverage functions
-    # via the existing factory code path -- never run, since these test cases were
-    # already found by the islands' own searches.
-    strategy = generator._instantiate_test_generation_strategy(  # noqa: SLF001
-        executor, test_cluster, constant_provider
-    )
+    strategy = _instantiate_strategy_for_merge(executor, test_cluster, constant_provider)
 
     chromosomes = []
     for test_case, execution_result in deduplicated:

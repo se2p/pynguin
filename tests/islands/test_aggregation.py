@@ -6,6 +6,8 @@
 #
 from unittest.mock import MagicMock
 
+import pytest
+
 import pynguin.configuration as config
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.testcase.testcase as tc
@@ -152,6 +154,46 @@ def test_assemble_final_suite_tracks_dedup_statistics(monkeypatch):
     assert tracked[RuntimeVariable.IslandTestCasesBeforeDedup] == 4
     assert tracked[RuntimeVariable.IslandTestCasesAfterDedup] == 2
     assert tracked[RuntimeVariable.IslandDuplicateTestCasesRemoved] == 2
+
+
+@pytest.mark.parametrize(
+    ("configured", "instantiated"),
+    [
+        (config.Algorithm.LLDYNAMOSA, config.Algorithm.DYNAMOSA),
+        (config.Algorithm.DYNAMOSA, config.Algorithm.DYNAMOSA),
+        (config.Algorithm.MOSA, config.Algorithm.MOSA),
+    ],
+)
+def test_strategy_for_merge_is_built_without_the_llm(monkeypatch, configured, instantiated):
+    monkeypatch.setattr(config.configuration, "algorithm", configured)
+    seen = []
+    strategy = MagicMock()
+
+    def instantiate(*_args):
+        seen.append(config.configuration.algorithm)
+        return strategy
+
+    monkeypatch.setattr(generator, "_instantiate_test_generation_strategy", instantiate)
+
+    result = aggregation._instantiate_strategy_for_merge(MagicMock(), MagicMock(), MagicMock())
+
+    assert result is strategy
+    assert seen == [instantiated]
+    assert config.configuration.algorithm is configured
+
+
+def test_strategy_for_merge_restores_the_algorithm_when_building_fails(monkeypatch):
+    monkeypatch.setattr(config.configuration, "algorithm", config.Algorithm.LLDYNAMOSA)
+    monkeypatch.setattr(
+        generator,
+        "_instantiate_test_generation_strategy",
+        MagicMock(side_effect=RuntimeError("broken")),
+    )
+
+    with pytest.raises(RuntimeError, match="broken"):
+        aggregation._instantiate_strategy_for_merge(MagicMock(), MagicMock(), MagicMock())
+
+    assert config.configuration.algorithm is config.Algorithm.LLDYNAMOSA
 
 
 def _prepare_with_coverage_metrics(monkeypatch, coverage_metrics):
