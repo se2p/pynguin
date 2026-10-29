@@ -724,13 +724,21 @@ class TestCase:  # noqa: PLR0904
     # ------------------------------------------------------------------
 
     def next_var_name(self) -> str:
-        """Allocate and return the next ``var_N`` name.
+        """Allocate and return the next ``var_N`` name that no statement binds yet.
+
+        Statements from LLM-written tests keep their own variable names, which can
+        be ``var_N`` names the counter has not reached; reusing one would rebind,
+        and thereby overwrite, that variable.
 
         Returns:
             The next variable name.
         """
+        bound = {stmt.bound_variable for stmt in self._statements}
         name = f"var_{self._var_counter}"
         self._var_counter += 1
+        while name in bound:
+            name = f"var_{self._var_counter}"
+            self._var_counter += 1
         return name
 
     def variables_of_type(self, t: type) -> list[str]:
