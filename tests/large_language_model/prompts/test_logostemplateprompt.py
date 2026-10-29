@@ -39,3 +39,23 @@ def test_rendered_request_contains_context_and_repair_feedback(count: int, feedb
     assert "{{" not in system["content"] + user["content"]
     assert request.model == "test-model"
     assert request.temperature == 0.4
+
+
+@pytest.mark.parametrize("feedback", ["", "missing constructor argument"])
+def test_receiver_context_is_rendered_with_constructor_requirements(feedback: str) -> None:
+    """Render the explicit receiver role for initial and repair requests."""
+    config.configuration.large_language_model.model_name = "test-model"
+    request = TemplateGenerationPrompt(
+        module_code="class RequiredReceiver: pass",
+        module_path="example.py",
+        target_method="consume",
+        unknown_parameters=["self"],
+        error_feedback=feedback,
+        parameter_context={"self": "example.RequiredReceiver(callback): method receiver"},
+    ).render_request()
+    system, user = request.messages
+    assert "SETUP TARGET CONTEXT:" in user["content"]
+    assert "example.RequiredReceiver(callback): method receiver" in user["content"]
+    assert "TARGET PARAMETERS: self" in user["content"]
+    assert "TEMPLATE FOR PARAMETER: self" in system["content"]
+    assert "{{" not in system["content"] + user["content"]

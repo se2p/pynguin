@@ -17,6 +17,7 @@ system_message: |
      - STRUCTURE: Hardcode the architectural shapes (e.g., lists, method calls) required for a valid memory state.
   6. Output count: Generate EXACTLY {{templates_number}} distinct template(s) for the 'TARGET PARAMETERS'. Use '--- TEMPLATE FOR TYPE: <type> ---' as a separator.
   7. Diversity: If generating multiple templates, ensure they are structurally diverse (e.g., different initialization methods, empty vs. populated structures).
+  8. Receiver setups: When the target parameter is 'self', construct an instance of the specified owner class, including its required constructor dependencies. Import the class explicitly, do not call the target method, and make the final assignment bind the receiver instance. Use '--- TEMPLATE FOR PARAMETER: self ---' as the separator for receiver templates.
 
   EXAMPLE:
   If the target method requires a pandas DataFrame:
@@ -78,5 +79,9 @@ user_message_template: |
 
   TARGET METHOD: {{target_method}}
   TARGET PARAMETERS: {{unknown_parameters}}
+  {% if parameter_context %}
+  SETUP TARGET CONTEXT:
+  {{parameter_context}}
+  {% endif %}
   {{error_feedback}}
 temperature: 0.4

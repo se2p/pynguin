@@ -16,6 +16,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import libcst as cst
+from libcst.metadata import GlobalScope, MetadataWrapper, ScopeProvider
 
 import pynguin.configuration as config
 from pynguin.analyses.typesystem import Instance, TupleType, is_primitive_type
@@ -39,6 +40,111 @@ if TYPE_CHECKING:
     from pynguin.testcase.execution import TestCaseExecutor
 
 _logger = logging.getLogger(__name__)
+
+
+class _SetupNameRenamer(cst.CSTTransformer):
+    """Rename a LOGOS setup's outer bindings and their resolved references only."""
+
+    def __init__(self, module: MetadataWrapper, destination: TestCase) -> None:
+        """Allocate one stable name per outer binding, including helper definitions."""
+        scope = module.resolve(ScopeProvider)[module.module]
+        if not isinstance(scope, GlobalScope):
+            raise ValueError("Expected an outer scope for the setup template.")
+        self.rename: dict[str, str] = {}
+        self._references: dict[cst.CSTNode, str] = {}
+        self._imports: set[cst.CSTNode] = set()
+        self._used_names = {
+            name for statement in destination.statements() for name in statement.bound_names()
+        }
+        for assignment in scope.assignments:
+            if assignment.name not in self.rename:
+                self.rename[assignment.name] = self._fresh_name(destination)
+            fresh = self.rename[assignment.name]
+            self._record_binding(assignment.node, fresh)
+            for reference in assignment.references:
+                if isinstance(reference.node, cst.Name | cst.Attribute):
+                    self._references[reference.node] = fresh
+
+    def _fresh_name(self, destination: TestCase) -> str:
+        """Avoid existing bindings even when statements were added manually."""
+        fresh = destination.next_var_name()
+        while fresh in self._used_names:
+            fresh = destination.next_var_name()
+        self._used_names.add(fresh)
+        return fresh
+
+    def _record_binding(self, node: cst.CSTNode, fresh: str) -> None:
+        """Distinguish ordinary bindings from import syntax and member names."""
+        if isinstance(node, cst.Name):
+            self._references[node] = fresh
+        elif isinstance(node, cst.FunctionDef | cst.ClassDef):
+            self._references[node.name] = fresh
+        elif isinstance(node, cst.Import | cst.ImportFrom):
+            self._imports.add(node)
+
+    def leave_Name(self, original_node: cst.Name, updated_node: cst.Name) -> cst.Name:  # noqa: N802
+        fresh = self._references.get(original_node)
+        return updated_node.with_changes(value=fresh) if fresh is not None else updated_node
+
+    def leave_Attribute(  # noqa: N802
+        self, original_node: cst.Attribute, updated_node: cst.Attribute
+    ) -> cst.BaseExpression:
+        fresh = self._references.get(original_node)
+        return cst.Name(fresh) if fresh is not None else updated_node
+
+    def leave_Global(self, original_node: cst.Global, updated_node: cst.Global) -> cst.Global:  # noqa: N802
+        return updated_node.with_changes(
+            names=[
+                item.with_changes(name=cst.Name(self.rename.get(item.name.value, item.name.value)))
+                for item in updated_node.names
+            ]
+        )
+
+    def leave_Import(self, original_node: cst.Import, updated_node: cst.Import) -> cst.Import:  # noqa: N802
+        if original_node not in self._imports:
+            return updated_node
+        aliases = []
+        for alias in original_node.names:
+            name = cst.Module([]).code_for_node(alias.name)
+            if alias.asname is not None:
+                fresh = self.rename[alias.asname.name.value]
+                aliases.append(alias.with_changes(asname=cst.AsName(cst.Name(fresh))))
+            else:
+                # An unaliased dotted import binds its root as well as providing
+                # access to submodules. Keep both resolutions with private aliases.
+                parts = name.split(".")
+                for length in range(1, len(parts) + 1):
+                    prefix = ".".join(parts[:length])
+                    if prefix in self.rename:
+                        aliases.append(
+                            cst.ImportAlias(
+                                name=cst.parse_expression(prefix),
+                                asname=cst.AsName(cst.Name(self.rename[prefix])),
+                            )
+                        )
+        return updated_node.with_changes(names=aliases)
+
+    def leave_ImportFrom(  # noqa: N802
+        self, original_node: cst.ImportFrom, updated_node: cst.ImportFrom
+    ) -> cst.ImportFrom:
+        if original_node not in self._imports or isinstance(original_node.names, cst.ImportStar):
+            return updated_node
+        return updated_node.with_changes(
+            names=[
+                alias.with_changes(
+                    asname=cst.AsName(
+                        cst.Name(
+                            self.rename[
+                                alias.asname.name.value
+                                if alias.asname is not None
+                                else cst.Module([]).code_for_node(alias.name)
+                            ]
+                        )
+                    )
+                )
+                for alias in original_node.names
+            ]
+        )
 
 
 class TestCaseAssembler:
@@ -72,6 +178,48 @@ class TestCaseAssembler:
         name = target_callable.function_name or getattr(target_callable.callable, "__name__", None)
         return name if isinstance(name, str) and name.isidentifier() else None
 
+    @staticmethod
+    def _requires_receiver(target_callable: GenericCallableAccessibleObject) -> bool:
+        """Only instance methods require a generated instance."""
+        return (
+            isinstance(target_callable, GenericMethod)
+            and not target_callable.is_static()
+            and not target_callable.is_classmethod()
+        )
+
+    def _get_setup_parameters(self, target_callable: GenericCallableAccessibleObject) -> dict:
+        """Add the receiver locally without changing Pynguin's inferred signature."""
+        parameters = dict(target_callable.inferred_signature.original_parameters)
+        if self._requires_receiver(target_callable):
+            receiver_type = target_callable.instantiated_owner or Instance(target_callable.owner)
+            parameters = {
+                "self": receiver_type,
+                **{k: v for k, v in parameters.items() if k != "self"},
+            }
+        return parameters
+
+    def _receiver_context(
+        self, param_name: str, target_callable: GenericCallableAccessibleObject
+    ) -> dict[str, str] | None:
+        """Explain the synthetic receiver parameter, including constructor dependencies."""
+        if param_name != "self" or not self._requires_receiver(target_callable):
+            return None
+        owner = target_callable.owner
+        context = (
+            f"Required instance-method receiver of type {owner.full_name}. "
+            "Construct an instance, including all required constructor dependencies. "
+            "Import the class explicitly. Do not call the target method. "
+            "The final assignment must bind the receiver instance itself."
+        )
+        with contextlib.suppress(TypeError, ValueError):
+            context += (
+                f"\nConstructor signature: {owner.full_name}{inspect.signature(owner.raw_type)}"
+            )
+        if getattr(owner.raw_type, "__module__", None) != config.configuration.module_name:
+            with contextlib.suppress(OSError, TypeError):
+                context += "\nReceiver class context:\n" + inspect.getsource(owner.raw_type)
+        return {"self": context}
+
     def assemble_test_cases(
         self,
         target_callable: GenericCallableAccessibleObject,
@@ -100,14 +248,24 @@ class TestCaseAssembler:
 
         method_name = target_callable.callable.__name__
         n_templates = getattr(config.configuration.large_language_model, "logos_n_templates", 2)
-        parameters = target_callable.inferred_signature.original_parameters
+        parameters = self._get_setup_parameters(target_callable)
+        signature_parameters = self._get_signature_parameters(target_callable)
 
+        _logger.info(
+            "LOGOS setup targets for %s: %s",
+            method_name,
+            {name: str(type_) for name, type_ in parameters.items()},
+        )
         _logger.info("BUILDING TEST CASES FOR METHOD: %s", method_name)
         _logger.info("REQUIRED PARAMETERS: %s", list(parameters.keys()))
 
         missing_params = self._get_missing_cache_parameters(method_name, parameters)
         batch_templates = self._generate_batch_templates(
-            missing_params, method_name, module_code, module_path, n_templates
+            [p for p in missing_params if p != "self"],
+            method_name,
+            module_code,
+            module_path,
+            n_templates,
         )
 
         param_options: list[list[tuple[TestCase, str, str]]] = []
@@ -123,7 +281,7 @@ class TestCaseAssembler:
                 batch_templates,
                 n_templates,
             )
-            if not options:
+            if not options and not self._has_parameter_default(param_name, signature_parameters):
                 _logger.info("ERROR: Could not extract statements. Aborting.")
                 return []
             param_options.append(options)
@@ -283,7 +441,7 @@ class TestCaseAssembler:
     ) -> list[TestCase]:
         """Combines parameters intelligently."""
         final_test_cases: list[TestCase] = []
-        parameters = target_callable.inferred_signature.original_parameters
+        parameters = self._get_setup_parameters(target_callable)
 
         sig_params = self._get_signature_parameters(target_callable)
         required_params, optional_params, param_options_map = self._prepare_param_options(
@@ -297,21 +455,16 @@ class TestCaseAssembler:
 
         for req_combo in req_combinations:
             req_dict = {required_params[i]: req_combo[i] for i in range(len(required_params))}
-            none_options = self._build_none_options(optional_params)
-
-            # 1. Base combination (all optional parameters set to None)
-            base_dict = {**req_dict, **none_options}
-            base_tc = self._assemble_tc(base_dict, target_callable)
+            # 1. Base combination: let Python apply optional argument defaults.
+            base_tc = self._assemble_tc(req_dict, target_callable)
             if base_tc:
                 self._validate_and_store_tc(base_tc, final_test_cases)
 
             # 2. Single delta combinations
             self._process_delta_combinations(
-                required_params,
                 optional_params,
                 param_options_map,
                 req_dict,
-                none_options=none_options,
                 target_callable=target_callable,
                 final_test_cases=final_test_cases,
             )
@@ -322,7 +475,6 @@ class TestCaseAssembler:
                     optional_params,
                     param_options_map,
                     req_dict,
-                    none_options,
                     target_callable=target_callable,
                     final_test_cases=final_test_cases,
                 )
@@ -354,21 +506,9 @@ class TestCaseAssembler:
         optional_params = []
         param_options_map = {}
 
-        for idx, (param_name, param_type) in enumerate(parameters.items()):
+        for idx, param_name in enumerate(parameters):
             options = param_options[idx] if idx < len(param_options) else []
-
-            is_optional = False
-            sig_param = sig_params.get(param_name)
-            if sig_param is not None and sig_param.default != inspect.Parameter.empty:
-                is_optional = True
-            type_str = str(param_type)
-            if "None" in type_str or "Optional" in type_str:
-                is_optional = True
-
-            if not options and is_optional:
-                temp_tc = TestCase()
-                var_name = self._inject_none(temp_tc)
-                options = [(temp_tc, param_name, var_name)]
+            is_optional = self._has_parameter_default(param_name, sig_params)
 
             param_options_map[param_name] = options
 
@@ -389,14 +529,59 @@ class TestCaseAssembler:
         req_options_lists = [param_options_map[p] for p in required_params]
         return list(itertools.product(*req_options_lists)) if req_options_lists else [()]
 
-    def _build_none_options(self, optional_params: list[str]) -> dict:
-        """Creates a dictionary with None options for all optional parameters."""
-        none_options = {}
-        for opt_p in optional_params:
-            temp_tc = TestCase()
-            var_name = self._inject_none(temp_tc)
-            none_options[opt_p] = (temp_tc, opt_p, var_name)
-        return none_options
+    @staticmethod
+    def _has_parameter_default(param_name: str, sig_params: dict) -> bool:
+        """Nullable types do not make an argument optional; a default does."""
+        parameter = sig_params.get(param_name)
+        return (
+            param_name != "self"
+            and parameter is not None
+            and parameter.default is not inspect.Parameter.empty
+        )
+
+    @staticmethod
+    def _append_setup(destination: TestCase, setup: TestCase, parameter_var: str) -> str:
+        """Copy a complete LOGOS setup with scope-aware, stable variable names.
+
+        This is intentionally separate from Pynguin's general crossover copier.
+        The returned binding identifies the selected parameter object, rather than
+        whichever assignment happens to be last after transformation.
+        """
+        statements = setup.statements()
+        wrapper = MetadataWrapper(cst.Module([statement.node for statement in statements]))
+        renamer = _SetupNameRenamer(wrapper, destination)
+        if parameter_var not in renamer.rename:
+            raise ValueError(f"No outer binding found for parameter variable {parameter_var!r}.")
+        renamed_module = wrapper.module.visit(renamer)
+        _logger.info(
+            "LOGOS setup copy: parameter=%s -> %s; bindings=%s",
+            parameter_var,
+            renamer.rename[parameter_var],
+            renamer.rename,
+        )
+        if _logger.isEnabledFor(logging.INFO):
+            _logger.info("LOGOS setup BEFORE copy:\n%s", wrapper.module.code)
+            _logger.info("LOGOS setup AFTER copy:\n%s", renamed_module.code)
+        for statement, node in zip(statements, renamed_module.body, strict=True):
+            destination.add_statement(
+                Statement(
+                    node=node,
+                    bound_variable=(
+                        renamer.rename[statement.bound_variable]
+                        if statement.bound_variable is not None
+                        else None
+                    ),
+                    bound_type=statement.bound_type,
+                    assertions=list(statement.assertions),
+                    accessible=statement.accessible,
+                    ml_info=statement.ml_info,
+                    mock_info=(
+                        statement.mock_info.clone() if statement.mock_info is not None else None
+                    ),
+                )
+            )
+        destination.external_imports.update(setup.external_imports)
+        return renamer.rename[parameter_var]
 
     def _assemble_tc(
         self,
@@ -407,41 +592,18 @@ class TestCaseAssembler:
         main_test_case = TestCase()
         param_vars = {}
 
-        for p_name, (temp_tc, _, _) in chosen_options_dict.items():
-            start_idx = len(main_test_case.statements())
-            main_test_case.append_test_case(temp_tc)
-            renamed_var = None
-            for stmt in reversed(main_test_case.statements()[start_idx:]):
-                if stmt.bound_variable:
-                    renamed_var = stmt.bound_variable
-                    break
-            param_vars[p_name] = renamed_var
+        try:
+            for p_name, (temp_tc, _, parameter_var) in chosen_options_dict.items():
+                param_vars[p_name] = self._append_setup(main_test_case, temp_tc, parameter_var)
+        except (ValueError, NotImplementedError) as error:
+            _logger.info("Could not compose LOGOS parameter setups: %s", error)
+            return None
 
-        if isinstance(target_callable, GenericMethod) and "self" not in param_vars:
-            receiver_var = main_test_case.next_var_name()
-            class_name = target_callable.owner.name if target_callable.owner else "object"
-            instantiate_node = cst.SimpleStatementLine(
-                body=[
-                    cst.Assign(
-                        targets=[cst.AssignTarget(target=cst.Name(receiver_var))],
-                        value=cst.Call(
-                            func=cst.Attribute(
-                                value=cst.Name(get_module_alias(config.configuration.module_name)),
-                                attr=cst.Name(class_name),
-                            )
-                        ),
-                    )
-                ]
-            )
-            main_test_case.add_statement(
-                Statement(
-                    node=instantiate_node,
-                    bound_variable=receiver_var,
-                    bound_type=target_callable.owner,
-                )
-            )
-            param_vars["self"] = receiver_var
+        if self._requires_receiver(target_callable) and not param_vars.get("self"):
+            _logger.info("No validated receiver setup available; skipping method candidate.")
+            return None
 
+        _logger.info("LOGOS assembled parameter bindings: %s", param_vars)
         final_call_stmt = self._create_target_call_statement(
             target_callable, param_vars, main_test_case
         )
@@ -454,6 +616,17 @@ class TestCaseAssembler:
         """Classifies and stores a combined test case if it is admissible."""
         add_to_runtime_variable(RuntimeVariable.LogosTotalCombinedTestCases, 1)
         val_res = self.validator.validate_test_case(tc)
+        _logger.info(
+            "LOGOS assembled validation: valid=%s, error_position=%s, "
+            "target_position=%s, ordinary_exception=%s, error=%s",
+            val_res.is_valid,
+            val_res.exception_position,
+            tc.size() - 1,
+            val_res.ordinary_runtime_exception,
+            val_res.exception,
+        )
+        if _logger.isEnabledFor(logging.INFO):
+            _logger.info("LOGOS assembled code:\n%s", tc.to_code())
         if val_res.is_valid:
             final_test_cases.append(tc)
             add_to_runtime_variable(RuntimeVariable.LogosIntegrationSuccesses, 1)
@@ -465,30 +638,40 @@ class TestCaseAssembler:
         else:
             add_to_runtime_variable(RuntimeVariable.LogosIntegrationFailures, 1)
 
+    @staticmethod
+    def _is_none_setup(option: tuple) -> bool:
+        """Check whether the selected result variable is assigned literal None."""
+        variable = option[2]
+        for statement in reversed(option[0].statements()):
+            if statement.bound_variable != variable:
+                continue
+            node = statement.node
+            if isinstance(node, cst.SimpleStatementLine) and len(node.body) == 1:
+                assignment = node.body[0]
+                if isinstance(assignment, (cst.Assign, cst.AnnAssign)):
+                    return (
+                        isinstance(assignment.value, cst.Name) and assignment.value.value == "None"
+                    )
+            return False
+        return False
+
     def _process_delta_combinations(
         self,
-        required_params: list[str],
         optional_params: list[str],
         param_options_map: dict,
         req_dict: dict,
         *,
-        none_options: dict,
         target_callable: GenericCallableAccessibleObject,
         final_test_cases: list[TestCase],
     ) -> None:
         """Performs delta combinations for individual optional parameters."""
         for opt_p in optional_params:
             for opt_item in param_options_map[opt_p]:
-                is_none_val = any("None" in str(stmt.node) for stmt in opt_item[0].statements())
+                is_none_val = self._is_none_setup(opt_item)
                 if is_none_val:
                     continue
 
-                delta_dict = {**req_dict}
-                for other_p in optional_params:
-                    if other_p == opt_p:
-                        delta_dict[other_p] = opt_item
-                    else:
-                        delta_dict[other_p] = none_options[other_p]
+                delta_dict = {**req_dict, opt_p: opt_item}
 
                 delta_tc = self._assemble_tc(delta_dict, target_callable)
                 if delta_tc:
@@ -499,7 +682,6 @@ class TestCaseAssembler:
         optional_params: list[str],
         param_options_map: dict,
         req_dict: dict,
-        none_options: dict,
         *,
         target_callable: GenericCallableAccessibleObject,
         final_test_cases: list[TestCase],
@@ -507,20 +689,13 @@ class TestCaseAssembler:
         """Performs pairwise combinations for optional parameters."""
         for pair in itertools.combinations(optional_params, 2):
             for item1 in param_options_map[pair[0]]:
-                if any("None" in str(stmt.node) for stmt in item1[0].statements()):
+                if self._is_none_setup(item1):
                     continue
                 for item2 in param_options_map[pair[1]]:
-                    if any("None" in str(stmt.node) for stmt in item2[0].statements()):
+                    if self._is_none_setup(item2):
                         continue
 
-                    pair_dict = {**req_dict}
-                    for other_p in optional_params:
-                        if other_p == pair[0]:
-                            pair_dict[other_p] = item1
-                        elif other_p == pair[1]:
-                            pair_dict[other_p] = item2
-                        else:
-                            pair_dict[other_p] = none_options[other_p]
+                    pair_dict = {**req_dict, pair[0]: item1, pair[1]: item2}
 
                     pair_tc = self._assemble_tc(pair_dict, target_callable)
                     if pair_tc:
@@ -579,6 +754,7 @@ class TestCaseAssembler:
                 unknown_parameters=[param_name],
                 error_feedback="",
                 n_templates=n_templates,
+                parameter_context=self._receiver_context(param_name, target_callable),
             )
             if not response:
                 return None
@@ -661,6 +837,7 @@ class TestCaseAssembler:
                     unknown_parameters=[param_name],
                     error_feedback=feedback,
                     n_templates=1,
+                    parameter_context=self._receiver_context(param_name, target_callable),
                 )
                 if not response:
                     error_feedback = "The LLM returned no template."
@@ -777,6 +954,122 @@ class TestCaseAssembler:
         )
         return var_name
 
+    @staticmethod
+    def _class_target_expression(target_callable: GenericMethod) -> cst.BaseExpression | None:
+        """Build a class/static method reference without constructing an instance."""
+        method_name = target_callable.method_name
+        if not method_name:
+            return None
+        owner = target_callable.owner
+        expression = cst.parse_expression(
+            f"__import__({owner.raw_type.__module__!r}, fromlist=['*'])"
+        )
+        for part in owner.raw_type.__qualname__.split("."):
+            if not part.isidentifier():
+                return None
+            expression = cst.Attribute(value=expression, attr=cst.Name(part))
+        return cst.Attribute(value=expression, attr=cst.Name(method_name))
+
+    def _method_target_expression(
+        self, target_callable: GenericMethod, receiver_var: str | None
+    ) -> cst.BaseExpression | None:
+        """Select an instance or class target according to the method kind."""
+        method_name = target_callable.method_name
+        if not method_name:
+            return None
+        if self._requires_receiver(target_callable):
+            if not receiver_var:
+                return None
+            return cst.Attribute(value=cst.Name(receiver_var), attr=cst.Name(method_name))
+        return self._class_target_expression(target_callable)
+
+    @staticmethod
+    def _target_argument(
+        name: str,
+        variable: str,
+        parameter: inspect.Parameter | None,
+        *,
+        has_varargs: bool,
+    ) -> cst.Arg:
+        """Preserve the declared passing convention of one argument."""
+        value = cst.Name(variable)
+        if parameter is None:
+            return cst.Arg(keyword=cst.Name(name), value=value)
+        if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+            return cst.Arg(value=value, star="*")
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            return cst.Arg(value=value, star="**")
+        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY or (
+            parameter.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD and has_varargs
+        ):
+            return cst.Arg(value=value)
+        return cst.Arg(keyword=cst.Name(name), value=value)
+
+    @staticmethod
+    def _positional_default_values(
+        signature: dict,
+        param_vars: dict[str, str],
+        function: cst.BaseExpression,
+        *,
+        has_varargs: bool,
+    ) -> dict[str, cst.BaseExpression]:
+        """Fill only unavoidable positional gaps with the actual default objects."""
+        positional = [
+            name
+            for name, parameter in signature.items()
+            if name != "self"
+            and (
+                parameter.kind == inspect.Parameter.POSITIONAL_ONLY
+                or (parameter.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD and has_varargs)
+            )
+        ]
+        last = (
+            len(positional) - 1
+            if has_varargs
+            else max(
+                (index for index, name in enumerate(positional) if name in param_vars), default=-1
+            )
+        )
+        missing = [
+            name
+            for name in positional[: last + 1]
+            if name not in param_vars and signature[name].default is not inspect.Parameter.empty
+        ]
+        function_code = cst.Module([]).code_for_node(function)
+        return {
+            name: cst.parse_expression(
+                f"__import__('inspect').signature({function_code}).parameters[{name!r}].default"
+            )
+            for name in missing
+        }
+
+    def _build_target_arguments(
+        self,
+        target_callable: GenericCallableAccessibleObject,
+        param_vars: dict[str, str],
+        function: cst.BaseExpression,
+    ) -> list[cst.Arg]:
+        """Respect signature order, default omission and variadic argument binding."""
+        signature = self._get_signature_parameters(target_callable)
+        has_varargs = any(
+            parameter.kind == inspect.Parameter.VAR_POSITIONAL and name in param_vars
+            for name, parameter in signature.items()
+        )
+        defaults = self._positional_default_values(
+            signature, param_vars, function, has_varargs=has_varargs
+        )
+        names = [name for name in signature if name in param_vars or name in defaults]
+        names.extend(name for name in param_vars if name not in signature)
+        return [
+            cst.Arg(value=defaults[name])
+            if name in defaults
+            else self._target_argument(
+                name, param_vars[name], signature.get(name), has_varargs=has_varargs
+            )
+            for name in names
+            if name != "self"
+        ]
+
     def _create_target_call_statement(
         self,
         target_callable: GenericCallableAccessibleObject,
@@ -785,14 +1078,7 @@ class TestCaseAssembler:
     ) -> Statement | None:
         """Creates the final method/function call statement."""
         module_alias = get_module_alias(config.configuration.module_name)
-        args = []
-        receiver_var = None
-
-        for param_name, var_name in param_vars.items():
-            if param_name == "self":
-                receiver_var = var_name
-            else:
-                args.append(cst.Arg(keyword=cst.Name(param_name), value=cst.Name(var_name)))
+        receiver_var = param_vars.get("self")
 
         if isinstance(target_callable, GenericFunction):
             func_name = self._importable_function_name(target_callable)
@@ -801,10 +1087,9 @@ class TestCaseAssembler:
             func = cst.Attribute(value=cst.Name(module_alias), attr=cst.Name(func_name))
 
         elif isinstance(target_callable, GenericMethod):
-            method_name = target_callable.method_name
-            if not method_name or not receiver_var:
+            func = self._method_target_expression(target_callable, receiver_var)
+            if func is None:
                 return None
-            func = cst.Attribute(value=cst.Name(receiver_var), attr=cst.Name(method_name))
 
         elif isinstance(target_callable, GenericConstructor):
             class_name = target_callable.owner.name if target_callable.owner else "object"
@@ -812,6 +1097,7 @@ class TestCaseAssembler:
         else:
             return None
 
+        args = self._build_target_arguments(target_callable, param_vars, func)
         call_node = cst.Call(func=func, args=args)
         result_var = test_case.next_var_name()
         assign_node = cst.SimpleStatementLine(

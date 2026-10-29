@@ -29,6 +29,7 @@ class TemplateGenerationPrompt(Prompt):
         unknown_parameters: list[str],
         error_feedback: str = "",
         templates_number: int = 1,
+        parameter_context: dict[str, str] | None = None,
     ):
         """Initializes the TemplateGenerationPrompt."""
         self.module_code = module_code
@@ -37,6 +38,9 @@ class TemplateGenerationPrompt(Prompt):
 
         self.unknown_parameters = ", ".join(unknown_parameters)
         self.templates_number = templates_number
+        self.parameter_context = "\n".join(
+            f"- {name}: {description}" for name, description in (parameter_context or {}).items()
+        )
 
         self.error_feedback = (
             f"\n\nCRITICAL - PREVIOUS ATTEMPT FAILED WITH ERROR:\n{error_feedback}\n"
@@ -55,6 +59,7 @@ class TemplateGenerationPrompt(Prompt):
             "unknown_parameters",
             "error_feedback",
             "templates_number",
+            "parameter_context",
         ]
 
     def render_request(self) -> RenderedRequest:
@@ -66,4 +71,5 @@ class TemplateGenerationPrompt(Prompt):
             unknown_parameters=self.unknown_parameters,
             error_feedback=self.error_feedback,
             templates_number=self.templates_number,
+            parameter_context=self.parameter_context,
         )

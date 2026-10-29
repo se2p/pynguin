@@ -41,6 +41,7 @@ class TemplateGenerator:
         unknown_parameters: list[str],
         error_feedback: str = "",
         n_templates: int = 1,
+        parameter_context: dict[str, str] | None = None,
     ) -> str | None:
         """Fetches a template from cache or generates it via LLM.
 
@@ -51,6 +52,7 @@ class TemplateGenerator:
             unknown_parameters: A list of parameter names that need setup templates.
             error_feedback: Optional error message from a previous failed attempt.
             n_templates: The number of distinct setup templates to generate.
+            parameter_context: Optional type and role information for setup targets.
 
         Returns:
             The generated STF template string, or None if the LLM fails to respond.
@@ -58,6 +60,9 @@ class TemplateGenerator:
         # SUT monkey patches may route client library calls through instrumented
         # code. These are infrastructure operations, not test executions.
         with self._tracer.temporarily_disable():
+            context_options = (
+                {"parameter_context": parameter_context} if parameter_context is not None else {}
+            )
             prompt = TemplateGenerationPrompt(
                 module_code=module_code,
                 module_path=module_path,
@@ -65,6 +70,7 @@ class TemplateGenerator:
                 unknown_parameters=unknown_parameters,
                 error_feedback=error_feedback,
                 templates_number=n_templates,
+                **context_options,
             )
 
             _logger.info("Ask LLM for Template of method '%s'...", target_method)
