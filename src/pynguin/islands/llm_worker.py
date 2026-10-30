@@ -193,6 +193,7 @@ class _LLMQueryWorker:
             else None
         )
         self._queries_issued = 0
+        self._targets_without_callable = 0
         self._total_latency_seconds = 0.0
 
     async def run(self) -> WorkerStatsReport:
@@ -238,6 +239,7 @@ class _LLMQueryWorker:
             logical_queries=self._agent.llm_logical_queries,
             endpoint_requests=self._agent.llm_endpoint_requests,
             cache_hits=self._agent.llm_cache_hits,
+            targets_without_callable=self._targets_without_callable,
         )
 
     def _estimate_cost(self) -> float:
@@ -323,6 +325,13 @@ class _LLMQueryWorker:
         try:
             gao = self._gao_by_first_line.get(first_line)
             if gao is None:
+                self._targets_without_callable += 1
+                self._logger.info(
+                    "LLM worker drops island %d, line %d: no callable of the test cluster "
+                    "starts there",
+                    island_id,
+                    first_line,
+                )
                 return
             input_tokens_before = self._agent.llm_input_tokens
             output_tokens_before = self._agent.llm_output_tokens

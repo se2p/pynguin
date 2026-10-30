@@ -664,7 +664,15 @@ def test_report_coverage_timeline_leaves_line_coverage_timeline_untracked_by_def
 def test_track_llm_worker_stats_tracks_logical_queries_endpoint_requests_and_cache_hits():
     orchestrator._track_llm_worker_stats(
         WorkerStatsReport(
-            4, 12.5, 100, 50, 0.0, logical_queries=4, endpoint_requests=6, cache_hits=1
+            4,
+            12.5,
+            100,
+            50,
+            0.0,
+            logical_queries=4,
+            endpoint_requests=6,
+            cache_hits=1,
+            targets_without_callable=2,
         )
     )
 
@@ -673,6 +681,7 @@ def test_track_llm_worker_stats_tracks_logical_queries_endpoint_requests_and_cac
     assert tracked[RuntimeVariable.TotalLLMWorkerLogicalQueries] == 4
     assert tracked[RuntimeVariable.TotalLLMWorkerEndpointRequests] == 6
     assert tracked[RuntimeVariable.TotalLLMWorkerCacheHits] == 1
+    assert tracked[RuntimeVariable.TotalLLMWorkerTargetsWithoutCallable] == 2
 
 
 def test_report_search_effort_sums_iterations_and_takes_the_longest_search_time():

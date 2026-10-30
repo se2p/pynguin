@@ -619,6 +619,9 @@ def _track_llm_worker_stats(stats_report: WorkerStatsReport) -> None:
     )
     stat.track_output_variable(RuntimeVariable.TotalLLMWorkerCacheHits, stats_report.cache_hits)
     stat.track_output_variable(
+        RuntimeVariable.TotalLLMWorkerTargetsWithoutCallable, stats_report.targets_without_callable
+    )
+    stat.track_output_variable(
         RuntimeVariable.TotalLLMWorkerQueryTimeSeconds, stats_report.total_latency_seconds
     )
     stat.track_output_variable(RuntimeVariable.TotalLLMWorkerInputTokens, stats_report.input_tokens)

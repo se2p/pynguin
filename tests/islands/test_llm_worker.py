@@ -253,6 +253,23 @@ def test_run_processes_reports_and_returns_stats(tmp_path):
     assert len(agent.calls) == 1
 
 
+def test_run_counts_targets_without_callable_and_does_not_query_them(tmp_path):
+    worker, status_queue, _result_inboxes, agent = _build_worker(tmp_path, max_in_flight=1)
+
+    async def _drive():
+        run = asyncio.create_task(worker.run())
+        status_queue.put(StatusReport(island_id=0, first_line=30, coverage=0.0, covered=False))
+        await asyncio.sleep(0.3)
+        status_queue.put(None)
+        return await run
+
+    stats = asyncio.run(_drive())
+
+    assert stats.targets_without_callable == 1
+    assert stats.queries_issued == 0
+    assert agent.calls == []
+
+
 def test_run_drops_pending_targets_on_shutdown(tmp_path):
     worker, status_queue, _result_inboxes, agent = _build_worker(
         tmp_path, max_in_flight=1, num_islands=3

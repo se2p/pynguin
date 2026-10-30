@@ -77,6 +77,8 @@ class WorkerStatsReport:
     """Requests sent to the LLM endpoint, each retry counted."""
     cache_hits: int = 0
     """Logical queries served from the response cache."""
+    targets_without_callable: int = 0
+    """Targets dropped without a query because no callable starts at their first line."""
 
 
 class LLMWorkerChannel:

@@ -456,6 +456,11 @@ class RuntimeVariable(str, enum.Enum):
     # Number of logical LLM queries of the async worker served from the response cache
     TotalLLMWorkerCacheHits = "TotalLLMWorkerCacheHits"
 
+    # Number of targets the async worker dropped without a query because no callable of
+    # the test cluster starts at their first line, e.g. a protected method, a nested
+    # function, or module-level code
+    TotalLLMWorkerTargetsWithoutCallable = "TotalLLMWorkerTargetsWithoutCallable"
+
     # Total wall-clock seconds spent on async worker LLM queries
     TotalLLMWorkerQueryTimeSeconds = "TotalLLMWorkerQueryTimeSeconds"
 
