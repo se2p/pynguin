@@ -787,6 +787,7 @@ def test_back_off_only_if_no_llm_test_case_stayed_and_coverage_did_not_grow(
 def test_query_llm_repeatedly_sends_the_given_number_of_queries(llmosa_algorithm):
     """Tests that a stall sends the same query the configured number of times."""
     llmosa_algorithm.resources_left = MagicMock(return_value=True)
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
     llmosa_algorithm._query_llm_for_targets = MagicMock(
         side_effect=lambda *_: [MagicMock(spec=tcc.TestCaseChromosome)]
     )
@@ -808,6 +809,20 @@ def test_query_llm_repeatedly_stops_when_the_search_budget_is_used_up(llmosa_alg
 
     assert llmosa_algorithm._query_llm_for_targets.call_count == 1
     assert len(chromosomes) == 1
+
+
+def test_query_llm_repeatedly_stops_when_too_little_search_time_remains(llmosa_algorithm):
+    """Tests that the late-budget guard also applies between the queries of a stall."""
+    llmosa_algorithm.resources_left = MagicMock(return_value=True)
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(side_effect=[True, False])
+    llmosa_algorithm._query_llm_for_targets = MagicMock(
+        side_effect=lambda *_: [MagicMock(spec=tcc.TestCaseChromosome)]
+    )
+
+    chromosomes = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10)
+
+    assert llmosa_algorithm._query_llm_for_targets.call_count == 2
+    assert len(chromosomes) == 2
 
 
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")

@@ -395,8 +395,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     ) -> list[tcc.TestCaseChromosome]:
         """Sends the same query several times, as CodaMOSA's M queries per stall.
 
-        Stops early once the search budget is used up, so the queries of one stall
-        cannot run far past the end of the search.
+        Before each further query it applies the same late-budget guard as before
+        the first one: the search must still have resources left and at least
+        ``min_remaining_budget_for_llm`` seconds, so that the queries of one stall
+        cannot run past the end of the search.
 
         Args:
             targets_map: Mapping of callables to their coverage ratio.
@@ -408,7 +410,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         """
         chromosomes: list[tcc.TestCaseChromosome] = []
         for query in range(max(1, queries)):
-            if query > 0 and not self.resources_left():
+            if query > 0 and not (self.resources_left() and self._enough_budget_for_llm()):
                 break
             chromosomes += self._query_llm_for_targets(targets_map, diagnostics)
         return chromosomes
