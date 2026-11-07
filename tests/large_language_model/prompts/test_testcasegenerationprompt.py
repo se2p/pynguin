@@ -111,3 +111,19 @@ def test_prompt_parameter_overrides(monkeypatch):
     rendered_ref_overridden = ref_prompt.render(prompt="fix this")
     assert rendered_ref_overridden.model == "custom-model"
     assert rendered_ref_overridden.temperature == 0.0
+
+
+def test_configured_temperature_overrides_the_yaml_temperature(monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "temperature", 0.8)
+    prompt = TestCaseGenerationPrompt("def foo():\n    pass", "example/path.py")
+
+    rendered = prompt.render(
+        module_code="def foo():\n    pass",
+        module_path="example/path.py",
+        dependencies="",
+        usage_examples="",
+        visibility_instructions="",
+        api_signatures="",
+    )
+
+    assert rendered.temperature == 0.8

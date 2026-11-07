@@ -131,10 +131,13 @@ class Prompt(abc.ABC):
 
         # Single source of truth:
         # - model comes ONLY from the run configuration.
-        # - temperature / max_tokens / stop come ONLY from the per-prompt YAML.
+        # - temperature / max_tokens / stop come ONLY from the per-prompt YAML, except
+        #   that a configured temperature overrides the YAML's.
         model = config.configuration.large_language_model.model_name
 
-        temperature = self._config.temperature
+        temperature = config.configuration.large_language_model.temperature
+        if temperature is None:
+            temperature = self._config.temperature
         if temperature is None:
             raise ValueError("Prompt YAML must define 'temperature' (defaults.yaml provides it).")
 
