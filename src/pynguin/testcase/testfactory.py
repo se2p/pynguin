@@ -2752,10 +2752,6 @@ class TestFactory:
             # Caller handles literal generation.
             return None, position
 
-        pooled = self._insert_pooled_object(test_case, raw, position)
-        if pooled is not None:
-            return pooled
-
         return self._create_var_of_type(test_case, param_type, raw, position, depth)
 
     def _insert_pooled_object(
@@ -2870,6 +2866,10 @@ class TestFactory:
         Returns:
             A tuple of (bound variable name or ``None``, updated cursor).
         """
+        if raw is not None:
+            pooled = self._insert_pooled_object(test_case, raw, position)
+            if pooled is not None:
+                return pooled
         if depth >= config.configuration.test_creation.max_recursion:
             return None, position
         # All candidate generators are tried in turn, so a type that no generator can

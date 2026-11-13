@@ -180,6 +180,18 @@ def test_to_candidate_accepts_unknown_type():
     assert candidate is not None
 
 
+def test_to_candidate_prefers_binding_of_requested_type():
+    test_case = make_test_case(
+        assign("config", "Config('a', 1)", bound_type=Config),
+        assign("limit", "config.limit"),
+        assign("number", "1", bound_type=int),
+    )
+    candidate = llmseeding._to_candidate(test_case, Config)
+    assert candidate is not None
+    assert candidate.variable == "config"
+    assert candidate.test_case.size() == 1
+
+
 def test_to_candidate_rejects_non_class_bound_type():
     test_case = make_test_case(assign("config", "make()"))
     test_case.get_statement(0).bound_type = MagicMock()  # type: ignore[assignment]
@@ -229,21 +241,22 @@ def llm_pools_module(monkeypatch):
     return generate_test_cluster(MODULE_NAME)
 
 
-def _executor(*failures: bool) -> MagicMock:
+def _executor(*failures: bool, returned: type | None = None) -> MagicMock:
     executor = MagicMock()
     results = []
     for failed in failures:
         result = MagicMock()
         result.has_test_exceptions.return_value = failed
         result.timeout = False
+        result.raw_return_types = dict.fromkeys(range(10), returned)
         results.append(result)
     executor.execute_multiple.return_value = results
     return executor
 
 
 def test_build_object_pool(llm_pools_module):
-    executor = _executor(*[False, True])
     config_class = _current_config_class()
+    executor = _executor(*[False, True], returned=config_class)
     pool = build_object_pool(OBJECTS_RESPONSE, [config_class], llm_pools_module, executor)
     assert len(pool) == 1
     sequence = pool.random_sequence_for(config_class)
@@ -256,12 +269,21 @@ def test_build_object_pool(llm_pools_module):
 
 
 def test_build_object_pool_drops_timeouts(llm_pools_module):
-    executor = _executor(*[False, False])
+    executor = _executor(*[False, False], returned=_current_config_class())
     executor.execute_multiple.return_value[0].timeout = True
     pool = build_object_pool(
         OBJECTS_RESPONSE, [_current_config_class()], llm_pools_module, executor
     )
     assert len(pool) == 1
+
+
+@pytest.mark.parametrize("returned", [int, None])
+def test_build_object_pool_drops_wrong_runtime_type(llm_pools_module, returned):
+    executor = _executor(*[False, False], returned=returned)
+    pool = build_object_pool(
+        OBJECTS_RESPONSE, [_current_config_class()], llm_pools_module, executor
+    )
+    assert len(pool) == 0
 
 
 @pytest.mark.parametrize("response", [None, _fenced("def test_build_0_0(:\n")])

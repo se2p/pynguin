@@ -106,3 +106,20 @@ def test_create_or_reuse_var_without_matching_sequence(monkeypatch):
     factory.object_pool = LLMObjectPool()
     name, _ = factory._create_or_reuse_var(tc.TestCase(), Instance(TypeInfo(Config)), Config, 0, 0)
     assert name is None
+
+
+def test_create_var_of_type_uses_object_pool_for_receivers(monkeypatch):
+    # Method receivers are created via _create_var_of_type directly.
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "llm_object_pool_reuse_probability", 1.0
+    )
+    factory = _factory()
+    factory.object_pool = _pool()
+    test_case = tc.TestCase()
+
+    name, cursor = factory._create_var_of_type(test_case, Instance(TypeInfo(Config)), Config, 0, 0)
+
+    assert name == "var_1"
+    assert cursor == 2
+    assert factory.object_pool is not None
+    assert factory.object_pool.used == 1

@@ -33,6 +33,7 @@ from pynguin.large_language_model.parsing.deserializer import (
     ParseStatus,
     deserialize_code_to_testcases,
 )
+from pynguin.testcase.execution_observers import RemoteReturnTypeObserver
 from pynguin.utils import randomness
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
@@ -275,8 +276,10 @@ def _split_build_functions(code: str) -> list[tuple[int, str]]:
 def _to_candidate(test_case: tc.TestCase, raw: type) -> PooledSequence | None:
     """Turn a deserialized function into a construction sequence for *raw*.
 
-    Drops raw ``assert`` statements and everything after the last statement
-    that binds a variable; that variable holds the constructed object.
+    Drops raw ``assert`` statements and everything after the statement whose
+    variable holds the constructed object: the last binding known to be of type
+    *raw* (or a subclass of it), or else the last binding of unknown type.  The
+    runtime type of an unknown binding is checked by :func:`build_object_pool`.
 
     Args:
         test_case: The deserialized function body.
@@ -289,25 +292,33 @@ def _to_candidate(test_case: tc.TestCase, raw: type) -> PooledSequence | None:
         stmt = test_case.get_statement(index)
         if stmt.is_raw_assertion:
             test_case.remove_statement(index)
-    last = None
+    last_known = last_unknown = None
     for index, stmt in enumerate(test_case.statements()):
         if not isinstance(stmt.node, cst.SimpleStatementLine):
             # Loops and conditionals are opaque to the search; keep sequences flat.
             return None
-        if stmt.bound_variable is not None:
-            last = index
+        if stmt.bound_variable is None:
+            continue
+        if stmt.bound_type is None:
+            last_unknown = index
+        elif _is_subclass(stmt.bound_type, raw):
+            last_known = index
+    last = last_known if last_known is not None else last_unknown
     if last is None:
         return None
     test_case.chop(last)
     target = test_case.get_statement(last)
     assert target.bound_variable is not None
-    if target.bound_type is not None:
-        try:
-            if not issubclass(target.bound_type, raw):
-                return None
-        except TypeError:
-            return None
     return PooledSequence(test_case=test_case, variable=target.bound_variable)
+
+
+def _is_subclass(bound_type: type | None, raw: type) -> bool:
+    if bound_type is None:
+        return False
+    try:
+        return isinstance(bound_type, type) and issubclass(bound_type, raw)
+    except TypeError:
+        return False
 
 
 def build_object_pool(
@@ -320,7 +331,8 @@ def build_object_pool(
 
     Every ``test_build_<i>_<k>`` function is deserialized on its own and turned
     into a construction sequence for ``types[i]``.  A sequence is kept only if
-    it executes without an exception and without a timeout.
+    it executes without an exception and without a timeout, and its result
+    variable holds an instance of ``types[i]`` at runtime.
 
     Args:
         response: The raw LLM response.
@@ -344,9 +356,16 @@ def build_object_pool(
             candidates.append((types[type_index], candidate))
     if not candidates:
         return pool
-    executions = executor.execute_multiple(candidate.test_case for _, candidate in candidates)
+    with executor.temporarily_add_remote_observer(RemoteReturnTypeObserver()):
+        # execute_multiple may be lazy; run every candidate while the observer is added.
+        executions = list(
+            executor.execute_multiple(candidate.test_case for _, candidate in candidates)
+        )
     for (raw, candidate), execution in zip(candidates, executions, strict=True):
         if execution.has_test_exceptions() or execution.timeout:
+            continue
+        result_index = candidate.test_case.size() - 1
+        if not _is_subclass(execution.raw_return_types.get(result_index), raw):
             continue
         pool.add(raw, candidate)
     _LOGGER.info(
