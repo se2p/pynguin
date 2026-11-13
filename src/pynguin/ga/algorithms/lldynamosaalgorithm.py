@@ -134,7 +134,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 
         self._reset_llm_statistics()
-        pre_search_time = 0.0
+        pre_search_time = _timed(self._enrich_pools_from_llm)
         if config.configuration.large_language_model.hybrid_initial_population:
             pre_search_time += _timed(self._seed_archive_from_llm)
 

@@ -37,6 +37,12 @@ import operator
 import pynguin.configuration as config
 from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition
 from pynguin.large_language_model.llmagent import LLMAgent, target_name
+from pynguin.large_language_model.llmseeding import (
+    build_object_pool,
+    parse_llm_constants,
+    qualified_type_name,
+    select_object_pool_types,
+)
 from pynguin.large_language_model.llmtestcasehandler import (
     ChromosomeContext,
     LLMGeneration,
@@ -338,6 +344,55 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if not stayed and current_covered <= covered_before:
             stall_tracker.back_off()
 
+    def _enrich_pools_from_llm(self) -> None:
+        """Ask the LLM for constants and construction sequences, if enabled.
+
+        Runs after ``before_search_start()``, so the queries count against the
+        search budget, and before any test case is generated, so the initial
+        population (including seeded LLM test cases) can already use the pools.
+        """
+        llm_config = config.configuration.large_language_model
+        if not (llm_config.enrich_constant_pool or llm_config.enrich_object_pool):
+            return
+        if config.configuration.island.num_islands > 1:
+            self._logger.warning(
+                "LLM constant and object pool enrichment is not supported for parallel "
+                "island runs; skipping it."
+            )
+            return
+        if llm_config.enrich_constant_pool and self.resources_left():
+            self._enrich_constant_pool()
+        if llm_config.enrich_object_pool and self.resources_left():
+            self._enrich_object_pool()
+
+    def _enrich_constant_pool(self) -> None:
+        """Add LLM-suggested literals to the test factory's constant provider."""
+        llm_config = config.configuration.large_language_model
+        response = self.model.generate_constants_for_module_under_test()
+        pool = parse_llm_constants(response, llm_config.llm_constants_per_type)
+        stat.track_output_variable(RuntimeVariable.LLMConstantsAdded, len(pool))
+        if len(pool) == 0:
+            self._logger.warning("The LLM suggested no usable constants.")
+            return
+        self._test_factory.add_constant_pool(pool, llm_config.llm_constant_reuse_probability)
+        self._logger.info("Added %d LLM-suggested constants to the constant pool.", len(pool))
+
+    def _enrich_object_pool(self) -> None:
+        """Fill the test factory's object pool with LLM construction sequences."""
+        llm_config = config.configuration.large_language_model
+        types = select_object_pool_types(self.test_cluster, llm_config.llm_object_pool_max_types)
+        if not types:
+            self._logger.info("No parameter types to ask the LLM to construct.")
+            stat.track_output_variable(RuntimeVariable.LLMObjectPoolSequencesAdded, 0)
+            return
+        response = self.model.generate_object_construction_sequences([
+            qualified_type_name(raw) for raw in types
+        ])
+        pool = build_object_pool(response, types, self.test_cluster, self.executor)
+        stat.track_output_variable(RuntimeVariable.LLMObjectPoolSequencesAdded, len(pool))
+        if len(pool) > 0:
+            self._test_factory.object_pool = pool
+
     def _seed_archive_from_llm(self) -> None:
         """Seed valid LLM test cases directly into the archive before search iteration 0."""
         generation = self._generate_initial_llm_test_cases()
@@ -481,7 +536,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 
         self._reset_llm_statistics()
-        pre_search_time = 0.0
+        pre_search_time = _timed(self._enrich_pools_from_llm)
         if config.configuration.large_language_model.hybrid_initial_population:
             pre_search_time += _timed(self._seed_archive_from_llm)
 

@@ -1,0 +1,27 @@
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+# SPDX-License-Identifier: MIT
+
+user_message_template: |
+  ### Task
+  Pynguin generates tests for the Python module below by searching for inputs. Suggest
+  literal values that are relevant to this module and that a random search is unlikely
+  to guess: magic numbers, thresholds and boundary values (and their neighbours), valid
+  and invalid formats, keywords, separators, and file or protocol signatures.
+
+  ### Instructions
+  - Suggest at most {{ max_per_type }} values per type.
+  - Only use plain literals: no expressions, names, or function calls.
+  - Return a single Python dict literal with exactly the keys "int", "float", "str", and
+    "bytes", each mapping to a list of literals of that type, e.g.
+    `{"int": [0, 7], "float": [0.5], "str": ["GET"], "bytes": [b"\x89PNG"]}`.
+  - Return the dict inside a single ```python code block and nothing else.
+
+  ### Module under test
+  - Module path: `{{ module_path }}`
+  - Module source code:
+  ```python
+  {{ module_code }}
+  ```

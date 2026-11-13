@@ -33,7 +33,9 @@ from pynguin.large_language_model.llmtestcasehandler import LLMTestCaseHandler
 from pynguin.large_language_model.prompts.assertiongenerationprompt import (
     AssertionGenerationPrompt,
 )
+from pynguin.large_language_model.prompts.constantpoolprompt import ConstantPoolPrompt
 from pynguin.large_language_model.prompts.localsearchprompt import LocalSearchPrompt
+from pynguin.large_language_model.prompts.objectpoolprompt import ObjectPoolPrompt
 from pynguin.large_language_model.prompts.testcasegenerationprompt import (
     TestCaseGenerationPrompt,
 )
@@ -847,6 +849,38 @@ class LLMAgent:  # noqa: PLR0904
             visibility_instructions=get_visibility_instructions(),
             api_signatures=describe_module_api(import_module(config.configuration.module_name)),
         )
+
+    def generate_constants_for_module_under_test(self) -> str | None:
+        """Asks the LLM for literals that are relevant to the module under test.
+
+        Returns:
+            The raw LLM response, or None if the query failed.
+        """
+        prompt = ConstantPoolPrompt(
+            get_module_source_code(),
+            get_importable_module_path(get_module_path()),
+            config.configuration.large_language_model.llm_constants_per_type,
+        )
+        return self.query(prompt)
+
+    def generate_object_construction_sequences(self, type_names: Sequence[str]) -> str | None:
+        """Asks the LLM for short sequences that construct objects of the given types.
+
+        Args:
+            type_names: Fully qualified names of the types to construct.
+
+        Returns:
+            The raw LLM response, or None if the query failed.
+        """
+        prompt = ObjectPoolPrompt(
+            get_module_source_code(),
+            get_importable_module_path(get_module_path()),
+            type_names,
+            config.configuration.large_language_model.llm_object_pool_sequences_per_type,
+            visibility_instructions=get_visibility_instructions(),
+            api_signatures=describe_module_api(import_module(config.configuration.module_name)),
+        )
+        return self.query(prompt)
 
     @staticmethod
     def build_uncovered_targets_prompt(

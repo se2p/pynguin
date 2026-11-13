@@ -163,6 +163,44 @@ class _VariableRenamer(cst.CSTTransformer):
         return updated_node.with_changes(attr=original_node.attr)
 
 
+class _BindingRenamer(_VariableRenamer):
+    """Rename variable references but keep attribute and keyword names unchanged.
+
+    Unlike :class:`_VariableRenamer`, which only ever sees ``var_N`` names, this
+    renamer is used for statements whose variables may carry arbitrary names (e.g.,
+    ``point = Point(x=1)`` written by an LLM).  Renaming ``point`` must not touch
+    ``obj.point`` or a keyword argument ``point=...``.
+    """
+
+    def leave_Attribute(  # noqa: N802
+        self, original_node: cst.Attribute, updated_node: cst.Attribute
+    ) -> cst.Attribute:
+        """Keep the attribute name of an attribute access unchanged.
+
+        Args:
+            original_node: The original Attribute node.
+            updated_node: The updated Attribute node.
+
+        Returns:
+            The Attribute node with its original attribute name.
+        """
+        return updated_node.with_changes(attr=original_node.attr)
+
+    def leave_Arg(  # noqa: N802
+        self, original_node: cst.Arg, updated_node: cst.Arg
+    ) -> cst.Arg:
+        """Keep the keyword of a keyword argument unchanged.
+
+        Args:
+            original_node: The original Arg node.
+            updated_node: The updated Arg node.
+
+        Returns:
+            The Arg node with its original keyword.
+        """
+        return updated_node.with_changes(keyword=original_node.keyword)
+
+
 def _root_receiver(node: cst.CSTNode) -> str | None:
     cur: cst.CSTNode = node
     while isinstance(cur, (cst.Attribute, cst.Subscript)):
@@ -663,6 +701,49 @@ class TestCase:  # noqa: PLR0904
                 )
             )
         self.external_imports.update(other.external_imports)
+
+    def insert_test_case(self, other: TestCase, position: int) -> dict[str, str]:
+        """Insert a copy of *other*'s statements at *position*, renaming variables.
+
+        Every variable bound by *other* is renamed to a freshly allocated ``var_N``
+        name of this test case, so the inserted statements neither collide with nor
+        overwrite existing variables.  *other* must be self-contained: its statements
+        may only read variables that *other* binds itself.  Assertions are not copied.
+
+        Args:
+            other: The self-contained test case to insert.
+            position: The index at which the first statement is inserted.
+
+        Returns:
+            The mapping from the variable names of *other* to the new names.
+        """
+        rename: dict[str, str] = {}
+        new_statements: list[Statement] = []
+        for stmt in other.statements():
+            new_bound = stmt.bound_variable
+            if stmt.bound_variable is not None:
+                new_bound = self.next_var_name()
+                rename[stmt.bound_variable] = new_bound
+            new_node = stmt.node
+            if rename:
+                renamed = new_node.visit(_BindingRenamer(rename))
+                assert isinstance(renamed, cst.SimpleStatementLine | cst.BaseCompoundStatement)
+                new_node = renamed
+            new_statements.append(
+                Statement(
+                    node=new_node,
+                    bound_variable=new_bound,
+                    bound_type=stmt.bound_type,
+                    accessible=stmt.accessible,
+                    ml_info=stmt.ml_info,
+                    mock_info=stmt.mock_info.clone() if stmt.mock_info is not None else None,
+                )
+            )
+        self._code_cache = None
+        self._statements[position:position] = new_statements
+        self._rebuild_registry()
+        self.external_imports.update(other.external_imports)
+        return rename
 
     def _resolve_head_references(
         self,
