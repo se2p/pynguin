@@ -88,9 +88,7 @@ def test_enrich_object_pool_only(algorithm, llm_config):
             "pynguin.ga.algorithms.llmosalgorithm.select_object_pool_types",
             return_value=[Config],
         ) as select,
-        patch(
-            "pynguin.ga.algorithms.llmosalgorithm.build_object_pool", return_value=pool
-        ) as build,
+        patch("pynguin.ga.algorithms.llmosalgorithm.build_object_pool", return_value=pool) as build,
     ):
         algorithm._enrich_pools_from_llm()
 
@@ -125,9 +123,7 @@ def test_enrich_object_pool_empty_pool_is_not_installed(algorithm, llm_config):
 
 def test_enrich_object_pool_without_types(algorithm, llm_config):
     llm_config.enrich_object_pool = True
-    with patch(
-        "pynguin.ga.algorithms.llmosalgorithm.select_object_pool_types", return_value=[]
-    ):
+    with patch("pynguin.ga.algorithms.llmosalgorithm.select_object_pool_types", return_value=[]):
         algorithm._enrich_pools_from_llm()
     algorithm.model.generate_object_construction_sequences.assert_not_called()
     assert _tracked()[RuntimeVariable.LLMObjectPoolSequencesAdded] == 0
@@ -171,9 +167,7 @@ def test_generate_tests_enriches_pools_before_seeding(algorithm_class, hybrid, l
     alg.before_search_start = MagicMock(side_effect=lambda: calls.append("start"))
     alg._enrich_pools_from_llm = MagicMock(side_effect=lambda: calls.append("enrich"))
     alg._seed_archive_from_llm = MagicMock(side_effect=lambda: calls.append("seed"))
-    alg._get_random_population = MagicMock(
-        side_effect=lambda: calls.append("population") or []
-    )
+    alg._get_random_population = MagicMock(side_effect=lambda: calls.append("population") or [])
     alg._test_case_fitness_functions = []
     alg._archive = MagicMock()
     alg.executor = MagicMock()
@@ -187,9 +181,13 @@ def test_generate_tests_enriches_pools_before_seeding(algorithm_class, hybrid, l
 
     alg.generate_tests()
 
-    expected = ["start", "enrich", "seed", "population"] if hybrid else [
-        "start",
-        "enrich",
-        "population",
-    ]
+    expected = (
+        ["start", "enrich", "seed", "population"]
+        if hybrid
+        else [
+            "start",
+            "enrich",
+            "population",
+        ]
+    )
     assert calls == expected

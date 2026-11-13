@@ -8,8 +8,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pynguin.large_language_model.prompts.prompt import Prompt
-from pynguin.large_language_model.request import RenderedRequest
+
+if TYPE_CHECKING:
+    from pynguin.large_language_model.request import RenderedRequest
 
 
 class ConstantPoolPrompt(Prompt):

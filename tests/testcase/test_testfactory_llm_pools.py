@@ -70,9 +70,7 @@ def test_create_or_reuse_var_uses_object_pool(monkeypatch):
     test_case = tc.TestCase()
     test_case.next_var_name()
 
-    name, cursor = factory._create_or_reuse_var(
-        test_case, Instance(TypeInfo(Config)), Config, 0, 0
-    )
+    name, cursor = factory._create_or_reuse_var(test_case, Instance(TypeInfo(Config)), Config, 0, 0)
 
     assert name == "var_2"
     assert cursor == 2
@@ -95,9 +93,7 @@ def test_create_or_reuse_var_skips_object_pool_by_probability(monkeypatch, proba
     factory.object_pool = _pool()
     test_case = tc.TestCase()
     with mock.patch.object(tf.randomness, "next_float", return_value=0.5):
-        name, _ = factory._create_or_reuse_var(
-            test_case, Instance(TypeInfo(Config)), Config, 0, 0
-        )
+        name, _ = factory._create_or_reuse_var(test_case, Instance(TypeInfo(Config)), Config, 0, 0)
     assert name is None
     assert test_case.size() == 0
 
@@ -108,7 +104,5 @@ def test_create_or_reuse_var_without_matching_sequence(monkeypatch):
     )
     factory = _factory()
     factory.object_pool = LLMObjectPool()
-    name, _ = factory._create_or_reuse_var(
-        tc.TestCase(), Instance(TypeInfo(Config)), Config, 0, 0
-    )
+    name, _ = factory._create_or_reuse_var(tc.TestCase(), Instance(TypeInfo(Config)), Config, 0, 0)
     assert name is None

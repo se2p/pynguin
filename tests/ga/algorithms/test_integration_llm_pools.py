@@ -60,9 +60,7 @@ def test_llm_pools_seed_search(subject_properties: SubjectProperties):
         algorithm._logger = MagicMock(Logger)
         suite = algorithm.generate_tests()
 
-    model.generate_object_construction_sequences.assert_called_once_with([
-        f"{MODULE_NAME}.Config"
-    ])
+    model.generate_object_construction_sequences.assert_called_once_with([f"{MODULE_NAME}.Config"])
     code = "\n".join(chromosome.test_case.to_code() for chromosome in suite.test_case_chromosomes)
     assert "'open sesame'" in code or '"open sesame"' in code
     variables = dict(stat.statistics_tracker.variables_generator)

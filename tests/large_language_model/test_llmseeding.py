@@ -242,7 +242,7 @@ def _executor(*failures: bool) -> MagicMock:
 
 
 def test_build_object_pool(llm_pools_module):
-    executor = _executor(False, True)
+    executor = _executor(*[False, True])
     config_class = _current_config_class()
     pool = build_object_pool(OBJECTS_RESPONSE, [config_class], llm_pools_module, executor)
     assert len(pool) == 1
@@ -256,7 +256,7 @@ def test_build_object_pool(llm_pools_module):
 
 
 def test_build_object_pool_drops_timeouts(llm_pools_module):
-    executor = _executor(False, False)
+    executor = _executor(*[False, False])
     executor.execute_multiple.return_value[0].timeout = True
     pool = build_object_pool(
         OBJECTS_RESPONSE, [_current_config_class()], llm_pools_module, executor

@@ -23,7 +23,7 @@ class ObjectPoolPrompt(Prompt):
 
     _resource_name = "object_pool"
 
-    def __init__(  # noqa: PLR0917
+    def __init__(
         self,
         module_code: str,
         module_path: str,

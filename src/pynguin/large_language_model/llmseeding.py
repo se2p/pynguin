@@ -355,4 +355,3 @@ def build_object_pool(
         len(candidates),
     )
     return pool
-
