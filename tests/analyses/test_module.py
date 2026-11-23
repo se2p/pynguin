@@ -1388,6 +1388,11 @@ def test_c_type_constructors(strategy):
     assert list(date.signature.parameters) == ["year", "month", "day"]
     assert date.original_parameters == {"year": int_type, "month": int_type, "day": int_type}
 
+    # Decimal is only a C type where the interpreter provides the C implementation of
+    # decimal; without it, `decimal` is the pure-Python `_pydecimal` module.
+    if "_decimal" not in sys.modules:
+        pytest.skip("The interpreter has no C implementation of decimal")
+
     # The runtime signature is used where it exists, types come from the stub.
     decimal_signature = _constructor_of(cluster, Decimal).inferred_signature
     assert decimal_signature.signature.parameters["value"].default == "0"
