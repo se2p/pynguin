@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import importlib
 from logging import Logger
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -63,9 +63,10 @@ def _run(algorithm_kind, subject_properties, on_iteration=None):
             importlib.reload(importlib.import_module(MODULE_NAME))
         executor = TestCaseExecutor(subject_properties)
         cluster = generate_test_cluster(MODULE_NAME)
-        algorithm = gaf.TestSuiteGenerationAlgorithmFactory(
-            executor, cluster
-        ).get_search_algorithm()
+        with patch("pynguin.ga.algorithms.llmosalgorithm.LLMAgent"):
+            algorithm = gaf.TestSuiteGenerationAlgorithmFactory(
+                executor, cluster
+            ).get_search_algorithm()
         assert isinstance(algorithm, LLMOSAAlgorithm)
         algorithm._logger = MagicMock(Logger)
         algorithm.model = MagicMock()
