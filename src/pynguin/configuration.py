@@ -79,6 +79,9 @@ class Algorithm(str, enum.Enum):
     --filter-covered-targets-from-test-cluster True.
     """
 
+    LOGOS_DYNAMOSA = "LOGOS_DYNAMOSA"
+    """The LOGOS Dynamic Many-Objective Sorting Algorithm with a-priori LLM seeding."""
+
 
 class AssertionGenerator(str, enum.Enum):
     """Different approaches for assertion generation supported by Pynguin."""
@@ -1306,6 +1309,10 @@ class LLMConfiguration:
 
     cache_dir: str = "~/.cache/pynguin/llm"
     """The directory to store cached responses."""
+
+    logos_n_templates: int = 3
+    """The number of diverse STF templates the LLM should generate per unknown
+    parameter when using the LOGOS_DYNAMOSA algorithm."""
 
     max_concurrency: int = 5
     """The maximum number of concurrent LLM requests when using async mode."""
