@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import random
 from pathlib import Path
 
 import pynguin.configuration as config
@@ -110,10 +109,10 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         llm_seeds_base = list(population)
 
         if len(population) > desired_llm_count:
-            population = random.sample(population, desired_llm_count)
+            population = randomness.RNG.sample(population, desired_llm_count)
 
         while len(population) < desired_llm_count:
-            seed_to_clone = random.choice(llm_seeds_base)  # noqa: S311
+            seed_to_clone = randomness.RNG.choice(llm_seeds_base)
             cloned_ch = seed_to_clone.clone()
 
             mutated = False
