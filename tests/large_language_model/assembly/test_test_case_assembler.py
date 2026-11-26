@@ -13,6 +13,7 @@ import libcst as cst
 import pytest
 
 import pynguin.configuration as config
+from pynguin.analyses.typesystem import ANY, Instance, TypeInfo, TypeSystem
 from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
 from pynguin.large_language_model.parsing.template_validator import ValidationResult
 from pynguin.testcase.testcase import TestCase
@@ -36,8 +37,13 @@ def assembler(tmp_path: Path) -> TestCaseAssembler:
 @pytest.mark.parametrize("type_name", ["Any", "None", "Unknown", "Optional[Any]", "list[int]"])
 def test_cache_key_scope(assembler: TestCaseAssembler, type_name: str) -> None:
     """Scope unresolved types to a parameter and reuse concrete types across methods."""
-    expected = "consume.value" if type_name != "list[int]" else type_name
-    assert assembler._build_cache_key("consume", "value", type_name) == expected
+    target = _function_argument_target(_ordinary_target)
+    expected = (
+        f"target:{_ordinary_target.__module__}.{_ordinary_target.__qualname__}.value"
+        if type_name != "list[int]"
+        else type_name
+    )
+    assert assembler._build_cache_key(target, "value", type_name) == expected
 
 
 @pytest.mark.parametrize("header", ["TYPE", "PARAMETER", "VAR"])
@@ -63,7 +69,16 @@ def test_split_headerless_response_uses_expected_parameter(assembler: TestCaseAs
 
 @pytest.mark.parametrize(
     ("type_name", "expected"),
-    [("int", int), ("float", float), ("bool", bool), ("str", str), ("None", type(None))],
+    [
+        ("int", int),
+        ("float", float),
+        ("bool", bool),
+        ("str", str),
+        ("None", type(None)),
+        ("bytes", bytes),
+        ("complex", complex),
+        ("type", type),
+    ],
 )
 def test_primitive_injection(assembler: TestCaseAssembler, type_name: str, expected: type) -> None:
     """Primitive setup allocates a bound variable with correct native type metadata."""
@@ -156,7 +171,7 @@ def test_repair_preserves_valid_sibling_candidate(assembler: TestCaseAssembler) 
     assert bad not in cached
 
 
-@pytest.mark.parametrize("inferred", ["int", "string", "boolean"])
+@pytest.mark.parametrize("inferred", ["int", "string", "boolean", "bytes", "complex", "type"])
 def test_inferred_primitive_bypasses_object_validation(
     assembler: TestCaseAssembler, inferred: str
 ) -> None:
@@ -805,3 +820,178 @@ def test_positional_only_gap_uses_actual_default(assembler, monkeypatch):
         monkeypatch,
     )
     assert result == (10, 99)
+
+
+@pytest.mark.parametrize("raw_type", [int, float, bool, str, bytes, complex, type])
+def test_required_primitive_parameters_produce_executable_candidates(
+    assembler: TestCaseAssembler, monkeypatch: pytest.MonkeyPatch, raw_type: type
+) -> None:
+    """Every built-in primitive reaches the target without LLM object construction."""
+    target = _function_argument_target(_ordinary_target)
+    target.inferred_signature.original_parameters = {
+        "first": TypeSystem().convert_type_hint(raw_type)
+    }
+    monkeypatch.setattr(
+        "pynguin.large_language_model.assembly.test_case_assembler.get_module_alias",
+        lambda _: "sut",
+    )
+
+    def validate(test_case):
+        namespace = _execute_setup_code(
+            test_case.to_code(), {"sut": SimpleNamespace(target=_ordinary_target)}
+        )
+        result = namespace[test_case.statements()[-1].bound_variable]
+        assert type(result[0]) is raw_type
+        return ValidationResult(is_valid=True)
+
+    assembler.validator.validate_test_case = MagicMock(side_effect=validate)
+    cases = assembler.assemble_test_cases(target, "source", "sut.py")
+    assert len(cases) == 1
+    assert cases[0].statements()[0].bound_type is raw_type
+    assembler.validator.validate_test_case.assert_called_once()
+    assembler.template_manager.get_or_generate_template.assert_not_called()
+
+
+@pytest.mark.parametrize("raw_type", [bytes, complex, type])
+@pytest.mark.parametrize("cached", [False, True])
+def test_primitive_markers_produce_executable_required_candidates(
+    assembler: TestCaseAssembler,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_type: type,
+    *,
+    cached: bool,
+) -> None:
+    """Freshly inferred and cached primitive markers both survive full assembly."""
+    target = _function_argument_target(_ordinary_target)
+    target.inferred_signature.original_parameters = {"first": ANY}
+    monkeypatch.setattr(
+        "pynguin.large_language_model.assembly.test_case_assembler.get_module_alias",
+        lambda _: "sut",
+    )
+    key = assembler._build_cache_key(target, "first", "Any")
+    if cached:
+        assembler.type_cache.set(key, f"PRIMITIVE:{raw_type.__name__}")
+    else:
+        assembler.template_manager.get_or_generate_template.return_value = (
+            f"--- TEMPLATE FOR PARAMETER: first ---\n"
+            f"INFERRED_TYPE: {raw_type.__name__}\nEXECUTION:\nvalue = unused()"
+        )
+    assembler.validator.validate_test_case = MagicMock(return_value=ValidationResult(is_valid=True))
+    cases = assembler.assemble_test_cases(target, "source", "sut.py")
+    assert len(cases) == 1
+    namespace = _execute_setup_code(
+        cases[0].to_code(), {"sut": SimpleNamespace(target=_ordinary_target)}
+    )
+    assert type(namespace[cases[0].statements()[-1].bound_variable][0]) is raw_type
+    assert assembler.type_cache.get(key) == f"PRIMITIVE:{raw_type.__name__}"
+    if cached:
+        assembler.template_manager.get_or_generate_template.assert_not_called()
+    else:
+        assembler.template_manager.get_or_generate_template.assert_called_once()
+
+
+@pytest.mark.parametrize("type_name", ["print", "constraint", "integer_wrapper", "list[int]"])
+def test_primitive_names_do_not_match_substrings(
+    assembler: TestCaseAssembler, type_name: str
+) -> None:
+    """Unrelated type names must not silently become int or str values."""
+    test_case = TestCase()
+    assert assembler._inject_primitive(test_case, type_name) is None
+    assert test_case.size() == 0
+
+
+@pytest.mark.parametrize("class_type", [int, bytes, type(None), RequiredReceiver])
+def test_parameterized_type_uses_the_requested_class(
+    assembler: TestCaseAssembler, class_type: type
+) -> None:
+    """A type[T] argument is a class object compatible with T, not an arbitrary int."""
+    parameter = Instance(TypeInfo(type), (Instance(TypeInfo(class_type)),))
+    test_case = TestCase()
+    variable = assembler._inject_primitive(test_case, parameter)
+    assert variable is not None
+    assert _execute_setup_code(test_case.to_code())[variable] is class_type
+    assert test_case.statements()[0].bound_type is type
+
+
+def test_unimportable_type_constraint_uses_template_generation(
+    assembler: TestCaseAssembler,
+) -> None:
+    """Do not bypass templates when type[T] has no importable class expression."""
+
+    class LocalClass:
+        pass
+
+    parameter = Instance(TypeInfo(type), (Instance(TypeInfo(LocalClass)),))
+    assert not assembler._is_injectable_primitive(parameter)
+    assert assembler._get_missing_cache_parameters(
+        _function_argument_target(_ordinary_target), {"value": parameter}
+    ) == ["value"]
+
+
+@pytest.mark.parametrize("unresolved", ["Any", "None", "Unknown", "Optional[Any]"])
+def test_unresolved_cache_keys_separate_modules_and_owner_classes(
+    assembler: TestCaseAssembler,
+    unresolved: str,
+) -> None:
+    """Same method/parameter names on unrelated owners must not share fallback entries."""
+    keys = []
+    for module, name in [("first", "Reader"), ("second", "Reader"), ("first", "Writer")]:
+        owner = type(name, (), {"__module__": module})
+        target = MagicMock(spec=GenericMethod)
+        target.callable = RequiredReceiver.consume
+        target.owner = TypeInfo(owner)
+        keys.append(assembler._build_cache_key(target, "value", unresolved))
+    assert len(set(keys)) == 3
+    assembler.type_cache.set(keys[0], "PRIMITIVE:bytes")
+    assert assembler.type_cache.get(keys[1]) is None
+    assert assembler.type_cache.get(keys[2]) is None
+
+
+def test_unresolved_cache_keys_separate_function_modules(assembler: TestCaseAssembler) -> None:
+    """Functions named consume in different modules have separate unresolved parameters."""
+    targets = []
+    for module in ["first", "second"]:
+        target = MagicMock(spec=GenericFunction)
+        target.callable = SimpleNamespace(
+            __name__="consume", __qualname__="consume", __module__=module
+        )
+        targets.append(target)
+    assert assembler._build_cache_key(targets[0], "value", "Any") != assembler._build_cache_key(
+        targets[1], "value", "Any"
+    )
+
+
+def test_concrete_type_cache_reuses_templates_across_targets(assembler: TestCaseAssembler) -> None:
+    """Concrete object setups remain reusable across different methods and parameters."""
+    concrete = Instance(TypeInfo(list), (Instance(TypeInfo(int)),))
+    first = _function_argument_target(_ordinary_target)
+    second = _function_argument_target(_variadic_target)
+    first_key = assembler._build_cache_key(first, "first", str(concrete))
+    second_key = assembler._build_cache_key(second, "values", str(concrete))
+    assert first_key == second_key
+    assembler.type_cache.set(
+        first_key, "--- TEMPLATE FOR TYPE: list[int] ---\nEXECUTION:\nvalue = []"
+    )
+    assert assembler._get_missing_cache_parameters(second, {"values": concrete}) == []
+    options = assembler._process_single_parameter(
+        "values", concrete, "_variadic_target", "source", "sut.py", second, [], {}, 1
+    )
+    assert len(options) == 1
+    assembler.template_manager.get_or_generate_template.assert_not_called()
+
+
+def test_concrete_class_names_are_module_qualified(assembler: TestCaseAssembler) -> None:
+    """Classes sharing a short name in different modules do not share a type key."""
+    target = _function_argument_target(_ordinary_target)
+    classes = [type("Reader", (), {"__module__": module}) for module in ["first", "second"]]
+    keys = [
+        assembler._build_cache_key(target, "value", str(Instance(TypeInfo(cls)))) for cls in classes
+    ]
+    assert keys == ["first.Reader", "second.Reader"]
+
+
+def test_legacy_unqualified_fallback_is_not_reused(assembler: TestCaseAssembler) -> None:
+    """Ambiguous entries from the old disk cache cannot satisfy a scoped lookup."""
+    target = _function_argument_target(_ordinary_target)
+    assembler.type_cache.set(f"{_ordinary_target.__name__}.first", "PRIMITIVE:bytes")
+    assert assembler._get_missing_cache_parameters(target, {"first": ANY}) == ["first"]

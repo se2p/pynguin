@@ -19,7 +19,7 @@ import libcst as cst
 from libcst.metadata import GlobalScope, MetadataWrapper, ScopeProvider
 
 import pynguin.configuration as config
-from pynguin.analyses.typesystem import Instance, TupleType, is_primitive_type
+from pynguin.analyses.typesystem import Instance, NoneType, TupleType, is_primitive_type
 from pynguin.large_language_model.generation.type_knowledge_cache import TypeKnowledgeCache
 from pynguin.large_language_model.parsing.template_parser import STFTemplateParser
 from pynguin.large_language_model.parsing.template_validator import STFTemplateValidator
@@ -40,6 +40,19 @@ if TYPE_CHECKING:
     from pynguin.testcase.execution import TestCaseExecutor
 
 _logger = logging.getLogger(__name__)
+
+_PRIMITIVE_DEFAULTS: dict[type, cst.BaseExpression] = {
+    int: cst.Integer("0"),
+    float: cst.Float("0.0"),
+    bool: cst.Name("True"),
+    str: cst.SimpleString('""'),
+    bytes: cst.SimpleString('b""'),
+    complex: cst.Imaginary("0j"),
+    type: cst.Name("int"),
+    type(None): cst.Name("None"),
+}
+_PRIMITIVE_NAMES = {raw.__name__.lower(): raw for raw in _PRIMITIVE_DEFAULTS}
+_PRIMITIVE_NAMES.update({"string": str, "boolean": bool, "none": type(None)})
 
 
 class _SetupNameRenamer(cst.CSTTransformer):
@@ -259,7 +272,7 @@ class TestCaseAssembler:
         _logger.info("BUILDING TEST CASES FOR METHOD: %s", method_name)
         _logger.info("REQUIRED PARAMETERS: %s", list(parameters.keys()))
 
-        missing_params = self._get_missing_cache_parameters(method_name, parameters)
+        missing_params = self._get_missing_cache_parameters(target_callable, parameters)
         batch_templates = self._generate_batch_templates(
             [p for p in missing_params if p != "self"],
             method_name,
@@ -297,13 +310,15 @@ class TestCaseAssembler:
 
         return final_test_cases
 
-    def _get_missing_cache_parameters(self, method_name: str, parameters: dict) -> list[str]:
+    def _get_missing_cache_parameters(
+        self, target_callable: GenericCallableAccessibleObject, parameters: dict
+    ) -> list[str]:
         """Identifies which complex parameters are not yet cached."""
         missing_params = []
         for param_name, param_type in parameters.items():
-            if param_type.accept(is_primitive_type):
+            if self._is_injectable_primitive(param_type):
                 continue
-            cache_key = self._build_cache_key(method_name, param_name, str(param_type))
+            cache_key = self._build_cache_key(target_callable, param_name, str(param_type))
             if not self.type_cache.get(cache_key):
                 missing_params.append(param_name)
         return missing_params
@@ -352,7 +367,7 @@ class TestCaseAssembler:
         """Processes a single parameter, utilizing cache or triggering the LLM repair loop."""
         current_param_options = []
         type_str = str(param_type)
-        cache_key = self._build_cache_key(method_name, param_name, type_str)
+        cache_key = self._build_cache_key(target_callable, param_name, type_str)
 
         _logger.info(
             "-> Examining parameter: '%s' (Type: %s) | Cache-Key: '%s'",
@@ -361,7 +376,7 @@ class TestCaseAssembler:
             cache_key,
         )
 
-        if param_type.accept(is_primitive_type):
+        if self._is_injectable_primitive(param_type):
             temp_tc = TestCase()
             var_name = self._inject_primitive(temp_tc, param_type)
             if var_name:
@@ -780,19 +795,11 @@ class TestCaseAssembler:
                     effective_cache_key = inferred_type
 
                 inferred_lower = inferred_type.lower()
-                if inferred_lower in {
-                    "str",
-                    "string",
-                    "int",
-                    "float",
-                    "bool",
-                    "boolean",
-                    "bytes",
-                    "complex",
+                if inferred_lower in _PRIMITIVE_NAMES and inferred_lower not in {
+                    "none",
+                    "nonetype",
                 }:
-                    inferred_lower = {"string": "str", "boolean": "bool"}.get(
-                        inferred_lower, inferred_lower
-                    )
+                    inferred_lower = _PRIMITIVE_NAMES[inferred_lower].__name__
                     primitive_marker = primitive_marker or f"PRIMITIVE:{inferred_lower}"
                     continue
             executable_templates.append(candidate)
@@ -888,12 +895,24 @@ class TestCaseAssembler:
             self.type_cache.set(cache_key, "\n\n".join(formatted_templates))
         return valid_templates
 
-    def _build_cache_key(self, method_name: str, param_name: str, type_str: str) -> str:
-        """Builds a standardized cache key based on type presence."""
-        # PLR6201: Using set literal for membership check
-        if type_str in {"Any", "None", "Unknown", "Optional[Any]"}:
-            return f"{method_name}.{param_name}"
-        return type_str
+    def _build_cache_key(
+        self,
+        target_callable: GenericCallableAccessibleObject,
+        param_name: str,
+        type_str: str,
+    ) -> str:
+        """Share concrete types; scope unresolved parameters to their owning target."""
+        if type_str not in {"Any", "None", "Unknown", "Optional[Any]"}:
+            return type_str
+        function = target_callable.callable
+        owner = target_callable.owner
+        if isinstance(target_callable, (GenericMethod, GenericConstructor)) and owner is not None:
+            qualified_target = f"{owner.full_name}.{function.__name__}"
+        else:
+            module = getattr(function, "__module__", None) or config.configuration.module_name
+            name = getattr(function, "__qualname__", function.__name__)
+            qualified_target = f"{module}.{name}"
+        return f"target:{qualified_target}.{param_name}"
 
     def _split_stf_response(
         self, stf_string: str, expected_param: str | None = None
@@ -925,24 +944,55 @@ class TestCaseAssembler:
 
         return template_dict
 
-    def _inject_primitive(self, test_case: TestCase, param_type: Any) -> str | None:
-        """Injects a basic primitive type instantiation into the test case."""
-        type_str = str(param_type).lower()
-        cst_node = None
-        raw_type = None
+    def _is_injectable_primitive(self, param_type: Any) -> bool:
+        """Only bypass template generation when a compatible initializer is available."""
+        return (
+            param_type.accept(is_primitive_type) and self._primitive_value(param_type) is not None
+        )
 
-        if "int" in type_str:
-            cst_node, raw_type = cst.Integer("0"), int
-        elif "float" in type_str:
-            cst_node, raw_type = cst.Float("0.0"), float
-        elif "bool" in type_str:
-            cst_node, raw_type = cst.Name("True"), bool
-        elif "str" in type_str or "string" in type_str:
-            cst_node, raw_type = cst.SimpleString('""'), str
-        elif "none" in type_str:
-            cst_node, raw_type = cst.Name("None"), type(None)
+    @staticmethod
+    def _primitive_value(param_type: Any) -> tuple[cst.BaseExpression, type] | None:
+        """Resolve exact built-in types or primitive markers to initial values."""
+        raw_type: type | None
+        if isinstance(param_type, Instance):
+            raw_type = (
+                param_type.type.raw_type if isinstance(param_type.type.raw_type, type) else None
+            )
+            if raw_type is type and param_type.args:
+                argument = param_type.args[0]
+                if not isinstance(argument, Instance):
+                    return None
+                class_type = argument.type.raw_type
+                if not isinstance(class_type, type) or not all(
+                    name.isidentifier() for name in class_type.__qualname__.split(".")
+                ):
+                    return None
+                expression = (
+                    "type(None)"
+                    if class_type is type(None)
+                    else class_type.__name__
+                    if class_type.__module__ == "builtins"
+                    else f"__import__({class_type.__module__!r}, fromlist=['*'])."
+                    f"{class_type.__qualname__}"
+                )
+                return cst.parse_expression(expression), type
+        elif isinstance(param_type, NoneType):
+            raw_type = type(None)
+        elif isinstance(param_type, str):
+            name = param_type.strip().lower().removeprefix("builtins.")
+            raw_type = _PRIMITIVE_NAMES.get(name)
         else:
             return None
+        if not isinstance(raw_type, type) or raw_type not in _PRIMITIVE_DEFAULTS:
+            return None
+        return _PRIMITIVE_DEFAULTS[raw_type], raw_type
+
+    def _inject_primitive(self, test_case: TestCase, param_type: Any) -> str | None:
+        """Inject a supported primitive's initial value and native type metadata."""
+        primitive = self._primitive_value(param_type)
+        if primitive is None:
+            return None
+        cst_node, raw_type = primitive
 
         var_name = test_case.next_var_name()
         assign_node = cst.SimpleStatementLine(

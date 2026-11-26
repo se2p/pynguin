@@ -84,4 +84,3 @@ user_message_template: |
   {{parameter_context}}
   {% endif %}
   {{error_feedback}}
-temperature: 0.4

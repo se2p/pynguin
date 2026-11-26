@@ -12,7 +12,6 @@ import contextlib
 import logging
 import random
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pynguin.configuration as config
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
@@ -23,35 +22,9 @@ from pynguin.large_language_model.llmagent import get_module_source_code
 from pynguin.utils import randomness
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
-if TYPE_CHECKING:
-    from pynguin.ga.computations import FitnessFunction
-
 _logger = logging.getLogger(__name__)
 
-
-class LogosTestCaseChromosome(TestCaseChromosome):
-    """Custom chromosome wrapper to handle dynamic goal lookups during local search."""
-
-    def get_is_covered(self, fitness_function: FitnessFunction) -> bool:
-        """Check coverage safely even if the goal was added dynamically."""
-        if fitness_function not in self.computation_cache.get_fitness_functions():
-            self.add_fitness_function(fitness_function)
-
-        try:
-            return super().get_is_covered(fitness_function)
-        except KeyError:
-            return False
-
-    def clone(self) -> LogosTestCaseChromosome:
-        """Clones the chromosome preserving the wrapper class."""
-        cloned = LogosTestCaseChromosome(
-            test_case=self.test_case.clone(), test_factory=self._test_factory
-        )
-        cloned.computation_cache = self.computation_cache.clone(cloned)
-        cloned.changed = self.changed
-        cloned.distance = self.distance
-        cloned.rank = self.rank
-        return cloned
+_CLONED_SEED_VALUE_MUTATION_PROBABILITY = 0.8
 
 
 class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
@@ -116,9 +89,7 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         added_count = 0
         for test_case in test_cases:
             if test_case is not None and test_case.size() > 0:
-                chromosome = LogosTestCaseChromosome(
-                    test_case=test_case, test_factory=self.test_factory
-                )
+                chromosome = TestCaseChromosome(test_case=test_case, test_factory=self.test_factory)
                 for fitness_function in self.test_case_fitness_functions:
                     chromosome.add_fitness_function(fitness_function)
                 population.append(chromosome)
@@ -147,8 +118,9 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
 
             mutated = False
             for i in range(cloned_ch.test_case.size()):
-                if randomness.next_float() < 0.8 and self.test_factory.mutate_value(
-                    cloned_ch.test_case, i
+                if (
+                    randomness.next_float() < _CLONED_SEED_VALUE_MUTATION_PROBABILITY
+                    and self.test_factory.mutate_value(cloned_ch.test_case, i)
                 ):
                     mutated = True
 

@@ -108,7 +108,8 @@ def test_batch_generation_execution_and_persistent_cache_reuse(
     request = agent.query.call_args.args[0].render_request()
     assert "TARGET PARAMETERS: value" in request.messages[-1]["content"]
     cache = TypeKnowledgeCache()
-    assert cache.get("list") == cache.get("consume.value")
+    key = assembler._build_cache_key(target, "value", "Any")
+    assert cache.get("list") == cache.get(key)
     assert cache.get("list") is not None
     fresh = TestCaseAssembler(
         assembler.test_cluster, assembler.template_manager, assembler.executor
@@ -134,7 +135,8 @@ def test_failed_setup_is_repaired_and_target_exception_remains_a_seed(
     assert "missing_constructor" in repair_prompt
     assert "Validation error:" in repair_prompt
     assert "PREVIOUS ATTEMPT FAILED" in repair_prompt
-    cached = TypeKnowledgeCache().get("consume.value")
+    key = assembler._build_cache_key(target, "value", "Any")
+    cached = TypeKnowledgeCache().get(key)
     assert "var_0 = []" in cached
     assert "missing_constructor" not in cached
     validation = assembler.validator.validate_test_case(cases[0])
