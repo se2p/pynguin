@@ -21,7 +21,7 @@ class TypeKnowledgeCache:
 
     def __init__(self):
         """Initializes the cache and loads existing knowledge from disk."""
-        if config.configuration and config.configuration.statistics_output.report_dir:
+        if config.configuration.statistics_output.report_dir:
             output_dir = Path(config.configuration.statistics_output.report_dir).resolve()
         else:
             output_dir = Path(tempfile.gettempdir()) / "pynguin"

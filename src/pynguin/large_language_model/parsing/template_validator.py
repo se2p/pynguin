@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pynguin.analyses.module import TestCluster
-    from pynguin.testcase.execution import TestCaseExecutor
+    from pynguin.testcase.execution import AbstractTestCaseExecutor
     from pynguin.testcase.testcase import TestCase
 
 _logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class ValidationResult:
 class STFTemplateValidator:
     """Executes the parsed libcst statements in an isolated sandbox."""
 
-    def __init__(self, test_cluster: TestCluster, executor: TestCaseExecutor) -> None:
+    def __init__(self, test_cluster: TestCluster, executor: AbstractTestCaseExecutor) -> None:
         """Initializes the validator with Pynguin's native executor.
 
         Args:

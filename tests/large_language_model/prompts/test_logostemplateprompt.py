@@ -12,9 +12,13 @@ from pynguin.large_language_model.prompts.logostemplateprompt import TemplateGen
 
 @pytest.mark.parametrize("count", [1, 2, 3])
 @pytest.mark.parametrize("feedback", ["", "NameError: missing constructor"])
-def test_rendered_request_contains_context_and_repair_feedback(count: int, feedback: str) -> None:
+@pytest.mark.parametrize("temperature", [0.0, 0.4])
+def test_rendered_request_contains_context_and_repair_feedback(
+    count: int, feedback: str, temperature: float
+) -> None:
     """Render context, conditional examples, and feedback without unresolved variables."""
     config.configuration.large_language_model.model_name = "test-model"
+    config.configuration.large_language_model.temperature = temperature
     request = TemplateGenerationPrompt(
         module_code="def consume(value, other): pass",
         module_path="example.py",
@@ -38,7 +42,7 @@ def test_rendered_request_contains_context_and_repair_feedback(count: int, feedb
     assert ("Variant 3:" in system["content"]) is (count > 2)
     assert "{{" not in system["content"] + user["content"]
     assert request.model == "test-model"
-    assert request.temperature == 0.4
+    assert request.temperature == temperature
 
 
 @pytest.mark.parametrize("feedback", ["", "missing constructor argument"])

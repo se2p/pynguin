@@ -13,10 +13,11 @@ import inspect
 import itertools
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import libcst as cst
 from libcst.metadata import GlobalScope, MetadataWrapper, ScopeProvider
+from libcst.metadata.scope_provider import Assignment
 
 import pynguin.configuration as config
 from pynguin.analyses.typesystem import Instance, NoneType, TupleType, is_primitive_type
@@ -37,7 +38,7 @@ from pynguin.utils.statistics.stats import add_to_runtime_variable
 if TYPE_CHECKING:
     from pynguin.analyses.module import TestCluster
     from pynguin.large_language_model.generation.template_generator import TemplateGenerator
-    from pynguin.testcase.execution import TestCaseExecutor
+    from pynguin.testcase.execution import AbstractTestCaseExecutor
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +71,8 @@ class _SetupNameRenamer(cst.CSTTransformer):
             name for statement in destination.statements() for name in statement.bound_names()
         }
         for assignment in scope.assignments:
+            if not isinstance(assignment, Assignment):
+                continue
             if assignment.name not in self.rename:
                 self.rename[assignment.name] = self._fresh_name(destination)
             fresh = self.rename[assignment.name]
@@ -120,7 +123,7 @@ class _SetupNameRenamer(cst.CSTTransformer):
         for alias in original_node.names:
             name = cst.Module([]).code_for_node(alias.name)
             if alias.asname is not None:
-                fresh = self.rename[alias.asname.name.value]
+                fresh = self.rename[cast("cst.Name", alias.asname.name).value]
                 aliases.append(alias.with_changes(asname=cst.AsName(cst.Name(fresh))))
             else:
                 # An unaliased dotted import binds its root as well as providing
@@ -131,7 +134,7 @@ class _SetupNameRenamer(cst.CSTTransformer):
                     if prefix in self.rename:
                         aliases.append(
                             cst.ImportAlias(
-                                name=cst.parse_expression(prefix),
+                                name=cast("cst.Name | cst.Attribute", cst.parse_expression(prefix)),
                                 asname=cst.AsName(cst.Name(self.rename[prefix])),
                             )
                         )
@@ -148,7 +151,7 @@ class _SetupNameRenamer(cst.CSTTransformer):
                     asname=cst.AsName(
                         cst.Name(
                             self.rename[
-                                alias.asname.name.value
+                                cast("cst.Name", alias.asname.name).value
                                 if alias.asname is not None
                                 else cst.Module([]).code_for_node(alias.name)
                             ]
@@ -167,7 +170,7 @@ class TestCaseAssembler:
         self,
         test_cluster: TestCluster,
         template_manager: TemplateGenerator,
-        executor: TestCaseExecutor,
+        executor: AbstractTestCaseExecutor,
     ) -> None:
         """Initializes the assembler.
 
@@ -217,7 +220,7 @@ class TestCaseAssembler:
     def _get_setup_parameters(self, target_callable: GenericCallableAccessibleObject) -> dict:
         """Add the receiver locally without changing Pynguin's inferred signature."""
         parameters = dict(target_callable.inferred_signature.original_parameters)
-        if self._requires_receiver(target_callable):
+        if isinstance(target_callable, GenericMethod) and self._requires_receiver(target_callable):
             receiver_type = target_callable.instantiated_owner or Instance(target_callable.owner)
             parameters = {
                 "self": receiver_type,
@@ -229,7 +232,11 @@ class TestCaseAssembler:
         self, param_name: str, target_callable: GenericCallableAccessibleObject
     ) -> dict[str, str] | None:
         """Explain the synthetic receiver parameter, including constructor dependencies."""
-        if param_name != "self" or not self._requires_receiver(target_callable):
+        if (
+            param_name != "self"
+            or not isinstance(target_callable, GenericMethod)
+            or not self._requires_receiver(target_callable)
+        ):
             return None
         owner = target_callable.owner
         context = (
@@ -238,13 +245,14 @@ class TestCaseAssembler:
             "Import the class explicitly. Do not call the target method. "
             "The final assignment must bind the receiver instance itself."
         )
+        owner_type = owner.raw_type
+        if not isinstance(owner_type, type):
+            return {"self": context}
         with contextlib.suppress(TypeError, ValueError):
-            context += (
-                f"\nConstructor signature: {owner.full_name}{inspect.signature(owner.raw_type)}"
-            )
-        if getattr(owner.raw_type, "__module__", None) != config.configuration.module_name:
+            context += f"\nConstructor signature: {owner.full_name}{inspect.signature(owner_type)}"
+        if getattr(owner_type, "__module__", None) != config.configuration.module_name:
             with contextlib.suppress(OSError, TypeError):
-                context += "\nReceiver class context:\n" + inspect.getsource(owner.raw_type)
+                context += "\nReceiver class context:\n" + inspect.getsource(owner_type)
         return {"self": context}
 
     def assemble_test_cases(
@@ -398,6 +406,7 @@ class TestCaseAssembler:
             _logger.info("   Is a primitive. Skipped.")
             return current_param_options
 
+        valid_templates: list[str] | None
         cached_val = self.type_cache.get(cache_key)
 
         if cached_val:
@@ -516,12 +525,14 @@ class TestCaseAssembler:
         return final_test_cases
 
     @staticmethod
-    def _get_signature_parameters(target_callable: GenericCallableAccessibleObject) -> dict:
+    def _get_signature_parameters(
+        target_callable: GenericCallableAccessibleObject,
+    ) -> dict[str, inspect.Parameter]:
         """Safely extracts signature parameters using contextlib.suppress."""
-        sig_params = {}
+        sig_params: dict[str, inspect.Parameter] = {}
         if hasattr(target_callable, "callable") and callable(target_callable.callable):
             with contextlib.suppress(ValueError, TypeError):
-                sig_params = inspect.signature(target_callable.callable).parameters
+                sig_params = dict(inspect.signature(target_callable.callable).parameters)
         return sig_params
 
     def _prepare_param_options(
@@ -1017,10 +1028,11 @@ class TestCaseAssembler:
         if not method_name:
             return None
         owner = target_callable.owner
-        expression = cst.parse_expression(
-            f"__import__({owner.raw_type.__module__!r}, fromlist=['*'])"
-        )
-        for part in owner.raw_type.__qualname__.split("."):
+        owner_type = owner.raw_type
+        if not isinstance(owner_type, type):
+            return None
+        expression = cst.parse_expression(f"__import__({owner_type.__module__!r}, fromlist=['*'])")
+        for part in owner_type.__qualname__.split("."):
             if not part.isidentifier():
                 return None
             expression = cst.Attribute(value=expression, attr=cst.Name(part))
@@ -1033,7 +1045,7 @@ class TestCaseAssembler:
         method_name = target_callable.method_name
         if not method_name:
             return None
-        if self._requires_receiver(target_callable):
+        if isinstance(target_callable, GenericMethod) and self._requires_receiver(target_callable):
             if not receiver_var:
                 return None
             return cst.Attribute(value=cst.Name(receiver_var), attr=cst.Name(method_name))
@@ -1136,6 +1148,7 @@ class TestCaseAssembler:
         module_alias = get_module_alias(config.configuration.module_name)
         receiver_var = param_vars.get("self")
 
+        func: cst.BaseExpression | None
         if isinstance(target_callable, GenericFunction):
             func_name = self._importable_function_name(target_callable)
             if func_name is None:

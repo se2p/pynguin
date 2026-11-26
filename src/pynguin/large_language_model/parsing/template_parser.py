@@ -102,6 +102,7 @@ class STFTemplateParser:
         Returns:
             A constructed Pynguin Statement object.
         """
+        assert isinstance(node, cst.SimpleStatementLine | cst.BaseCompoundStatement)
         bound_var: str | None = None
         bound_type: type | None = None
         final_node = node
