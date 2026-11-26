@@ -192,6 +192,20 @@ class TestCaseAssembler:
         return name if isinstance(name, str) and name.isidentifier() else None
 
     @staticmethod
+    def _qualified_target_name(target_callable: GenericCallableAccessibleObject) -> str:
+        """Identify the actual owner, including when it inherits the callable."""
+        function = target_callable.callable
+        owner = target_callable.owner
+        if isinstance(target_callable, (GenericMethod, GenericConstructor)) and owner is not None:
+            method = (
+                target_callable.method_name if isinstance(target_callable, GenericMethod) else None
+            ) or function.__name__
+            return f"{owner.full_name}.{method}"
+        module = getattr(function, "__module__", None) or config.configuration.module_name
+        name = getattr(function, "__qualname__", function.__name__)
+        return f"{module}.{name}"
+
+    @staticmethod
     def _requires_receiver(target_callable: GenericCallableAccessibleObject) -> bool:
         """Only instance methods require a generated instance."""
         return (
@@ -259,7 +273,7 @@ class TestCaseAssembler:
             )
             return []
 
-        method_name = target_callable.callable.__name__
+        method_name = self._qualified_target_name(target_callable)
         n_templates = getattr(config.configuration.large_language_model, "logos_n_templates", 2)
         parameters = self._get_setup_parameters(target_callable)
         signature_parameters = self._get_signature_parameters(target_callable)
@@ -765,7 +779,7 @@ class TestCaseAssembler:
             response = self.template_manager.get_or_generate_template(
                 module_code=module_code,
                 module_path=module_path,
-                target_method=target_callable.callable.__name__,
+                target_method=self._qualified_target_name(target_callable),
                 unknown_parameters=[param_name],
                 error_feedback="",
                 n_templates=n_templates,
@@ -840,7 +854,7 @@ class TestCaseAssembler:
                 response = self.template_manager.get_or_generate_template(
                     module_code=module_code,
                     module_path=module_path,
-                    target_method=target_callable.callable.__name__,
+                    target_method=self._qualified_target_name(target_callable),
                     unknown_parameters=[param_name],
                     error_feedback=feedback,
                     n_templates=1,
@@ -904,15 +918,7 @@ class TestCaseAssembler:
         """Share concrete types; scope unresolved parameters to their owning target."""
         if type_str not in {"Any", "None", "Unknown", "Optional[Any]"}:
             return type_str
-        function = target_callable.callable
-        owner = target_callable.owner
-        if isinstance(target_callable, (GenericMethod, GenericConstructor)) and owner is not None:
-            qualified_target = f"{owner.full_name}.{function.__name__}"
-        else:
-            module = getattr(function, "__module__", None) or config.configuration.module_name
-            name = getattr(function, "__qualname__", function.__name__)
-            qualified_target = f"{module}.{name}"
-        return f"target:{qualified_target}.{param_name}"
+        return f"target:{self._qualified_target_name(target_callable)}.{param_name}"
 
     def _split_stf_response(
         self, stf_string: str, expected_param: str | None = None

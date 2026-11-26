@@ -939,6 +939,7 @@ def test_unresolved_cache_keys_separate_modules_and_owner_classes(
         owner = type(name, (), {"__module__": module})
         target = MagicMock(spec=GenericMethod)
         target.callable = RequiredReceiver.consume
+        target.method_name = "consume"
         target.owner = TypeInfo(owner)
         keys.append(assembler._build_cache_key(target, "value", unresolved))
     assert len(set(keys)) == 3
@@ -995,3 +996,76 @@ def test_legacy_unqualified_fallback_is_not_reused(assembler: TestCaseAssembler)
     target = _function_argument_target(_ordinary_target)
     assembler.type_cache.set(f"{_ordinary_target.__name__}.first", "PRIMITIVE:bytes")
     assert assembler._get_missing_cache_parameters(target, {"first": ANY}) == ["first"]
+
+
+@pytest.mark.parametrize("kind", ["constructor", "method"])
+def test_generation_and_repair_identify_target_owner(
+    assembler: TestCaseAssembler,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """All requests identify the owner even for a callable inherited from a base."""
+    targets = []
+    # Both owners use the same underlying base callable; __qualname__ alone would
+    # identify the base, and __name__ would identify neither concrete owner.
+    for owner_name in ["Reader", "Writer"]:
+        owner = type(owner_name, (), {"__module__": "example.subject"})
+        target = MagicMock(spec=GenericConstructor if kind == "constructor" else GenericMethod)
+        target.owner = TypeInfo(owner)
+        target.callable = (
+            RequiredReceiver.__init__ if kind == "constructor" else RequiredReceiver.consume
+        )
+        if kind == "method":
+            target.method_name = "consume"
+            target.is_static.return_value = True
+            target.is_classmethod.return_value = False
+        param_type = MagicMock()
+        param_type.accept.return_value = False
+        target.inferred_signature.original_parameters = {"value": param_type}
+        targets.append(target)
+    # No final candidates are needed to inspect the requests. Template execution
+    # fails once then succeeds, forcing one real repair request per target.
+    monkeypatch.setattr(assembler, "_build_cartesian_product", lambda *_: [])
+    monkeypatch.setattr(
+        assembler,
+        "_validate_template_candidate",
+        MagicMock(
+            side_effect=[
+                (False, "bad setup"),
+                (True, ""),
+                (False, "bad setup"),
+                (True, ""),
+            ]
+        ),
+    )
+    for target in targets:
+        assembler.template_manager.get_or_generate_template.side_effect = [
+            "--- TEMPLATE FOR PARAMETER: value ---\nEXECUTION:\nvalue = broken()",
+            "--- TEMPLATE FOR PARAMETER: value ---\nEXECUTION:\nvalue = []",
+        ]
+        assembler.assemble_test_cases(target, "source", "subject.py")
+        requests = assembler.template_manager.get_or_generate_template.call_args_list[-2:]
+        suffix = "__init__" if kind == "constructor" else "consume"
+        expected = f"{target.owner.full_name}.{suffix}"
+        assert len(requests) == 2
+        assert [request.kwargs["target_method"] for request in requests] == [expected, expected]
+        assert not requests[0].kwargs["error_feedback"]
+        assert "bad setup" in requests[1].kwargs["error_feedback"]
+
+
+def test_nonbatch_parameter_request_identifies_constructor_owner(
+    assembler: TestCaseAssembler,
+) -> None:
+    """A separately requested parameter retains the constructor identity too."""
+    target = MagicMock(spec=GenericConstructor)
+    target.owner = TypeInfo(RequiredReceiver)
+    target.callable = RequiredReceiver.__init__
+    assembler.template_manager.get_or_generate_template.return_value = None
+    assert (
+        assembler._generate_and_repair_parameter(
+            "callback", "source", "subject.py", target, "key", [], 1, "Any"
+        )
+        is None
+    )
+    request = assembler.template_manager.get_or_generate_template.call_args
+    assert request.kwargs["target_method"] == f"{target.owner.full_name}.__init__"
