@@ -47,6 +47,7 @@ from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
+    goals_of_targets,
     source_range,
 )
 from pynguin.large_language_model.tracing import CallPurpose, count
@@ -176,6 +177,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # Whether the current in-flight query already caused a stall to be skipped,
         # so a stall that lasts several iterations is only counted once.
         self._inflight_skip_counted = False
+        # The uncovered goals the query in flight aims at: if the search covers all
+        # of them before the result arrives, the result is dropped as stale.
+        self._inflight_goals: frozenset[ff.FitnessFunction] = frozenset()
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
@@ -243,16 +247,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 diagnostics,
                 CallPurpose.UNCOVERED_TARGETS,
             ),
+            targets_map,
         )
 
     def _dispatch_llm_query(
-        self, purpose: CallPurpose, query_fn: functools.partial[LLMGeneration]
+        self,
+        purpose: CallPurpose,
+        query_fn: functools.partial[LLMGeneration],
+        targets: Iterable[GenericCallableAccessibleObject] = (),
     ) -> LLMGeneration | None:
         """Runs an LLM query through the query strategy and remembers its purpose.
 
         Args:
             purpose: Why the query is made.
             query_fn: The query.
+            targets: The callables the query asks for. For a query in the background,
+                their uncovered goals are remembered to recognise a stale result.
 
         Returns:
             The generation, or None if the query runs in the background.
@@ -261,7 +271,41 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if generation is None:
             self._inflight_purpose = purpose
             self._inflight_skip_counted = False
+            # The query does not read the archive, so it can be read here meanwhile.
+            self._inflight_goals = self._targeted_goals(targets)
         return generation
+
+    def _targeted_goals(
+        self, targets: Iterable[GenericCallableAccessibleObject]
+    ) -> frozenset[ff.FitnessFunction]:
+        """The uncovered goals that a query about these callables aims at.
+
+        Args:
+            targets: The callables the query asks for.
+
+        Returns:
+            The uncovered line and branch goals that lie in the callables.
+        """
+        ranges = {gao: rng for gao in targets if (rng := source_range(gao)) is not None}
+        if not ranges:
+            return frozenset()
+        return goals_of_targets(
+            ranges, self._uncovered_goals_for_targeting(), self.executor.subject_properties
+        )
+
+    def _is_stale(self, targeted_goals: frozenset[ff.FitnessFunction]) -> bool:
+        """Whether the search covered every goal a background query aimed at.
+
+        Args:
+            targeted_goals: The goals the query aimed at.
+
+        Returns:
+            ``True`` if there were such goals and all of them are covered now.
+        """
+        if not targeted_goals:
+            return False
+        covered = self._archive.covered_goals
+        return all(goal in covered for goal in targeted_goals)
 
     def _llm_context(self) -> ChromosomeContext:
         """Bundles what is needed to turn LLM test cases into chromosomes.
@@ -282,24 +326,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         Args:
             stall_tracker: State tracker for stall detection.
         """
-        # Checked before poll(): a query that finishes between the two calls must
-        # keep its purpose until the next poll() delivers its result.
-        was_in_progress = self._llm_query_strategy.is_in_progress()
-        pending = self._llm_query_strategy.poll()
-        purpose = self._inflight_purpose
-        if pending is not None or not was_in_progress:
-            # The background query delivered its result, or finished without one
-            # (e.g. it raised): nothing is in flight any more.
-            self._inflight_purpose = None
-            self._inflight_skip_counted = False
-        if pending is not None and pending.chromosomes:
-            self._integrate_llm_chromosomes(pending.chromosomes)
-            if purpose is CallPurpose.STALL:
-                count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
-                self._back_off_check = (
-                    pending.chromosomes,
-                    stall_tracker.last_length_of_covered_goals,
-                )
+        self._collect_background_result(stall_tracker)
 
         if config.configuration.large_language_model.call_llm_on_stall_detection:
             current_covered = len(self._archive.covered_goals)
@@ -313,7 +340,46 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                     llm_chromosomes = self._maybe_intervene_on_stall()
                     if llm_chromosomes is not None:
                         self._back_off_check = (llm_chromosomes, current_covered)
-                    stall_tracker.reset()
+                    if self._inflight_purpose is None:
+                        # A query in the background resets the window when it arrives.
+                        stall_tracker.reset()
+
+    def _collect_background_result(self, stall_tracker: _StallTracker) -> None:
+        """Integrates the result of the background LLM query once it has arrived.
+
+        Args:
+            stall_tracker: State tracker for stall detection.
+        """
+        # Checked before poll(): a query that finishes between the two calls must
+        # keep its purpose until the next poll() delivers its result.
+        was_in_progress = self._llm_query_strategy.is_in_progress()
+        pending = self._llm_query_strategy.poll()
+        purpose = self._inflight_purpose
+        targeted_goals = self._inflight_goals
+        if pending is not None or not was_in_progress:
+            # The background query delivered its result, or finished without one
+            # (e.g. it raised): nothing is in flight any more.
+            if purpose is not None:
+                # The stall window starts when the result arrives, not when the
+                # query was sent: a slow query must not use up the next window.
+                stall_tracker.reset()
+            self._inflight_purpose = None
+            self._inflight_skip_counted = False
+            self._inflight_goals = frozenset()
+        if pending is not None and pending.chromosomes and self._is_stale(targeted_goals):
+            self._logger.info(
+                "Dropping %d LLM test cases: the search covered their targets meanwhile.",
+                len(pending.chromosomes),
+            )
+            count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))
+        elif pending is not None and pending.chromosomes:
+            self._integrate_llm_chromosomes(pending.chromosomes)
+            if purpose is CallPurpose.STALL:
+                count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
+                self._back_off_check = (
+                    pending.chromosomes,
+                    stall_tracker.last_length_of_covered_goals,
+                )
 
     def _back_off_if_query_did_not_help(
         self, stall_tracker: _StallTracker, current_covered: int
@@ -530,6 +596,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             RuntimeVariable.LLMStallTestsPublished,
             RuntimeVariable.LLMStallSkippedBudget,
             RuntimeVariable.LLMStallSkippedInFlight,
+            RuntimeVariable.LLMAsyncStaleResults,
         ):
             count(variable, 0)
 
@@ -788,6 +855,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 diagnostics,
                 llm_config.llm_queries_per_stall,
             ),
+            targets_map,
         )
         if generation is None:
             return None
