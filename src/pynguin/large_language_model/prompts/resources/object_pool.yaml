@@ -1,0 +1,46 @@
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+# SPDX-License-Identifier: MIT
+
+user_message_template: |
+  ### Task
+  Pynguin generates tests for the Python module below and needs realistic objects of the
+  types listed under "Types to construct" to pass as arguments. For each type, write
+  {{ sequences_per_type }} short, different code sequences that construct a valid
+  instance of it.
+
+  ### Types to construct
+  {% for type_name in type_names -%}
+  {{ loop.index0 }}: {{ type_name }}
+  {% endfor %}
+  ### Instructions
+  - Write one function per sequence, named `test_build_<index>_<k>`, where `<index>` is
+    the number of the type in the list above and `<k>` counts from 0, e.g.
+    `test_build_0_0`, `test_build_0_1`.
+  - Each function body is a flat sequence of assignments, one call per statement. The
+    last statement must assign the constructed instance of the type to a variable.
+  - Do not write assertions, `pytest.raises`, loops, or conditionals.
+  - Import the module under test and every type you use at the top of the file. Derive
+    the module import from its path: for `a/b/c.py`, use `from a.b.c import ...`.
+  - Prefer concrete subclasses for abstract types, and pick diverse, realistic values.
+  {% if visibility_instructions -%}
+  - {{ visibility_instructions }}
+  {% endif %}
+
+  ### Module under test
+  - Module path: `{{ module_path }}`
+  - Module source code:
+  ```python
+  {{ module_code }}
+  ```
+  {% if api_signatures %}
+  ### API of the module under test
+  ```
+  {{ api_signatures }}
+  ```
+  {% endif %}
+
+  ### Output
+  Return only the functions as a single ```python code block.

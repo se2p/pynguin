@@ -174,6 +174,8 @@ def test_generate_tests_with_llm_on_stall(mock_config, llmosa_algorithm):
     """Tests the generate_tests method with LLM intervention on stall detection."""
     # Setup
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = True
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
     mock_config.configuration.large_language_model.max_llm_interventions = 2
     mock_config.configuration.large_language_model.max_plateau_len = 1
     # Use the iteration-count fallback (window <= 0) and disable the late-budget guard
@@ -696,6 +698,8 @@ def test_get_random_population_no_hybrid(mock_config, llmosa_algorithm):
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
 def test_generate_tests_seeds_archive_when_hybrid(mock_config, llmosa_algorithm):
     mock_config.configuration.large_language_model.hybrid_initial_population = True
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
     llmosa_algorithm.resources_left = MagicMock(return_value=False)
 
@@ -969,6 +973,8 @@ def test_query_llm_for_stall_targets_counts_responses(llmosa_algorithm):
 def test_generate_tests_reports_search_llm_statistics(mock_config, llmosa_algorithm):
     mock_config.configuration.large_language_model.hybrid_initial_population = True
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
     llmosa_algorithm.resources_left = MagicMock(return_value=False)
     llmosa_algorithm._seed_archive_from_llm = MagicMock(side_effect=lambda: time.sleep(0.01))
     llmosa_algorithm._get_random_population = MagicMock(return_value=[])

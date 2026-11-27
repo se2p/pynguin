@@ -405,6 +405,14 @@ class RuntimeVariable(str, enum.Enum):
 
     # Lineage members put back into the population by lineage elitism
     LLMLineageElitismReinsertions = "LLMLineageElitismReinsertions"
+    # Number of LLM-suggested constants added to the constant pool
+    LLMConstantsAdded = "LLMConstantsAdded"
+
+    # Number of LLM construction sequences added to the object pool
+    LLMObjectPoolSequencesAdded = "LLMObjectPoolSequencesAdded"
+
+    # Number of times the test factory reused a pooled LLM construction sequence
+    LLMObjectPoolSequencesUsed = "LLMObjectPoolSequencesUsed"
 
     # LLM statements admitted to a test case and resolved against the cluster
     LLMAdmitted = "LLMAdmitted"

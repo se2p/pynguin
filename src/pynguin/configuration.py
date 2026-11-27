@@ -711,7 +711,9 @@ class TypeInferenceConfiguration:
     """Configuration related to type inference."""
 
     type_inference_strategy: TypeInferenceStrategy = TypeInferenceStrategy.TYPE_HINTS
-    """The strategy for type-inference that shall be used"""
+    """The strategy for type-inference that shall be used.  The LLM-based strategies
+    query the LLM while the test cluster is built, before the search budget starts,
+    so their time is not counted against the search budget."""
 
     type_tracing: bool | float = 0.0
     """Probability to trace usage of parameters with unknown types to improve type
@@ -1338,6 +1340,44 @@ class LLMConfiguration:
     using them) some of the resulting tests raise or time out; then only those
     tests are sent back.  Repair calls count against the search
     budget.  ``0`` disables repair."""
+    enrich_constant_pool: bool = False
+    """Whether to ask the LLM, once before the search iterations start, for typed
+    literals (int, float, str, bytes) that are relevant to the module under test and
+    to add them to the constant pool.  The query runs after the search budget has
+    started, so it counts against the budget.  Only used by LLMOSA and LLDYNAMOSA,
+    and skipped for parallel island runs.  Can be combined with
+    ``hybrid_initial_population``."""
+
+    llm_constants_per_type: int = 20
+    """Maximum number of LLM-suggested constants kept per type (int, float, str,
+    bytes) when ``enrich_constant_pool`` is enabled."""
+
+    llm_constant_reuse_probability: float = 0.5
+    """Probability to draw a constant from the LLM constant pool when it holds a
+    value of the requested type; otherwise the request falls through to the dynamic
+    and static constant pools.  The value must be from [0.0, 1.0]."""
+
+    enrich_object_pool: bool = False
+    """Whether to ask the LLM, once before the search iterations start, for short
+    construction sequences of the parameter types of the module under test.  The
+    sequences that execute without an exception are kept in a per-type object pool,
+    which the test factory reuses when it needs an object of a pooled type.  The
+    query runs after the search budget has started, so it counts against the budget.
+    Only used by LLMOSA and LLDYNAMOSA, and skipped for parallel island runs.  Can be
+    combined with ``hybrid_initial_population``."""
+
+    llm_object_pool_max_types: int = 10
+    """Maximum number of parameter types the LLM is asked to construct when
+    ``enrich_object_pool`` is enabled."""
+
+    llm_object_pool_sequences_per_type: int = 3
+    """Number of construction sequences the LLM is asked to write per type when
+    ``enrich_object_pool`` is enabled."""
+
+    llm_object_pool_reuse_probability: float = 0.5
+    """Probability that the test factory reuses a pooled LLM construction sequence
+    when it needs a new object of a pooled type, instead of building one from the
+    test cluster's generators.  The value must be from [0.0, 1.0]."""
 
 
 @dataclasses.dataclass

@@ -29,7 +29,12 @@ import pynguin.configuration as config
 import pynguin.testcase.mock_templates_store as _mock_store
 import pynguin.testcase.testcase as tc
 import pynguin.utils.generic.genericaccessibleobject as gao
-from pynguin.analyses.constants import ConstantProvider, EmptyConstantProvider
+from pynguin.analyses.constants import (
+    ConstantPool,
+    ConstantProvider,
+    DelegatingConstantProvider,
+    EmptyConstantProvider,
+)
 from pynguin.analyses.typesystem import ANY, AnyType, Instance, ProperType, TupleType, TypeVarType
 from pynguin.testcase import literalgen
 from pynguin.testcase.testcase import MLStatementInfo, Statement
@@ -41,6 +46,7 @@ from pynguin.utils.pynguinml import ndarray_cst
 if TYPE_CHECKING:
     from pynguin.analyses.module import ModuleTestCluster
     from pynguin.analyses.typesystem import InferredSignature
+    from pynguin.large_language_model.llmseeding import LLMObjectPool
     from pynguin.mock_generation.mock_generator import MockTemplate
     from pynguin.testcase.execution_result import ExecutionResult
     from pynguin.utils.pynguinml.mlparameter import MLParameter
@@ -371,6 +377,7 @@ class TestFactory:
         # Smallest depth at which creating a type failed, kept only while the
         # outermost _create_var_of_type call is running.
         self._failed_creation_depths: dict[ProperType, int] | None = None
+        self._object_pool: LLMObjectPool | None = None
 
     @property
     def test_cluster(self) -> ModuleTestCluster:
@@ -380,6 +387,34 @@ class TestFactory:
             The test cluster backing this factory.
         """
         return self._test_cluster
+
+    @property
+    def object_pool(self) -> LLMObjectPool | None:
+        """The pool of LLM construction sequences reused for new objects, if any.
+
+        Returns:
+            The object pool, or None if none is set.
+        """
+        return self._object_pool
+
+    @object_pool.setter
+    def object_pool(self, pool: LLMObjectPool | None) -> None:
+        self._object_pool = pool
+
+    def add_constant_pool(self, pool: ConstantPool, probability: float) -> None:
+        """Put a constant pool in front of the current constant provider.
+
+        A requested constant is drawn from *pool* with *probability* when the pool
+        holds a value of the requested type; otherwise the request falls through to
+        the previous provider.
+
+        Args:
+            pool: The additional constants.
+            probability: The probability to draw from *pool*.
+        """
+        self._constant_provider = DelegatingConstantProvider(
+            pool, self._constant_provider, probability
+        )
 
     # ------------------------------------------------------------------
     # Public API used by the GA
@@ -2719,6 +2754,38 @@ class TestFactory:
 
         return self._create_var_of_type(test_case, param_type, raw, position, depth)
 
+    def _insert_pooled_object(
+        self, test_case: tc.TestCase, raw: type, position: int
+    ) -> tuple[str, int] | None:
+        """Maybe insert a pooled LLM construction sequence for *raw*.
+
+        With probability ``llm_object_pool_reuse_probability``, and only if the
+        object pool holds a sequence for *raw* or a subclass of it, a random such
+        sequence is inserted at *position* with fresh variable names.
+
+        Args:
+            test_case: The test case to extend.
+            raw: The requested class.
+            position: The insertion cursor.
+
+        Returns:
+            The variable holding the constructed object and the updated cursor, or
+            None if no sequence was inserted.
+        """
+        pool = self._object_pool
+        if pool is None or not pool.has_sequence_for(raw):
+            return None
+        reuse_probability = (
+            config.configuration.large_language_model.llm_object_pool_reuse_probability
+        )
+        if randomness.next_float() >= reuse_probability:
+            return None
+        sequence = pool.random_sequence_for(raw)
+        assert sequence is not None
+        rename = test_case.insert_test_case(sequence.test_case, position)
+        pool.record_use()
+        return rename[sequence.variable], position + sequence.test_case.size()
+
     def _select_candidate_generators(
         self, param_type: ProperType, generators: list[gao.GenericAccessibleObject]
     ) -> list[gao.GenericAccessibleObject]:
@@ -2799,6 +2866,10 @@ class TestFactory:
         Returns:
             A tuple of (bound variable name or ``None``, updated cursor).
         """
+        if raw is not None:
+            pooled = self._insert_pooled_object(test_case, raw, position)
+            if pooled is not None:
+                return pooled
         if depth >= config.configuration.test_creation.max_recursion:
             return None, position
         # All candidate generators are tried in turn, so a type that no generator can
