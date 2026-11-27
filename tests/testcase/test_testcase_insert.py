@@ -17,7 +17,6 @@ from tests.testcase._builders import assign, int_stmt, make_test_case, stmt
 
 def test_insert_test_case_renames_and_keeps_attributes_and_keywords():
     host = make_test_case(int_stmt("var_0", 1), stmt("print(var_0)"))
-    host.next_var_name()  # var_0 is taken
     other = make_test_case(
         assign("name", "'x'", bound_type=str),
         assign("config", "Config(name=name, limit=2)", bound_type=Config),

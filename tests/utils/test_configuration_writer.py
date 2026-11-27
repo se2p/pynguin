@@ -382,7 +382,8 @@ def expected_txt(tmp_path):
  "trace_dir='', repair_attempts=0, enrich_constant_pool=False, "
  'llm_constants_per_type=20, llm_constant_reuse_probability=0.5, '
  'enrich_object_pool=False, llm_object_pool_max_types=10, '
- 'llm_object_pool_sequences_per_type=3, llm_object_pool_reuse_probability=0.5), '
+ 'llm_object_pool_sequences_per_type=3, '
+ 'llm_object_pool_reuse_probability=0.5), '
  'mock_generation=MockGenerationConfiguration(mock_generation_enabled=False, '
  "proxy_cache_url='', base_rules_cache_id=''), "
  'string_statement=StringStatementConfiguration(random_string_weight=0.3, '

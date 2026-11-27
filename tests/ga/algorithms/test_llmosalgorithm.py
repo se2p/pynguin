@@ -973,6 +973,8 @@ def test_query_llm_for_stall_targets_counts_responses(llmosa_algorithm):
 def test_generate_tests_reports_search_llm_statistics(mock_config, llmosa_algorithm):
     mock_config.configuration.large_language_model.hybrid_initial_population = True
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
     llmosa_algorithm.resources_left = MagicMock(return_value=False)
     llmosa_algorithm._seed_archive_from_llm = MagicMock(side_effect=lambda: time.sleep(0.01))
     llmosa_algorithm._get_random_population = MagicMock(return_value=[])
