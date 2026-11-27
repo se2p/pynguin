@@ -270,7 +270,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         generation = self._llm_query_strategy.execute(query_fn)
         if generation is None:
             self._inflight_purpose = purpose
-            self._inflight_skip_counted = False
+            # The window keeps running until the result arrives, so the stall that sent
+            # a stall query is not counted again as skipped.
+            self._inflight_skip_counted = purpose is CallPurpose.STALL
             # The query does not read the archive, so it can be read here meanwhile.
             self._inflight_goals = self._targeted_goals(targets)
         return generation
@@ -349,6 +351,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if config.configuration.large_language_model.call_llm_on_stall_detection:
             current_covered = len(self._archive.covered_goals)
             self._back_off_if_query_did_not_help(stall_tracker, current_covered)
+            if current_covered != stall_tracker.last_length_of_covered_goals:
+                # A gain ends the stall: a later one during the flight is a new stall.
+                self._inflight_skip_counted = False
             if stall_tracker.check_stall(current_covered):
                 if self._llm_query_strategy.is_in_progress():
                     if not self._inflight_skip_counted:
