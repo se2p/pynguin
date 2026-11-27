@@ -293,19 +293,37 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             ranges, self._uncovered_goals_for_targeting(), self.executor.subject_properties
         )
 
-    def _is_stale(self, targeted_goals: frozenset[ff.FitnessFunction]) -> bool:
-        """Whether the search covered every goal a background query aimed at.
+    def _is_stale(
+        self,
+        targeted_goals: frozenset[ff.FitnessFunction],
+        chromosomes: list[tcc.TestCaseChromosome],
+    ) -> bool:
+        """Whether a background result has nothing left to contribute.
+
+        That is the case when the search covered every goal the query aimed at and
+        none of its test cases covers a goal that is still uncovered. The second
+        condition keeps test cases that reach goals outside the targets, e.g. goals
+        that DynaMOSA unlocked while the query ran or goals in a callee.
 
         Args:
             targeted_goals: The goals the query aimed at.
+            chromosomes: The test cases of the result.
 
         Returns:
-            ``True`` if there were such goals and all of them are covered now.
+            ``True`` if there were targeted goals, all of them are covered now, and
+            no test case covers a goal that is still uncovered.
         """
         if not targeted_goals:
             return False
         covered = self._archive.covered_goals
-        return all(goal in covered for goal in targeted_goals)
+        if not all(goal in covered for goal in targeted_goals):
+            return False
+        # All goals of the run, not only the archive's: DynaMOSA's archive only knows
+        # the goals it unlocked.
+        uncovered = [goal for goal in self._test_case_fitness_functions if goal not in covered]
+        return not any(
+            chromosome.get_is_covered(goal) for chromosome in chromosomes for goal in uncovered
+        )
 
     def _llm_context(self) -> ChromosomeContext:
         """Bundles what is needed to turn LLM test cases into chromosomes.
@@ -366,9 +384,14 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._inflight_purpose = None
             self._inflight_skip_counted = False
             self._inflight_goals = frozenset()
-        if pending is not None and pending.chromosomes and self._is_stale(targeted_goals):
+        if (
+            pending is not None
+            and pending.chromosomes
+            and self._is_stale(targeted_goals, pending.chromosomes)
+        ):
             self._logger.info(
-                "Dropping %d LLM test cases: the search covered their targets meanwhile.",
+                "Dropping %d LLM test cases: the search covered their targets meanwhile "
+                "and they cover no goal that is still uncovered.",
                 len(pending.chromosomes),
             )
             count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))

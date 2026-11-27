@@ -6,19 +6,23 @@
 #
 """Tests for the DynaMOSA-LLM test-generation strategy."""
 
+import inspect
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import pynguin.configuration as config
+import pynguin.ga.coveragegoals as bg
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.ga.testsuitechromosome as tsc
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
+from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
 from pynguin.large_language_model.llmagent import LLMAgent
 from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
+from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
@@ -177,6 +181,68 @@ def test_target_initial_uncovered_goals_with_llm_call(mock_config, lldynamosa_al
     lldynamosa_algorithm._archive.update.assert_not_called()
     mock_track.assert_any_call(RuntimeVariable.CoverageBeforeLLMCall, 0.5)
     mock_track.assert_any_call(RuntimeVariable.CoverageAfterLLMCall, 0.7)
+
+
+def _parent_then_child(flag):
+    if flag:
+        return 1
+    return 0
+
+
+def _stat_value(variable):
+    output_variable = stat.statistics_tracker.output_variables.get(variable.name)
+    return None if output_variable is None else output_variable.value
+
+
+@pytest.mark.parametrize("child_covered_by_result", [True, False])
+def test_async_result_is_kept_for_goals_unlocked_while_it_ran(
+    lldynamosa_algorithm, child_covered_by_result
+):
+    """Covering a parent goal unlocks a child in the same callable; the result stays."""
+    _, start = inspect.getsourcelines(_parent_then_child)
+    properties = SubjectProperties()
+    properties.existing_lines[0] = LineMetaData(0, __file__, start + 1)  # if flag
+    properties.existing_lines[1] = LineMetaData(0, __file__, start + 2)  # return 1
+    lldynamosa_algorithm.executor.subject_properties = properties
+    parent = MagicMock(goal=bg.LineCoverageGoal(0, 0))
+    child = MagicMock(goal=bg.LineCoverageGoal(0, 1))
+    lldynamosa_algorithm._test_case_fitness_functions = [parent, child]
+    gao = MagicMock(spec=GenericCallableAccessibleObject)
+    gao.callable = _parent_then_child
+
+    # At dispatch time only the parent is unlocked.
+    lldynamosa_algorithm._goals_manager.current_goals = [parent]
+    lldynamosa_algorithm._archive.uncovered_goals = [parent]
+    lldynamosa_algorithm._archive.covered_goals = []
+    strategy = MagicMock()
+    strategy.execute.return_value = None
+    lldynamosa_algorithm._llm_query_strategy = strategy
+    lldynamosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [gao])
+    assert lldynamosa_algorithm._inflight_goals == frozenset({parent})
+
+    # The search covers the parent, which unlocks the child, before the result arrives.
+    lldynamosa_algorithm._goals_manager.current_goals = [child]
+    lldynamosa_algorithm._archive.uncovered_goals = [child]
+    lldynamosa_algorithm._archive.covered_goals = [parent]
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.get_is_covered.side_effect = lambda goal: (child_covered_by_result and goal is child)
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+    with patch("pynguin.ga.algorithms.llmosalgorithm.config") as mock_config:
+        mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+        mock_config.configuration.large_language_model.async_producer = False
+        search_config = mock_config.configuration.search_algorithm
+        search_config.llm_blend_goal_crossovers = 0
+        search_config.llm_blend_mutants = 0
+        search_config.llm_blend_tournament_crossovers = 0
+        lldynamosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    if child_covered_by_result:
+        assert lldynamosa_algorithm._population == [chromosome]
+        assert _stat_value(RuntimeVariable.LLMAsyncStaleResults) is None
+    else:
+        assert lldynamosa_algorithm._population == []
+        assert _stat_value(RuntimeVariable.LLMAsyncStaleResults) == 1
 
 
 def test_maybe_intervene_on_stall_updates_goals_manager(lldynamosa_algorithm):

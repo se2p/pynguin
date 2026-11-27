@@ -1012,25 +1012,31 @@ def test_sync_stall_query_restarts_the_window_at_once(mock_config, llmosa_algori
 
 
 @pytest.mark.parametrize(
-    "covered,stale",
+    "covered,covers_other,stale",
     [
-        (["a", "b"], True),
-        (["a"], False),
+        (["a", "b"], False, True),
+        (["a", "b"], True, False),
+        (["a"], False, False),
     ],
 )
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
 def test_async_result_is_dropped_when_its_targets_were_covered(
-    mock_config, llmosa_algorithm, covered, stale
+    mock_config, llmosa_algorithm, covered, covers_other, stale
 ):
     _disable_blending(mock_config)
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
     goals = {"a": MagicMock(), "b": MagicMock()}
+    # A goal outside the query's targets, e.g. in a callee, that is still uncovered.
+    other = MagicMock()
+    llmosa_algorithm._test_case_fitness_functions = [*goals.values(), other]
     strategy = _async_strategy()
     llmosa_algorithm._llm_query_strategy = strategy
     llmosa_algorithm._targeted_goals = MagicMock(return_value=frozenset(goals.values()))
     llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [MagicMock()])
     llmosa_algorithm._archive.covered_goals = {goals[name] for name in covered}
     chromosomes = [MagicMock(spec=tcc.TestCaseChromosome) for _ in range(2)]
+    chromosomes[1].get_is_covered.side_effect = lambda goal: covers_other and goal is other
+    chromosomes[0].get_is_covered.return_value = False
     strategy.poll.return_value = LLMGeneration(chromosomes=chromosomes)
 
     llmosa_algorithm._poll_and_handle_stall(MagicMock())
