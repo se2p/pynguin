@@ -369,7 +369,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 # A gain ends the stall: a later one during the flight is a new stall.
                 self._inflight_skip_counted = False
             if stall_tracker.check_stall(current_covered):
-                if self._llm_query_strategy.is_in_progress():
+                # The purpose stays set until poll() delivered the result: a query
+                # that finished after that poll() must not be replaced unread.
+                if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
                     if not self._inflight_skip_counted:
                         count(RuntimeVariable.LLMStallSkippedInFlight)
                         self._inflight_skip_counted = True
@@ -393,7 +395,11 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         pending = self._llm_query_strategy.poll()
         purpose = self._inflight_purpose
         targeted_goals = self._inflight_goals
-        if pending is not None or not was_in_progress:
+        finished = pending is not None or not was_in_progress
+        # The baseline for the back-off check, before this result can change coverage.
+        covered_before = len(self._archive.covered_goals)
+        integrated: list[tcc.TestCaseChromosome] = []
+        if finished:
             # The background query delivered its result, or finished without one
             # (e.g. it raised): nothing is in flight any more.
             if purpose is not None:
@@ -414,18 +420,15 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 len(pending.chromosomes),
             )
             count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))
-            if purpose is CallPurpose.STALL:
-                # None of its test cases can stay: the query did not help unless the
-                # coverage grows anyway.
-                self._back_off_check = ([], stall_tracker.last_length_of_covered_goals)
         elif pending is not None and pending.chromosomes:
             self._integrate_llm_chromosomes(pending.chromosomes)
+            integrated = pending.chromosomes
             if purpose is CallPurpose.STALL:
                 count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
-                self._back_off_check = (
-                    pending.chromosomes,
-                    stall_tracker.last_length_of_covered_goals,
-                )
+        if finished and purpose is CallPurpose.STALL:
+            # A dropped, empty or failed result has no test case that can stay: the
+            # query did not help unless the coverage grows anyway, as in SYNC mode.
+            self._back_off_check = (integrated, covered_before)
 
     def _back_off_if_query_did_not_help(
         self, stall_tracker: _StallTracker, current_covered: int
@@ -884,7 +887,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             )
             count(RuntimeVariable.LLMStallSkippedBudget)
             return None
-        if self._llm_query_strategy.is_in_progress():
+        if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
             # Counted once per in-flight query by _poll_and_handle_stall.
             return None
 
