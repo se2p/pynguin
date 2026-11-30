@@ -115,6 +115,8 @@ cache_dir = "~/.cache/pynguin/llm"
 logos_n_templates = 3
 max_concurrency = 5
 llm_mode = "sync"
+async_producer = false
+async_producer_delay = 0.0
 trace_dir = ""
 repair_attempts = 0
 enrich_constant_pool = false
@@ -379,10 +381,10 @@ def expected_txt(tmp_path):
  'request_timeout=30.0, max_request_time=300.0, enable_thinking=False, '
  "temperature=0.0, sampling_seed=False, cache_dir='~/.cache/pynguin/llm', "
  "logos_n_templates=3, max_concurrency=5, llm_mode=<LLMMode.SYNC: 'sync'>, "
- "trace_dir='', repair_attempts=0, enrich_constant_pool=False, "
- 'llm_constants_per_type=20, llm_constant_reuse_probability=0.5, '
- 'enrich_object_pool=False, llm_object_pool_max_types=10, '
- 'llm_object_pool_sequences_per_type=3, '
+ "async_producer=False, async_producer_delay=0.0, trace_dir='', "
+ 'repair_attempts=0, enrich_constant_pool=False, llm_constants_per_type=20, '
+ 'llm_constant_reuse_probability=0.5, enrich_object_pool=False, '
+ 'llm_object_pool_max_types=10, llm_object_pool_sequences_per_type=3, '
  'llm_object_pool_reuse_probability=0.5), '
  'mock_generation=MockGenerationConfiguration(mock_generation_enabled=False, '
  "proxy_cache_url='', base_rules_cache_id=''), "
@@ -531,6 +533,10 @@ DISABLED
 5
 --island.population_allocation
 FULL_PER_ISLAND
+--large_language_model.async_producer
+False
+--large_language_model.async_producer_delay
+0.0
 --large_language_model.cache_dir
 ~/.cache/pynguin/llm
 --large_language_model.call_llm_for_uncovered_targets

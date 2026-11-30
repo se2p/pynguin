@@ -500,6 +500,27 @@ def _verify_config() -> None:
             )
         SpeciationOptions.from_configuration()
     _verify_llm_worker_config(migration_active=migration_active)
+    _verify_async_producer_config()
+
+
+def _verify_async_producer_config() -> None:
+    """Verify the options of the continuous LLM producer.
+
+    Raises:
+        ConfigurationException: If the options are not supported.
+    """
+    llm_config = config.configuration.large_language_model
+    if not llm_config.async_producer:
+        return
+    if llm_config.llm_mode is not config.LLMMode.ASYNC:
+        raise ConfigurationException(
+            "async_producer requires llm_mode=ASYNC -- a synchronous producer would "
+            "block the search in every iteration."
+        )
+    if llm_config.async_producer_delay < 0:
+        raise ConfigurationException(
+            f"async_producer_delay ({llm_config.async_producer_delay}) must not be negative."
+        )
 
 
 def _verify_llm_worker_config(*, migration_active: bool) -> None:

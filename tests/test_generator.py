@@ -727,6 +727,37 @@ def test_verify_config_migration_allows_lldynamosa(tmp_path):
     gen._verify_config()
 
 
+def _producer_configuration(tmp_path, **llm_options):
+    return config.Configuration(
+        algorithm=config.Algorithm.LLDYNAMOSA,
+        module_name="example",
+        test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+        project_path=str(tmp_path),
+        large_language_model=config.LLMConfiguration(async_producer=True, **llm_options),
+    )
+
+
+def test_verify_config_async_producer_requires_async_mode(tmp_path):
+    gen.set_configuration(_producer_configuration(tmp_path, llm_mode=config.LLMMode.SYNC))
+    with pytest.raises(gen.ConfigurationException, match=r"async_producer requires llm_mode"):
+        gen._verify_config()
+
+
+def test_verify_config_async_producer_rejects_negative_delay(tmp_path):
+    gen.set_configuration(
+        _producer_configuration(tmp_path, llm_mode=config.LLMMode.ASYNC, async_producer_delay=-1.0)
+    )
+    with pytest.raises(gen.ConfigurationException, match=r"must not be negative"):
+        gen._verify_config()
+
+
+def test_verify_config_async_producer_allows_async_mode(tmp_path):
+    gen.set_configuration(
+        _producer_configuration(tmp_path, llm_mode=config.LLMMode.ASYNC, async_producer_delay=5.0)
+    )
+    gen._verify_config()
+
+
 def _speciation_configuration(tmp_path, algorithm, **search_options):
     return config.Configuration(
         algorithm=algorithm,

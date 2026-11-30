@@ -360,3 +360,42 @@ def test_initial_llm_query_without_targets_sends_nothing(monkeypatch):
 
     algorithm._query_llm_for_targets.assert_not_called()
     assert algorithm._population == []
+
+
+@pytest.mark.parametrize("algorithm_class", [LLMOSAAlgorithm, LLDynaMOSAAlgorithm])
+def test_async_producer_keeps_querying_without_a_stall(monkeypatch, algorithm_class):
+    llm_config = config.configuration.large_language_model
+    monkeypatch.setattr(llm_config, "llm_mode", LLMMode.ASYNC)
+    monkeypatch.setattr(llm_config, "async_producer", True)
+    monkeypatch.setattr(llm_config, "call_llm_on_stall_detection", False)
+    monkeypatch.setattr(llm_config, "min_remaining_budget_for_llm", -1)
+    monkeypatch.setattr(config.configuration.search_algorithm, "llm_blend_goal_crossovers", 0)
+    monkeypatch.setattr(config.configuration.search_algorithm, "llm_blend_mutants", 0)
+    monkeypatch.setattr(config.configuration.search_algorithm, "llm_blend_tournament_crossovers", 0)
+
+    algorithm = algorithm_class()
+    algorithm._archive = MagicMock(covered_goals=[])
+    algorithm._goals_manager = MagicMock()
+    algorithm._population = []
+    # Each result covers a new goal, so the producer keeps asking.
+
+    def covers_a_goal(_chromosomes):
+        algorithm._archive.covered_goals.append(MagicMock())
+
+    algorithm._archive.update.side_effect = covers_a_goal
+    algorithm._goals_manager.update.side_effect = covers_a_goal
+    chromosomes = [MagicMock(spec=tcc.TestCaseChromosome) for _ in range(3)]
+    algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    algorithm._query_llm_for_targets = MagicMock(
+        side_effect=[LLMGeneration(chromosomes=[chromosome]) for chromosome in chromosomes]
+    )
+
+    timeout = time.time() + 5.0
+    while len(algorithm._population) < 2 and time.time() < timeout:
+        algorithm._poll_and_handle_stall(MagicMock())
+        time.sleep(0.01)
+    algorithm._llm_query_strategy.shutdown()
+
+    # Each result is integrated and followed by the next query.
+    assert algorithm._population[:2] == [chromosomes[1], chromosomes[0]]
+    assert algorithm._query_llm_for_targets.call_count >= 2
