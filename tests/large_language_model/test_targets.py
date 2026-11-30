@@ -18,6 +18,7 @@ from pynguin.large_language_model.targets import (
     collect_uncovered_goals,
     describe,
     format_line_numbers,
+    goals_of_targets,
     source_range,
 )
 
@@ -92,6 +93,18 @@ def test_collect_uncovered_goals_caps_the_number_of_goals(monkeypatch, subject_p
     assert result[gao] == TargetDiagnosis(
         uncovered_lines=(3,), missing_branches=((2, True),), omitted_goals=2
     )
+
+
+def test_goals_of_targets_returns_every_goal_in_the_ranges(monkeypatch, subject_properties):
+    monkeypatch.setattr(targets, "MAX_GOALS_PER_TARGET", 1)
+    gao = MagicMock()
+    inside = [_line_goal(0), _line_goal(1), _branch_goal(0, value=True)]
+    outside = [_line_goal(4), _line_goal(99), MagicMock(goal=bg.BranchlessCodeObjectGoal(0))]
+
+    result = goals_of_targets({gao: (1, 20)}, inside + outside, subject_properties)
+
+    # Not capped like the prompt's lists.
+    assert result == frozenset(inside)
 
 
 @pytest.mark.parametrize(

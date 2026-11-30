@@ -53,6 +53,7 @@ from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
+    goals_of_targets,
     source_range,
 )
 from pynguin.large_language_model.tracing import CallPurpose, count
@@ -182,6 +183,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # Whether the current in-flight query already caused a stall to be skipped,
         # so a stall that lasts several iterations is only counted once.
         self._inflight_skip_counted = False
+        # The uncovered goals the query in flight aims at: if the search covers all
+        # of them before the result arrives, the result is dropped as stale.
+        self._inflight_goals: frozenset[ff.FitnessFunction] = frozenset()
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
@@ -249,16 +253,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 diagnostics,
                 CallPurpose.UNCOVERED_TARGETS,
             ),
+            targets_map,
         )
 
     def _dispatch_llm_query(
-        self, purpose: CallPurpose, query_fn: functools.partial[LLMGeneration]
+        self,
+        purpose: CallPurpose,
+        query_fn: functools.partial[LLMGeneration],
+        targets: Iterable[GenericCallableAccessibleObject] = (),
     ) -> LLMGeneration | None:
         """Runs an LLM query through the query strategy and remembers its purpose.
 
         Args:
             purpose: Why the query is made.
             query_fn: The query.
+            targets: The callables the query asks for. For a query in the background,
+                their uncovered goals are remembered to recognise a stale result.
 
         Returns:
             The generation, or None if the query runs in the background.
@@ -266,8 +276,72 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         generation = self._llm_query_strategy.execute(query_fn)
         if generation is None:
             self._inflight_purpose = purpose
-            self._inflight_skip_counted = False
+            # The window keeps running until the result arrives, so the stall that sent
+            # a stall query is not counted again as skipped.
+            self._inflight_skip_counted = purpose is CallPurpose.STALL
+            # The query does not read the archive, so it can be read here meanwhile.
+            self._inflight_goals = self._targeted_goals(targets)
         return generation
+
+    def _targeted_goals(
+        self, targets: Iterable[GenericCallableAccessibleObject]
+    ) -> frozenset[ff.FitnessFunction]:
+        """The uncovered goals that a query about these callables aims at.
+
+        Args:
+            targets: The callables the query asks for.
+
+        Returns:
+            The uncovered line and branch goals that lie in the callables.
+        """
+        ranges = {gao: rng for gao in targets if (rng := source_range(gao)) is not None}
+        if not ranges:
+            return frozenset()
+        return goals_of_targets(
+            ranges, self._uncovered_goals_for_targeting(), self.executor.subject_properties
+        )
+
+    def _is_stale(
+        self,
+        targeted_goals: frozenset[ff.FitnessFunction],
+        chromosomes: list[tcc.TestCaseChromosome],
+    ) -> bool:
+        """Whether a background result has nothing left to contribute.
+
+        That is the case when the search covered every goal the query aimed at and
+        none of its test cases covers a goal that is still uncovered. The second
+        condition keeps test cases that reach goals outside the targets, e.g. goals
+        that DynaMOSA unlocked while the query ran or goals in a callee.
+
+        Args:
+            targeted_goals: The goals the query aimed at.
+            chromosomes: The test cases of the result.
+
+        Returns:
+            ``True`` if there were targeted goals, all of them are covered now, and
+            no test case covers a goal that is still uncovered.
+        """
+        if not targeted_goals:
+            return False
+        covered = self._archive.covered_goals
+        if not all(goal in covered for goal in targeted_goals):
+            return False
+        uncovered = self._uncovered_goals_of_run()
+        return not any(
+            chromosome.get_is_covered(goal) for chromosome in chromosomes for goal in uncovered
+        )
+
+    def _uncovered_goals_of_run(self) -> list[ff.FitnessFunction]:
+        """All goals of the run that the archive has not covered.
+
+        All goals, not only the archive's: DynaMOSA's archive only knows the goals it
+        unlocked, but a locked goal may matter too.
+
+        Returns:
+            The uncovered goals.
+        """
+        covered = self._archive.covered_goals
+        return [goal for goal in self._test_case_fitness_functions if goal not in covered]
 
     def _llm_context(self) -> ChromosomeContext:
         """Bundles what is needed to turn LLM test cases into chromosomes.
@@ -288,30 +362,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         Args:
             stall_tracker: State tracker for stall detection.
         """
-        # Checked before poll(): a query that finishes between the two calls must
-        # keep its purpose until the next poll() delivers its result.
-        was_in_progress = self._llm_query_strategy.is_in_progress()
-        pending = self._llm_query_strategy.poll()
-        purpose = self._inflight_purpose
-        if pending is not None or not was_in_progress:
-            # The background query delivered its result, or finished without one
-            # (e.g. it raised): nothing is in flight any more.
-            self._inflight_purpose = None
-            self._inflight_skip_counted = False
-        if pending is not None and pending.chromosomes:
-            self._integrate_llm_chromosomes(pending.chromosomes)
-            if purpose is CallPurpose.STALL:
-                count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
-                self._back_off_check = (
-                    pending.chromosomes,
-                    stall_tracker.last_length_of_covered_goals,
-                )
+        stall_detection = config.configuration.large_language_model.call_llm_on_stall_detection
+        if stall_detection:
+            # Before the result below is collected: a stall result that arrives now is
+            # checked in the next poll, one generation after it joined the population.
+            self._back_off_if_query_did_not_help(stall_tracker, len(self._archive.covered_goals))
+        self._collect_background_result(stall_tracker)
 
-        if config.configuration.large_language_model.call_llm_on_stall_detection:
+        if stall_detection:
             current_covered = len(self._archive.covered_goals)
-            self._back_off_if_query_did_not_help(stall_tracker, current_covered)
+            if current_covered != stall_tracker.last_length_of_covered_goals:
+                # A gain ends the stall: a later one during the flight is a new stall.
+                self._inflight_skip_counted = False
             if stall_tracker.check_stall(current_covered):
-                if self._llm_query_strategy.is_in_progress():
+                # The purpose stays set until poll() delivered the result: a query
+                # that finished after that poll() must not be replaced unread.
+                if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
                     if not self._inflight_skip_counted:
                         count(RuntimeVariable.LLMStallSkippedInFlight)
                         self._inflight_skip_counted = True
@@ -319,7 +385,56 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                     llm_chromosomes = self._maybe_intervene_on_stall()
                     if llm_chromosomes is not None:
                         self._back_off_check = (llm_chromosomes, current_covered)
-                    stall_tracker.reset()
+                    if self._inflight_purpose is None:
+                        # A query in the background resets the window when it arrives.
+                        stall_tracker.reset()
+
+    def _collect_background_result(self, stall_tracker: _StallTracker) -> None:
+        """Integrates the result of the background LLM query once it has arrived.
+
+        Args:
+            stall_tracker: State tracker for stall detection.
+        """
+        # Checked before poll(): a query that finishes between the two calls must
+        # keep its purpose until the next poll() delivers its result.
+        was_in_progress = self._llm_query_strategy.is_in_progress()
+        pending = self._llm_query_strategy.poll()
+        purpose = self._inflight_purpose
+        targeted_goals = self._inflight_goals
+        finished = pending is not None or not was_in_progress
+        # The baseline for the back-off check, before this result can change coverage.
+        covered_before = len(self._archive.covered_goals)
+        integrated: list[tcc.TestCaseChromosome] = []
+        if finished:
+            # The background query delivered its result, or finished without one
+            # (e.g. it raised): nothing is in flight any more.
+            if purpose is not None:
+                # The stall window starts when the result arrives, not when the
+                # query was sent: a slow query must not use up the next window.
+                stall_tracker.reset()
+            self._inflight_purpose = None
+            self._inflight_skip_counted = False
+            self._inflight_goals = frozenset()
+        if (
+            pending is not None
+            and pending.chromosomes
+            and self._is_stale(targeted_goals, pending.chromosomes)
+        ):
+            self._logger.info(
+                "Dropping %d LLM test cases: the search covered their targets meanwhile "
+                "and they cover no goal that is still uncovered.",
+                len(pending.chromosomes),
+            )
+            count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))
+        elif pending is not None and pending.chromosomes:
+            self._integrate_llm_chromosomes(pending.chromosomes)
+            integrated = pending.chromosomes
+            if purpose is CallPurpose.STALL:
+                count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
+        if finished and purpose is CallPurpose.STALL:
+            # A dropped, empty or failed result has no test case that can stay: the
+            # query did not help unless the coverage grows anyway, as in SYNC mode.
+            self._back_off_check = (integrated, covered_before)
 
     def _back_off_if_query_did_not_help(
         self, stall_tracker: _StallTracker, current_covered: int
@@ -585,6 +700,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             RuntimeVariable.LLMStallTestsPublished,
             RuntimeVariable.LLMStallSkippedBudget,
             RuntimeVariable.LLMStallSkippedInFlight,
+            RuntimeVariable.LLMAsyncStaleResults,
         ):
             count(variable, 0)
 
@@ -826,7 +942,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             )
             count(RuntimeVariable.LLMStallSkippedBudget)
             return None
-        if self._llm_query_strategy.is_in_progress():
+        if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
             # Counted once per in-flight query by _poll_and_handle_stall.
             return None
 
@@ -843,6 +959,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 diagnostics,
                 llm_config.llm_queries_per_stall,
             ),
+            targets_map,
         )
         if generation is None:
             return None
@@ -960,12 +1077,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         goal_diagnoses = collect_uncovered_goals(
             ranges, self._uncovered_goals_for_targeting(), subject_properties
         )
-        # All goals of the run, not only the archive's: DynaMOSA's archive only knows
-        # the goals it unlocked, but a problem card may be about a locked one.
-        covered = self._archive.covered_goals
-        uncovered_goals = [
-            goal for goal in self._test_case_fitness_functions if goal not in covered
-        ]
+        # A problem card may be about a goal DynaMOSA has not unlocked yet.
+        uncovered_goals = self._uncovered_goals_of_run()
         executions = self._executions_for_problem_cards()
         cards = self._problem_cards.build(
             ProblemCardContext(

@@ -372,6 +372,11 @@ class RuntimeVariable(str, enum.Enum):
     # Number of detected stalls without an LLM query because one was still in flight
     LLMStallSkippedInFlight = "LLMStallSkippedInFlight"
 
+    # Number of test cases from background LLM queries dropped on arrival, because
+    # the search had covered every goal the query aimed at in the meantime and the
+    # test cases cover no goal that is still uncovered
+    LLMAsyncStaleResults = "LLMAsyncStaleResults"
+
     # Number of LLM calls asking the LLM to repair one of its responses during the search
     LLMRepairCalls = "LLMRepairCalls"
 

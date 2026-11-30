@@ -163,6 +163,32 @@ def collect_uncovered_goals(
     return result
 
 
+def goals_of_targets(
+    ranges: Mapping[GenericCallableAccessibleObject, tuple[int, int]],
+    uncovered_goals: Iterable[ff.FitnessFunction],
+    subject_properties: SubjectProperties,
+) -> frozenset[ff.FitnessFunction]:
+    """The uncovered line and branch goals that lie in one of the given callables.
+
+    Uses the same assignment as :func:`collect_uncovered_goals`, but without its cap,
+    so the result is every goal a query about these callables aims at.
+
+    Args:
+        ranges: The source range of each callable.
+        uncovered_goals: The goals to choose from.
+        subject_properties: The properties of the subject under test.
+
+    Returns:
+        The goals whose line lies in one of the ranges.
+    """
+    return frozenset(
+        fitness
+        for fitness in uncovered_goals
+        if (location := _goal_location(fitness, subject_properties)) is not None
+        and _innermost(ranges, location[0]) is not None
+    )
+
+
 def format_line_numbers(lines: Sequence[int]) -> str:
     """Formats ascending line numbers, joining consecutive runs into ranges.
 
