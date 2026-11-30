@@ -299,6 +299,88 @@ class RuntimeVariable(str, enum.Enum):
     # Seconds the synchronous search loop spent blocked waiting for LLM responses
     LLMBlockingTimeSeconds = "LLMBlockingTimeSeconds"
 
+    # Seconds from the start of the search to the end of its loop, without the shutdown
+    # of the LLM queries (unlike SearchTime)
+    LLMActiveSearchSeconds = "LLMActiveSearchSeconds"
+
+    # Seconds between the end of the search loop and the end of the LLM query shutdown
+    LLMShutdownSeconds = "LLMShutdownSeconds"
+
+    # Whether an LLM query sequence was still running when the search loop ended
+    LLMSequencePendingAtSearchEnd = "LLMSequencePendingAtSearchEnd"
+
+    # Whether an LLM query sequence was not delivered to the search when its loop ended
+    LLMSequenceUnreadAtSearchEnd = "LLMSequenceUnreadAtSearchEnd"
+
+    # Stalls detected while no LLM query sequence was outstanding
+    LLMStallsDetected = "LLMStallsDetected"
+
+    # LLM query sequences during which the stall condition held again
+    LLMStallsDeferred = "LLMStallsDeferred"
+
+    # Times the stall length was doubled
+    LLMBackOffs = "LLMBackOffs"
+
+    # LLM query sequences (one per stall) handed to the query strategy
+    LLMSequencesDispatched = "LLMSequencesDispatched"
+
+    # LLM query sequences whose result the search received
+    LLMSequencesDelivered = "LLMSequencesDelivered"
+
+    # Seconds in which an LLM query sequence was running, on any thread
+    LLMPendingSeconds = "LLMPendingSeconds"
+
+    # Generations that started and ended while the same LLM query sequence was running
+    LLMPendingGenerations = "LLMPendingGenerations"
+
+    # Seconds spent in those generations
+    LLMPendingGenerationSeconds = "LLMPendingGenerationSeconds"
+
+    # Logical queries started; equals the sum of the six outcomes below
+    LLMQueriesStarted = "LLMQueriesStarted"
+
+    # Logical queries whose answer yielded at least one test case
+    LLMQueriesUsable = "LLMQueriesUsable"
+
+    # Logical queries whose answer yielded no test case
+    LLMQueriesUnusable = "LLMQueriesUnusable"
+
+    # Logical queries that ended without an answer text
+    LLMQueriesFailed = "LLMQueriesFailed"
+
+    # Logical queries the end of the search cancelled before their answer was parsed
+    LLMQueriesCancelled = "LLMQueriesCancelled"
+
+    # Logical queries ended by an exception other than a failed request
+    LLMQueriesAborted = "LLMQueriesAborted"
+
+    # Logical queries without an outcome when the statistics were reported
+    LLMQueriesUnfinished = "LLMQueriesUnfinished"
+
+    # Maximum number of logical queries in flight at the same time
+    LLMMaxQueriesInFlight = "LLMMaxQueriesInFlight"
+
+    # Seconds spent in requests of logical queries, retries included
+    LLMRequestSeconds = "LLMRequestSeconds"
+
+    # Seconds of the longest logical query, retries included
+    LLMMaxRequestSeconds = "LLMMaxRequestSeconds"
+
+    # Seconds spent parsing answers into test cases
+    LLMParsingSeconds = "LLMParsingSeconds"
+
+    # Test cases extracted from the answers of logical queries
+    LLMTestsExtracted = "LLMTestsExtracted"
+
+    # Test cases from logical queries that joined the population
+    LLMTestsIntegrated = "LLMTestsIntegrated"
+
+    # Seconds from each parsed answer with test cases to its integration, summed
+    LLMAnswerToIntegrationSeconds = "LLMAnswerToIntegrationSeconds"
+
+    # Seconds from the end of each delivered sequence to its delivery, summed
+    LLMSequenceToIntegrationSeconds = "LLMSequenceToIntegrationSeconds"
+
     # Number of input tokens sent LLM to model
     TotalLLMInputTokens = "TotalLLMInputTokens"
 

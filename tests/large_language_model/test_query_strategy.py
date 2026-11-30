@@ -6,9 +6,13 @@
 #
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import threading
 import time
+from unittest.mock import MagicMock
+
+import pytest
 
 import pynguin.configuration as config
 from pynguin.configuration import LLMMode
@@ -17,6 +21,7 @@ from pynguin.large_language_model.query_strategy import (
     SyncLLMQueryStrategy,
     get_query_strategy,
 )
+from pynguin.utils.exceptions import TracingAbortedException
 
 
 def test_sync_strategy_execute():
@@ -122,22 +127,65 @@ def test_async_strategy_execute_and_poll():
         strategy.shutdown()
 
 
-def test_async_strategy_exception_handling():
-    strategy = AsyncLLMQueryStrategy()
-
+@pytest.mark.parametrize("exception", [RuntimeError, MemoryError, TracingAbortedException])
+def test_both_strategies_raise_the_exception_of_a_query(exception):
     def failing_query_fn():
-        raise RuntimeError("API crash")
+        raise exception("crash")
 
+    with pytest.raises(exception):
+        SyncLLMQueryStrategy().execute(failing_query_fn)
+
+    strategy = AsyncLLMQueryStrategy()
     try:
         strategy.execute(failing_query_fn)
-        timeout = time.time() + 5.0
-        while strategy.is_in_progress() and time.time() < timeout:
-            time.sleep(0.01)
-
+        concurrent.futures.wait([strategy._future], timeout=5.0)
+        assert isinstance(strategy.unread_exception(), exception)
+        with pytest.raises(exception):
+            strategy.poll()
+        assert strategy.is_outstanding() is False
+        assert strategy.unread_exception() is None
         assert strategy.poll() is None
-        assert strategy.is_in_progress() is False
     finally:
         strategy.shutdown()
+
+
+def test_async_strategy_does_not_replace_an_unread_result():
+    strategy = AsyncLLMQueryStrategy()
+    second_query = MagicMock()
+    try:
+        strategy.execute(lambda: "first")
+        concurrent.futures.wait([strategy._future], timeout=5.0)
+        assert strategy.is_in_progress() is False
+        assert strategy.is_outstanding() is True
+
+        strategy.execute(second_query)
+
+        assert strategy.poll() == "first"
+        assert strategy.poll() is None
+        assert strategy.is_outstanding() is False
+        second_query.assert_not_called()
+    finally:
+        strategy.shutdown()
+
+
+def test_async_strategy_has_no_unread_exception_while_running():
+    strategy = AsyncLLMQueryStrategy()
+    release = threading.Event()
+    try:
+        strategy.execute(release.wait)
+        assert strategy.unread_exception() is None
+        assert strategy.is_outstanding() is True
+    finally:
+        release.set()
+        strategy.shutdown()
+
+
+def test_sync_strategy_has_nothing_outstanding():
+    strategy = SyncLLMQueryStrategy()
+    strategy.execute(lambda: "result")
+
+    assert strategy.is_outstanding() is False
+    assert strategy.unread_exception() is None
 
 
 def test_async_strategy_shutdown_waits_for_running_task():

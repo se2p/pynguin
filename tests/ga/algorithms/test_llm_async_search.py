@@ -269,7 +269,7 @@ def test_lldynamosa_generate_tests_tracks_llm_blocking_time(monkeypatch):
     assert isinstance(algorithm._llm_query_strategy, SyncLLMQueryStrategy)
     algorithm._llm_query_strategy._blocked_seconds = 2.5
 
-    with patch("pynguin.ga.algorithms.lldynamosaalgorithm.stat") as mock_stat:
+    with patch("pynguin.ga.algorithms.llmosalgorithm.stat") as mock_stat:
         algorithm.generate_tests()
 
     tracked_variables = {

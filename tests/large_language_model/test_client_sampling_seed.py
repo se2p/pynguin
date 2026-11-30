@@ -117,7 +117,7 @@ def test_different_run_seeds_give_different_seeds(monkeypatch):
 def test_a_retry_reuses_the_seed_of_its_request(monkeypatch):
     client = _make_client(monkeypatch)
     monkeypatch.setattr(config.configuration.large_language_model, "max_retries", 2)
-    monkeypatch.setattr("pynguin.large_language_model.client.time.sleep", lambda _: None)
+    monkeypatch.setattr(client._cancel_event, "wait", lambda _: False)
     client._client.chat.completions.create.side_effect = [
         openai.OpenAIError("boom"),
         _make_response("```python\nx = 1\n```"),

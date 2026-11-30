@@ -103,6 +103,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         return super()._maybe_intervene_on_stall()
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
+        self._llm_accounting.search_started()
         self.before_search_start()
         self._goals_manager = _GoalsManager(
             self._test_case_fitness_functions,
@@ -135,18 +136,16 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         try:
             while self.resources_left() and len(self._archive.uncovered_goals) > 0:
                 self._poll_and_handle_stall(stall_tracker)
-                self.evolve()
-                if config.configuration.local_search.local_search:
-                    self.local_search()
-                self.after_search_iteration(self.create_test_suite(self._archive.solutions))
+                with self._measured_generation():
+                    self.evolve()
+                    if config.configuration.local_search.local_search:
+                        self.local_search()
+                    self.after_search_iteration(self.create_test_suite(self._archive.solutions))
         finally:
-            if hasattr(self.model, "cancel_all"):
-                self.model.cancel_all()
-            self._llm_query_strategy.shutdown()
-            stat.track_output_variable(
-                RuntimeVariable.LLMBlockingTimeSeconds, self._llm_query_strategy.blocked_seconds
-            )
+            query_exception = self._stop_llm_queries()
 
+        if query_exception is not None:
+            raise query_exception
         self.after_search_finish()
         return self.create_test_suite(
             self._archive.solutions
