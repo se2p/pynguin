@@ -320,12 +320,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         covered = self._archive.covered_goals
         if not all(goal in covered for goal in targeted_goals):
             return False
-        # All goals of the run, not only the archive's: DynaMOSA's archive only knows
-        # the goals it unlocked.
-        uncovered = [goal for goal in self._test_case_fitness_functions if goal not in covered]
+        uncovered = self._uncovered_goals_of_run()
         return not any(
             chromosome.get_is_covered(goal) for chromosome in chromosomes for goal in uncovered
         )
+
+    def _uncovered_goals_of_run(self) -> list[ff.FitnessFunction]:
+        """All goals of the run that the archive has not covered.
+
+        All goals, not only the archive's: DynaMOSA's archive only knows the goals it
+        unlocked, but a locked goal may matter too.
+
+        Returns:
+            The uncovered goals.
+        """
+        covered = self._archive.covered_goals
+        return [goal for goal in self._test_case_fitness_functions if goal not in covered]
 
     def _llm_context(self) -> ChromosomeContext:
         """Bundles what is needed to turn LLM test cases into chromosomes.
@@ -346,11 +356,15 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         Args:
             stall_tracker: State tracker for stall detection.
         """
+        stall_detection = config.configuration.large_language_model.call_llm_on_stall_detection
+        if stall_detection:
+            # Before the result below is collected: a stall result that arrives now is
+            # checked in the next poll, one generation after it joined the population.
+            self._back_off_if_query_did_not_help(stall_tracker, len(self._archive.covered_goals))
         self._collect_background_result(stall_tracker)
 
-        if config.configuration.large_language_model.call_llm_on_stall_detection:
+        if stall_detection:
             current_covered = len(self._archive.covered_goals)
-            self._back_off_if_query_did_not_help(stall_tracker, current_covered)
             if current_covered != stall_tracker.last_length_of_covered_goals:
                 # A gain ends the stall: a later one during the flight is a new stall.
                 self._inflight_skip_counted = False
@@ -400,6 +414,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 len(pending.chromosomes),
             )
             count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))
+            if purpose is CallPurpose.STALL:
+                # None of its test cases can stay: the query did not help unless the
+                # coverage grows anyway.
+                self._back_off_check = ([], stall_tracker.last_length_of_covered_goals)
         elif pending is not None and pending.chromosomes:
             self._integrate_llm_chromosomes(pending.chromosomes)
             if purpose is CallPurpose.STALL:
@@ -1001,12 +1019,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         goal_diagnoses = collect_uncovered_goals(
             ranges, self._uncovered_goals_for_targeting(), subject_properties
         )
-        # All goals of the run, not only the archive's: DynaMOSA's archive only knows
-        # the goals it unlocked, but a problem card may be about a locked one.
-        covered = self._archive.covered_goals
-        uncovered_goals = [
-            goal for goal in self._test_case_fitness_functions if goal not in covered
-        ]
+        # A problem card may be about a goal DynaMOSA has not unlocked yet.
+        uncovered_goals = self._uncovered_goals_of_run()
         executions = self._executions_for_problem_cards()
         cards = self._problem_cards.build(
             ProblemCardContext(
