@@ -194,9 +194,10 @@ def _stat_value(variable):
     return None if output_variable is None else output_variable.value
 
 
+@pytest.mark.parametrize("purpose", [CallPurpose.STALL, CallPurpose.PRODUCER])
 @pytest.mark.parametrize("child_covered_by_result", [True, False])
 def test_async_result_is_kept_for_goals_unlocked_while_it_ran(
-    lldynamosa_algorithm, child_covered_by_result
+    lldynamosa_algorithm, child_covered_by_result, purpose
 ):
     """Covering a parent goal unlocks a child in the same callable; the result stays."""
     _, start = inspect.getsourcelines(_parent_then_child)
@@ -217,7 +218,7 @@ def test_async_result_is_kept_for_goals_unlocked_while_it_ran(
     strategy = MagicMock()
     strategy.execute.return_value = None
     lldynamosa_algorithm._llm_query_strategy = strategy
-    lldynamosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [gao])
+    lldynamosa_algorithm._dispatch_llm_query(purpose, MagicMock(), [gao])
     assert lldynamosa_algorithm._inflight_goals == frozenset({parent})
 
     # The search covers the parent, which unlocks the child, before the result arrives.

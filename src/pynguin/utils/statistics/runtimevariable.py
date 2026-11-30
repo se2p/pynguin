@@ -369,13 +369,20 @@ class RuntimeVariable(str, enum.Enum):
     # Number of detected stalls without an LLM query because too little budget remained
     LLMStallSkippedBudget = "LLMStallSkippedBudget"
 
-    # Number of detected stalls without an LLM query because one was still in flight
+    # Number of detected stalls without an LLM query because a stall or initial query
+    # was still in flight; a stall behind a producer query only waits for its slot
     LLMStallSkippedInFlight = "LLMStallSkippedInFlight"
 
     # Number of test cases from background LLM queries dropped on arrival, because
     # the search had covered every goal the query aimed at in the meantime and the
     # test cases cover no goal that is still uncovered
     LLMAsyncStaleResults = "LLMAsyncStaleResults"
+
+    # Number of LLM queries sent by the continuous producer
+    LLMProducerQueriesSubmitted = "LLMProducerQueriesSubmitted"
+
+    # Number of test cases from continuous-producer LLM queries added to the population
+    LLMProducerTestsPublished = "LLMProducerTestsPublished"
 
     # Number of LLM calls asking the LLM to repair one of its responses during the search
     LLMRepairCalls = "LLMRepairCalls"

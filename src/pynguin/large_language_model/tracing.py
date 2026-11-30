@@ -53,6 +53,9 @@ class CallPurpose(str, enum.Enum):
     STALL = "stall"
     """Query for uncovered targets after the search stalled."""
 
+    PRODUCER = "producer"
+    """Query for uncovered targets by the continuous producer during the search."""
+
     REPAIR = "repair"
     """Follow-up asking the LLM to fix its previous response."""
 

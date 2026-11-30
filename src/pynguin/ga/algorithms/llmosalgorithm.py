@@ -186,6 +186,13 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # The uncovered goals the query in flight aims at: if the search covers all
         # of them before the result arrives, the result is dropped as stale.
         self._inflight_goals: frozenset[ff.FitnessFunction] = frozenset()
+        # When the last background query completed, for the producer's delay.
+        self._last_llm_completion: float | None = None
+        # The number of covered goals when the producer last found no target: it
+        # looks again only after the coverage changed.
+        self._producer_idle_at: int | None = None
+        # The number of covered goals when the producer sent its last query.
+        self._producer_sent_at: int | None = None
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
@@ -357,7 +364,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
 
     def _poll_and_handle_stall(self, stall_tracker: _StallTracker) -> None:
-        """Polls for background LLM results and checks stall detection.
+        """Polls for background LLM results, checks stall detection, and runs the producer.
 
         Args:
             stall_tracker: State tracker for stall detection.
@@ -368,8 +375,16 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             # checked in the next poll, one generation after it joined the population.
             self._back_off_if_query_did_not_help(stall_tracker, len(self._archive.covered_goals))
         self._collect_background_result(stall_tracker)
+        self._handle_stall(stall_tracker)
+        self._maybe_produce()
 
-        if stall_detection:
+    def _handle_stall(self, stall_tracker: _StallTracker) -> None:
+        """Sends a stall query if the search stalled and no query is in flight.
+
+        Args:
+            stall_tracker: State tracker for stall detection.
+        """
+        if config.configuration.large_language_model.call_llm_on_stall_detection:
             current_covered = len(self._archive.covered_goals)
             if current_covered != stall_tracker.last_length_of_covered_goals:
                 # A gain ends the stall: a later one during the flight is a new stall.
@@ -378,7 +393,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 # The purpose stays set until poll() delivered the result: a query
                 # that finished after that poll() must not be replaced unread.
                 if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
-                    if not self._inflight_skip_counted:
+                    # Behind a producer query the stall is only deferred: it gets its
+                    # query when the slot frees, unless that result ends the stall.
+                    deferred = self._inflight_purpose is CallPurpose.PRODUCER
+                    if not deferred and not self._inflight_skip_counted:
                         count(RuntimeVariable.LLMStallSkippedInFlight)
                         self._inflight_skip_counted = True
                 else:
@@ -409,8 +427,12 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             # The background query delivered its result, or finished without one
             # (e.g. it raised): nothing is in flight any more.
             if purpose is not None:
+                self._last_llm_completion = time.time()
+            if purpose is not None and purpose is not CallPurpose.PRODUCER:
                 # The stall window starts when the result arrives, not when the
                 # query was sent: a slow query must not use up the next window.
+                # Producer results leave it running, so that a real plateau still
+                # becomes due and its stall query takes the next free slot.
                 stall_tracker.reset()
             self._inflight_purpose = None
             self._inflight_skip_counted = False
@@ -431,10 +453,66 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             integrated = pending.chromosomes
             if purpose is CallPurpose.STALL:
                 count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
+            elif purpose is CallPurpose.PRODUCER:
+                count(RuntimeVariable.LLMProducerTestsPublished, len(pending.chromosomes))
+                # The stall window kept running, so the stall check in this poll must
+                # already see the goals these test cases cover.
+                self._update_goals_with(pending.chromosomes)
         if finished and purpose is CallPurpose.STALL:
             # A dropped, empty or failed result has no test case that can stay: the
             # query did not help unless the coverage grows anyway, as in SYNC mode.
             self._back_off_check = (integrated, covered_before)
+        if (
+            purpose is CallPurpose.PRODUCER
+            and self._inflight_purpose is None
+            and len(self._archive.covered_goals) == self._producer_sent_at
+        ):
+            # Nothing changed since the query was sent: the next one would repeat it.
+            self._producer_idle_at = self._producer_sent_at
+
+    def _maybe_produce(self) -> None:
+        """Sends the continuous producer's next query when it is due.
+
+        The query is due when the producer is enabled, no query is in flight,
+        ``async_producer_delay`` seconds have passed since the last query completed,
+        and the late-budget guard allows a query.  After a query that left the
+        coverage unchanged, or when no target is left, it waits until the coverage
+        changes, since the next query would repeat the last one.
+        """
+        llm_config = config.configuration.large_language_model
+        if not llm_config.async_producer:
+            return
+        if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
+            return
+        if (
+            self._last_llm_completion is not None
+            and time.time() - self._last_llm_completion < llm_config.async_producer_delay
+        ):
+            return
+        if not self._enough_budget_for_llm():
+            return
+        covered = len(self._archive.covered_goals)
+        if self._producer_idle_at == covered:
+            return
+
+        targets_map, diagnostics = self._select_uncovered_targets()
+        if not targets_map:
+            self._producer_idle_at = covered
+            return
+        self._producer_idle_at = None
+        self._producer_sent_at = covered
+        count(RuntimeVariable.LLMProducerQueriesSubmitted)
+        generation = self._dispatch_llm_query(
+            CallPurpose.PRODUCER,
+            functools.partial(
+                self._query_llm_for_targets, targets_map, diagnostics, CallPurpose.PRODUCER
+            ),
+            targets_map,
+        )
+        if generation is not None and generation.chromosomes:
+            # Only reachable without ASYNC mode, which the configuration rejects.
+            self._integrate_llm_chromosomes(generation.chromosomes)
+            count(RuntimeVariable.LLMProducerTestsPublished, len(generation.chromosomes))
 
     def _back_off_if_query_did_not_help(
         self, stall_tracker: _StallTracker, current_covered: int
@@ -701,6 +779,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             RuntimeVariable.LLMStallSkippedBudget,
             RuntimeVariable.LLMStallSkippedInFlight,
             RuntimeVariable.LLMAsyncStaleResults,
+            RuntimeVariable.LLMProducerQueriesSubmitted,
+            RuntimeVariable.LLMProducerTestsPublished,
         ):
             count(variable, 0)
 

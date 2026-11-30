@@ -1322,6 +1322,22 @@ class LLMConfiguration:
     llm_mode: LLMMode = LLMMode.SYNC
     """The execution mode for LLM queries in search algorithms (sync or async)."""
 
+    async_producer: bool = False
+    """Whether LLMOSA and LLDYNAMOSA keep an LLM query for uncovered targets running
+    in the background during the whole search, not only after a stall: whenever no
+    query is in flight, the next one is sent.  Requires ``llm_mode`` ASYNC, so the
+    search never waits for it.  Independent of ``call_llm_on_stall_detection``; with
+    both enabled they share the single in-flight query and a due stall query goes
+    first: producer results do not restart the stall window.  Producer queries do
+    not count against ``max_llm_interventions``; they respect
+    ``min_remaining_budget_for_llm`` and ``async_producer_delay``.  After a query
+    that left the coverage unchanged, the producer waits until the coverage changes,
+    since the next query would repeat it."""
+
+    async_producer_delay: float = 0.0
+    """Seconds the continuous producer (``async_producer``) waits after an LLM query
+    completed before it sends the next one.  ``0`` sends it at once."""
+
     trace_dir: str = ""
     """Directory for a structured trace of the LLM calls (empty disables tracing).
     When set, every logical LLM call made through Pynguin's LLM agent (test
