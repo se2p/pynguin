@@ -1399,7 +1399,9 @@ def finalize_generation_result(  # noqa: C901, PLR0917
     """Finalize a generated test suite and write the resulting artifacts.
 
     This includes assertion generation, minimization, final metric tracking,
-    export, LLM refinement, and coverage-report generation.
+    export, LLM refinement, and coverage-report generation.  For the ``LLM``
+    algorithm, assertion generation and minimization are replaced by removing the
+    LLM-authored assertions that do not hold.
 
     Args:
         algorithm: Generation algorithm used for coverage-related setup.
