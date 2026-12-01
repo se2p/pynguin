@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pynguin.configuration import ProblemCardType
+from pynguin.large_language_model.population_tests import PopulationTest
 from pynguin.large_language_model.problem_cards import ProblemCard
 from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
     UncoveredTargetsPrompt,
@@ -178,3 +179,89 @@ def test_build_prompt_includes_make_dataclass_instruction(module_info):
     result = prompt.build_prompt()
 
     assert "make_dataclass" in result
+
+
+def test_build_prompt_shows_population_tests(module_info):
+    foo = make_generic_function("foo")
+    bar = make_generic_method("MyClass", "bar")
+    calling = PopulationTest(
+        "id1",
+        "a = 1\nb = module_.foo(a)\n",
+        calls_target=True,
+        covered_goals=((3, None), (4, True)),
+        nearest_goal=(4, False),
+    )
+    reaching = PopulationTest(
+        "id2",
+        "c = module_.MyClass()\n",
+        calls_target=False,
+        covered_goals=(),
+        nearest_goal=(9, None),
+    )
+    prompt = UncoveredTargetsPrompt(
+        [foo, bar],
+        module_info["code"],
+        module_info["path"],
+        diagnostics={
+            foo: TargetDiagnosis(missing_branches=((4, False),), population_tests=(calling,)),
+            bar: TargetDiagnosis(population_tests=(reaching,)),
+        },
+        module_alias="module_",
+    )
+    result = prompt.build_prompt()
+
+    assert prompt.population_test_ids == ["id1", "id2"]
+    assert "### Existing tests" in result
+    assert "`module_` in them stands for the module" in result
+    assert (
+        "```python\n"
+        "# Calls the function foo. Covers line 3, line 4 (True). "
+        "Nearly covers line 4 (False).\n"
+        "def test_existing_1():\n"
+        "    a = 1\n"
+        "    b = module_.foo(a)\n"
+        "\n"
+        "# Does not call the method bar of class MyClass. Nearly covers line 9.\n"
+        "def test_existing_2():\n"
+        "    c = module_.MyClass()\n"
+        "```\n"
+    ) in result
+    assert "Build on the existing tests" in result
+    # The callable list does not repeat the tests.
+    assert prompt.build_callables_prompt_section()[1] == (
+        "- The method bar of class MyClass(self, x: float) -> None"
+    )
+
+
+def test_build_prompt_without_population_tests_has_no_section(module_info):
+    prompt = UncoveredTargetsPrompt(
+        [make_generic_function("foo")],
+        module_info["code"],
+        module_info["path"],
+        diagnostics={},
+        module_alias="module_",
+    )
+    result = prompt.build_prompt()
+
+    assert prompt.population_test_ids == []
+    assert "Existing tests" not in result
+    assert "existing tests" not in result
+    assert "### Uncovered callables\n- The function foo(a: int) -> str\n\n### Instructions" in (
+        result
+    )
+
+
+def test_population_test_of_empty_test_case_renders_pass(module_info):
+    foo = make_generic_function("foo")
+    prompt = UncoveredTargetsPrompt(
+        [foo],
+        module_info["code"],
+        module_info["path"],
+        diagnostics={
+            foo: TargetDiagnosis(population_tests=(PopulationTest("e", "", calls_target=True),))
+        },
+    )
+
+    assert prompt.build_population_tests_section() == [
+        "# Calls the function foo.\ndef test_existing_1():\n    pass"
+    ]

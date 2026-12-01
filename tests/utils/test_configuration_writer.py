@@ -97,6 +97,7 @@ tests_per_query = 0
 problem_cards = [ "UNREACHED_CALLABLE", "BRANCH_POLARITY_GAP",]
 max_problem_cards_per_target = 3
 problem_card_cooldown = 0
+prompt_population_tests = 0
 coverage_threshold = 1
 call_llm_on_stall_detection = false
 stall_detection_window_seconds = 30
@@ -375,7 +376,7 @@ def expected_txt(tmp_path):
  'tests_per_query=0, problem_cards=[<ProblemCardType.UNREACHED_CALLABLE: '
  "'UNREACHED_CALLABLE'>, <ProblemCardType.BRANCH_POLARITY_GAP: "
  "'BRANCH_POLARITY_GAP'>], max_problem_cards_per_target=3, "
- 'problem_card_cooldown=0, coverage_threshold=1, '
+ 'problem_card_cooldown=0, prompt_population_tests=0, coverage_threshold=1, '
  'call_llm_on_stall_detection=False, stall_detection_window_seconds=30, '
  'max_plateau_len=25, llm_queries_per_stall=1, max_llm_interventions=-1, '
  'min_remaining_budget_for_llm=45, max_context_chars=64000, '
@@ -601,6 +602,8 @@ gpt-4o-mini
 --large_language_model.problem_cards
 UNREACHED_CALLABLE
 BRANCH_POLARITY_GAP
+--large_language_model.prompt_population_tests
+0
 --large_language_model.repair_attempts
 0
 --large_language_model.request_timeout

@@ -58,7 +58,7 @@ from pynguin.large_language_model.tracing import (
 )
 from pynguin.refinement.api_signatures import describe_module_api
 from pynguin.refinement.sut_inspector import SUTInspector
-from pynguin.utils.naming import canonical_module_name
+from pynguin.utils.naming import canonical_module_name, get_module_alias
 from pynguin.utils.openai_key_resolver import get_model_name, require_api_key  # noqa: F401
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -346,6 +346,7 @@ def _uncovered_targets_prompt(
         diagnostics=diagnostics,
         visibility_instructions=get_visibility_instructions(),
         tests_per_query=config.configuration.large_language_model.tests_per_query,
+        module_alias=get_module_alias(config.configuration.module_name),
     )
 
 
@@ -397,6 +398,9 @@ def _new_record(
         purpose=purpose,
         prompt=[dict(message) for message in request.messages],
         targets=list(targets),
+        population_tests=(
+            prompt.population_test_ids if isinstance(prompt, UncoveredTargetsPrompt) else []
+        ),
         parent_call_id=parent_call_id,
         repair_attempt=repair_attempt,
         context_chars=context_chars,

@@ -24,6 +24,7 @@ from pynguin.large_language_model.llmtestcasehandler import (
     LLMTestCaseHandler,
     reset_statement_ratio,
 )
+from pynguin.large_language_model.population_tests import PopulationTest
 from pynguin.large_language_model.prompts.assertiongenerationprompt import (
     AssertionGenerationPrompt,
 )
@@ -31,7 +32,9 @@ from pynguin.large_language_model.prompts.conversationrepairprompt import (
     ConversationRepairPrompt,
 )
 from pynguin.large_language_model.prompts.prompt import Prompt
+from pynguin.large_language_model.prompts.uncoveredtargetsprompt import UncoveredTargetsPrompt
 from pynguin.large_language_model.request import RenderedRequest
+from pynguin.large_language_model.targets import TargetDiagnosis
 from pynguin.large_language_model.tracing import (
     TRACE_FILE_NAME,
     CallOutcome,
@@ -41,6 +44,7 @@ from pynguin.large_language_model.tracing import (
     track_outcome,
     write_record,
 )
+from pynguin.utils.generic.genericaccessibleobject import GenericFunction
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 _SUT = "tests.fixtures.examples.queue"
@@ -231,6 +235,29 @@ def test_assertion_prompt_context_chars_are_recorded(agent, trace_dir):
     agent.query(AssertionGenerationPrompt("def test_x(): pass", "y" * 7))
 
     assert _records(trace_dir)[0]["context_chars"] == 7
+
+
+def test_query_records_population_tests_of_uncovered_targets_prompt(agent, trace_dir):
+    agent.sdk.chat.completions.create.return_value = _response(_GOOD)
+    target = MagicMock(spec=GenericFunction)
+    target.is_method.return_value = False
+    target.is_function.return_value = True
+    target.function_name = "foo"
+    target.inferred_signature = "()"
+    tests = (
+        PopulationTest("abc", "x = 1\n", calls_target=True),
+        PopulationTest("def", "y = 2\n", calls_target=False),
+    )
+    prompt = UncoveredTargetsPrompt(
+        [target], "", "m.py", diagnostics={target: TargetDiagnosis(population_tests=tests)}
+    )
+
+    agent.query(prompt)
+    agent.query(_UserPrompt("hello"))
+
+    first, second = _records(trace_dir)
+    assert first["population_tests"] == ["abc", "def"]
+    assert second["population_tests"] == []
 
 
 def test_query_defaults_purpose_to_prompt_name(agent, trace_dir):

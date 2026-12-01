@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     import pynguin.ga.computations as ff
     from pynguin.instrumentation.tracer import SubjectProperties
+    from pynguin.large_language_model.population_tests import PopulationTest
     from pynguin.large_language_model.problem_cards import ProblemCard
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
@@ -37,20 +38,26 @@ class TargetDiagnosis:
             taken, ascending.
         omitted_goals: How many further uncovered goals were left out of the two
             lists above to keep the prompt short.
+        population_tests: Tests of the population that come close to covering the
+            callable, which the prompt shows for the LLM to extend.
     """
 
     cards: tuple[ProblemCard, ...] = ()
     uncovered_lines: tuple[int, ...] = ()
     missing_branches: tuple[tuple[int, bool], ...] = ()
     omitted_goals: int = 0
+    population_tests: tuple[PopulationTest, ...] = ()
 
     def __bool__(self) -> bool:
         """Whether the diagnosis tells the LLM anything.
 
         Returns:
-            ``True`` if it has a problem card or lists an uncovered goal.
+            ``True`` if it has a problem card or a population test, or lists an
+            uncovered goal.
         """
-        return bool(self.cards or self.uncovered_lines or self.missing_branches)
+        return bool(
+            self.cards or self.uncovered_lines or self.missing_branches or self.population_tests
+        )
 
 
 def source_range(gao: GenericCallableAccessibleObject) -> tuple[int, int] | None:
@@ -163,6 +170,41 @@ def collect_uncovered_goals(
     return result
 
 
+def goals_by_target(
+    ranges: Mapping[GenericCallableAccessibleObject, tuple[int, int]],
+    goals: Iterable[ff.FitnessFunction],
+    subject_properties: SubjectProperties,
+) -> tuple[
+    dict[GenericCallableAccessibleObject, list[ff.FitnessFunction]],
+    dict[ff.FitnessFunction, tuple[int, bool | None]],
+]:
+    """Groups line and branch goals by the callable that contains them.
+
+    Uses the same assignment as :func:`collect_uncovered_goals`.
+
+    Args:
+        ranges: The source range of each callable.
+        goals: The goals to group.
+        subject_properties: The properties of the subject under test.
+
+    Returns:
+        The goals of each callable that has one, and the location of each grouped
+        goal as ``(line, outcome)``, where the outcome is ``None`` for a line goal.
+    """
+    grouped: dict[GenericCallableAccessibleObject, list[ff.FitnessFunction]] = {}
+    locations: dict[ff.FitnessFunction, tuple[int, bool | None]] = {}
+    for fitness in goals:
+        location = _goal_location(fitness, subject_properties)
+        if location is None:
+            continue
+        gao = _innermost(ranges, location[0])
+        if gao is None:
+            continue
+        grouped.setdefault(gao, []).append(fitness)
+        locations[fitness] = location
+    return grouped, locations
+
+
 def goals_of_targets(
     ranges: Mapping[GenericCallableAccessibleObject, tuple[int, int]],
     uncovered_goals: Iterable[ff.FitnessFunction],
@@ -206,6 +248,26 @@ def format_line_numbers(lines: Sequence[int]) -> str:
             end += 1
         parts.append(str(lines[index]) if end == index else f"{lines[index]}-{lines[end]}")
         index = end + 1
+    return ", ".join(parts)
+
+
+def format_goals(goals: Iterable[tuple[int, bool | None]]) -> str:
+    """Formats goal locations: line goals as line ranges, then branch outcomes.
+
+    Args:
+        goals: ``(line, outcome)`` pairs; the outcome is ``None`` for a line goal.
+
+    Returns:
+        For example ``lines 3-5, 9, line 4 (True)``.
+    """
+    goal_list = list(goals)
+    lines = sorted({line for line, outcome in goal_list if outcome is None})
+    branches = sorted((line, outcome) for line, outcome in goal_list if outcome is not None)
+    parts = []
+    if lines:
+        prefix = "line" if len(lines) == 1 else "lines"
+        parts.append(f"{prefix} {format_line_numbers(lines)}")
+    parts.extend(f"line {line} ({outcome})" for line, outcome in branches)
     return ", ".join(parts)
 
 

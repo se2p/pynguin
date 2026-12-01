@@ -248,6 +248,7 @@ def test_target_uncovered_callables(mock_get_coverage_report, llmosa_algorithm):
 
     with patch("pynguin.ga.algorithms.llmosalgorithm.config") as mock_config:
         mock_config.configuration.large_language_model.coverage_threshold = 0.8
+        mock_config.configuration.large_language_model.prompt_population_tests = 0
         mock_config.configuration.search_algorithm.coverage_metrics = ["branch"]
 
         # Execute
@@ -1766,3 +1767,39 @@ def test_due_stall_does_not_replace_a_result_that_finished_after_poll(
 
     llmosa_algorithm._poll_and_handle_stall(tracker)
     assert llmosa_algorithm._population == [chromosome]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.select_population_tests")
+@patch("pynguin.ga.algorithms.llmosalgorithm.collect_uncovered_goals")
+@patch("pynguin.ga.algorithms.llmosalgorithm.source_range")
+def test_diagnose_targets_attaches_population_tests(
+    mock_source_range, mock_collect, mock_select, llmosa_algorithm, monkeypatch
+):
+    with_card, without_card = (MagicMock(spec=GenericCallableAccessibleObject) for _ in range(2))
+    mock_source_range.return_value = (1, 5)
+    mock_collect.return_value = {}
+    llmosa_algorithm._problem_cards = MagicMock()
+    llmosa_algorithm._problem_cards.build.return_value = {with_card: (MagicMock(),)}
+    test = MagicMock()
+    mock_select.return_value = {without_card: (test,)}
+    member = MagicMock(spec=tcc.TestCaseChromosome)
+    llmosa_algorithm._population = [member]
+    llmosa_algorithm._archive.solutions = OrderedSet()
+    llm_config = config.configuration.large_language_model
+    monkeypatch.setattr(llm_config, "prompt_population_tests", 2)
+    monkeypatch.setattr(llm_config, "max_context_chars", 400)
+
+    result = llmosa_algorithm._diagnose_targets([with_card, without_card], [])
+
+    assert result[without_card] == TargetDiagnosis(population_tests=(test,))
+    ranges, chromosomes, _, _, _, with_cards = mock_select.call_args.args
+    assert set(ranges) == {with_card, without_card}
+    assert chromosomes == [member]
+    assert with_cards == {with_card}
+    assert mock_select.call_args.kwargs == {"limit": 2, "max_chars": 100}
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.select_population_tests")
+def test_select_population_tests_is_off_by_default(mock_select, llmosa_algorithm):
+    assert llmosa_algorithm._select_population_tests({}, set(), set()) == {}
+    mock_select.assert_not_called()
