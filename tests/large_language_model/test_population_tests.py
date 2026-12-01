@@ -63,11 +63,16 @@ def _chromosome(
     size: int = 1,
     executed: bool = True,
     changed: bool = False,
+    raised_at: int | None = None,
+    exception: BaseException | None = None,
 ) -> MagicMock:
     values = fitness or {}
     chromosome = MagicMock(name=code)
     chromosome.changed = changed
-    chromosome.get_last_execution_result.return_value = MagicMock() if executed else None
+    result = MagicMock()
+    result.get_first_position_of_thrown_exception.return_value = raised_at
+    result.exceptions = {raised_at: exception}
+    chromosome.get_last_execution_result.return_value = result if executed else None
     chromosome.get_fitness_for.side_effect = lambda goal: values.get(goal, 5.0)
     chromosome.get_is_covered.side_effect = lambda goal: values.get(goal, 5.0) == 0
     statements = []
@@ -100,7 +105,7 @@ def _codes(selected) -> dict[object, list[str]]:
 
 def test_select_ranks_callers_then_fitness_then_size(subject_properties):
     near = _chromosome("near", fitness={FALSE_4: 0.1, LINE_3: 0, TRUE_4: 0}, size=9)
-    far = _chromosome("far", fitness={FALSE_4: 0.9}, size=1)
+    far = _chromosome("far", fitness={FALSE_4: 0.9, LINE_3: 0}, size=1)
     calling_long = _chromosome("calling_long", calls=(TARGET,), size=5)
     calling_short = _chromosome("calling_short", calls=(TARGET,), size=2)
 
@@ -111,6 +116,29 @@ def test_select_ranks_callers_then_fitness_then_size(subject_properties):
     assert near_test.covered_goals == ((3, None), (4, True))
     assert near_test.nearest_goal == (4, False)
     assert not near_test.calls_target
+
+
+def test_select_skips_tests_that_do_not_reach_the_target(subject_properties):
+    elsewhere = _chromosome("elsewhere", fitness={FALSE_4: 0.5})
+
+    assert _select([elsewhere], subject_properties) == {}
+
+
+def test_select_wraps_the_raising_statement_and_drops_the_rest(subject_properties):
+    class CustomError(Exception):
+        pass
+
+    builtin = _chromosome(
+        "a = 1\nb = f(a)\nc = 2", calls=(None, TARGET), raised_at=1, exception=ValueError()
+    )
+    custom = _chromosome("d = g()", calls=(TARGET,), raised_at=0, exception=CustomError(), size=2)
+
+    first, second = _select([builtin, custom], subject_properties)[TARGET]
+
+    assert first.code == "a = 1\nwith pytest.raises(ValueError):\n    b = f(a)\n"
+    assert second.code == (
+        f"with pytest.raises({__name__}.{CustomError.__qualname__}):\n    d = g()\n"
+    )
 
 
 def test_select_takes_nothing_when_disabled(subject_properties):
@@ -141,7 +169,7 @@ def test_select_skips_unexecuted_changed_irrelevant_and_duplicate_tests(subject_
     chromosomes = [
         _chromosome("unexecuted", calls=(TARGET,), executed=False),
         _chromosome("changed", calls=(TARGET,), changed=True),
-        _chromosome("irrelevant", fitness=dict.fromkeys(GOALS, 0)),
+        _chromosome("irrelevant"),
         _chromosome("same", calls=(TARGET,)),
         _chromosome("same", calls=(TARGET,)),
     ]
@@ -153,8 +181,10 @@ def test_select_keeps_within_the_character_budget(subject_properties):
     too_long = _chromosome("x" * 50, calls=(TARGET,), size=1)
     short = _chromosome("short", calls=(TARGET,), size=2)
     shorter = _chromosome("tiny", calls=(TARGET,), size=3)
+    rendered = PopulationTest("", "short\n", calls_target=True, nearest_goal=(5, None))
+    budget = len(rendered.render(1, "")) + 2
 
-    selected = _select([too_long, short, shorter], subject_properties, max_chars=7)
+    selected = _select([too_long, short, shorter], subject_properties, max_chars=budget + 20)
 
     assert _codes(selected) == {TARGET: ["short"]}
 
@@ -180,3 +210,14 @@ def test_population_test_label_and_id_from_code(subject_properties):
 @pytest.mark.parametrize(("max_context_chars", "expected"), [(64000, 16000), (0, 0), (-1, 0)])
 def test_context_budget(max_context_chars, expected):
     assert context_budget(max_context_chars) == expected
+
+
+def test_select_serves_targets_without_card_before_callers_of_carded_ones(subject_properties):
+    calls_carded = _chromosome("calls_carded", calls=(TARGET,))
+    reaches_other = _chromosome("reaches_other", fitness={LINE_31: 0}, size=9)
+
+    selected = _select(
+        [calls_carded, reaches_other], subject_properties, limit=1, with_cards=[TARGET]
+    )
+
+    assert _codes(selected) == {OTHER: ["reaches_other"]}

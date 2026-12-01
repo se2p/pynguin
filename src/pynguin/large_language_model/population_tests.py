@@ -71,26 +71,55 @@ class PopulationTest:
             parts.append(f"Nearly covers {format_goals((self.nearest_goal,))}.")
         return " ".join(parts)
 
+    def render(self, index: int, target_name: str) -> str:
+        """Renders the test as a labelled pytest function.
 
-def _code_without_assertions(chromosome: tcc.TestCaseChromosome) -> str:
-    """The code of a test without its assertions.
+        Args:
+            index: The number in the test's name.
+            target_name: How the prompt names the target.
+
+        Returns:
+            The label as a comment, followed by the function.
+        """
+        body = "\n".join(f"    {line}" for line in self.code.splitlines()) or "    pass"
+        return f"# {self.label(target_name)}\ndef test_existing_{index}():\n{body}"
+
+
+def _exception_name(exception: BaseException) -> str:
+    exception_type = type(exception)
+    if exception_type.__module__ == "builtins":
+        return exception_type.__qualname__
+    return f"{exception_type.__module__}.{exception_type.__qualname__}"
+
+
+def _test_code(chromosome: tcc.TestCaseChromosome) -> str:
+    """The code of a test as it last ran, without its assertions.
 
     Lifted assertions are not part of the statements; raw ``assert`` statements from
-    LLM test cases are left out here.
+    LLM test cases are left out here. The statement that raised is wrapped in
+    ``pytest.raises`` and the statements after it, which did not run, are left out.
 
     Args:
-        chromosome: The test.
+        chromosome: The executed test.
 
     Returns:
-        The code of its statements.
+        The code.
     """
-    return cst.Module(
-        body=[
-            statement.node
-            for statement in chromosome.test_case.statements()
-            if not statement.is_raw_assertion
-        ]
-    ).code
+    result = chromosome.get_last_execution_result()
+    raised_at = None if result is None else result.get_first_position_of_thrown_exception()
+    lines: list[str] = []
+    for position, statement in enumerate(chromosome.test_case.statements()):
+        if statement.is_raw_assertion:
+            continue
+        code = cst.Module(body=[statement.node]).code
+        if position == raised_at:
+            assert result is not None
+            name = _exception_name(result.exceptions[position])
+            lines.append(f"with pytest.raises({name}):\n")
+            lines.extend(f"    {line}\n" for line in code.splitlines())
+            break
+        lines.append(code)
+    return "".join(lines)
 
 
 def _test_id(code: str) -> str:
@@ -98,7 +127,7 @@ def _test_id(code: str) -> str:
 
 
 def _calls(chromosome: tcc.TestCaseChromosome, target: GenericCallableAccessibleObject) -> bool:
-    return any(statement.accessible is target for statement in chromosome.test_case.statements())
+    return any(statement.accessible == target for statement in chromosome.test_case.statements())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,22 +135,25 @@ class _Candidate:
     chromosome: tcc.TestCaseChromosome
     target: GenericCallableAccessibleObject
     calls_target: bool
+    reaches_target: bool
     distance: float
     nearest: ff.FitnessFunction | None
 
     def key(self, has_card: bool) -> tuple[bool, bool, float, int]:  # noqa: FBT001
-        return (not self.calls_target, has_card, self.distance, self.chromosome.size())
+        return (has_card, not self.calls_target, self.distance, self.chromosome.size())
 
 
 def _candidate(
     chromosome: tcc.TestCaseChromosome,
     target: GenericCallableAccessibleObject,
-    uncovered: Sequence[ff.FitnessFunction],
+    goals: Sequence[ff.FitnessFunction],
+    uncovered: Collection[ff.FitnessFunction],
 ) -> _Candidate:
-    distances = [(chromosome.get_fitness_for(goal), goal) for goal in uncovered]
+    distances = [(chromosome.get_fitness_for(goal), goal) for goal in goals if goal in uncovered]
     open_goals = [(distance, goal) for distance, goal in distances if distance > 0]
     distance, nearest = min(open_goals, key=itemgetter(0), default=(math.inf, None))
-    return _Candidate(chromosome, target, _calls(chromosome, target), distance, nearest)
+    reaches = any(chromosome.get_is_covered(goal) for goal in goals)
+    return _Candidate(chromosome, target, _calls(chromosome, target), reaches, distance, nearest)
 
 
 def _render(
@@ -129,7 +161,7 @@ def _render(
     goals: Sequence[ff.FitnessFunction],
     locations: Mapping[ff.FitnessFunction, tuple[int, bool | None]],
 ) -> PopulationTest:
-    code = _code_without_assertions(candidate.chromosome)
+    code = _test_code(candidate.chromosome)
     covered = sorted(
         {locations[goal] for goal in goals if candidate.chromosome.get_is_covered(goal)},
         key=lambda location: (location[0], location[1] is not None, location[1] is True),
@@ -156,10 +188,12 @@ def select_population_tests(  # noqa: PLR0917
 ) -> dict[GenericCallableAccessibleObject, tuple[PopulationTest, ...]]:
     """Chooses the population tests that are most relevant to the targets of a query.
 
-    Tests that call a target come first, then those with the smallest fitness on one
-    of its uncovered goals, then shorter ones. Targets without a problem card come
-    before those with one, so a target the cards cannot explain gets tests instead.
-    Each test is shown once, for the target it is most relevant to.
+    Only tests that call a target or cover one of its goals (so they reach its code)
+    are relevant to it. Targets without a problem card come first, so a target the
+    cards cannot explain gets tests instead. Per target, tests that call it come
+    first, then those with the smallest fitness on one of its uncovered goals, then
+    those with fewer statements. Each test is shown once, for the target it is most
+    relevant to.
 
     Args:
         ranges: The source range of each target.
@@ -169,8 +203,8 @@ def select_population_tests(  # noqa: PLR0917
         subject_properties: The properties of the subject under test.
         with_cards: The targets that have a problem card.
         limit: How many tests to choose at most; 0 or less chooses none.
-        max_chars: How many characters of code the chosen tests may have together;
-            0 or less means no bound.
+        max_chars: How many characters the rendered tests may have together (not
+            counting the callable names in their labels); 0 or less means no bound.
 
     Returns:
         The chosen tests per target, most relevant first; targets without a chosen
@@ -186,10 +220,10 @@ def select_population_tests(  # noqa: PLR0917
     }
     ranked: list[tuple[tuple[bool, bool, float, int], _Candidate]] = []
     for target in ranges:
-        uncovered = [goal for goal in goals_of.get(target, ()) if goal in uncovered_goals]
+        goals_of_target = goals_of.get(target, [])
         for chromosome in executed.values():
-            candidate = _candidate(chromosome, target, uncovered)
-            if candidate.calls_target or candidate.nearest is not None:
+            candidate = _candidate(chromosome, target, goals_of_target, uncovered_goals)
+            if candidate.calls_target or candidate.reaches_target:
                 ranked.append((candidate.key(target in with_cards), candidate))
     ranked.sort(key=itemgetter(0))  # Stable: ties keep the order of the targets.
 
@@ -203,11 +237,13 @@ def select_population_tests(  # noqa: PLR0917
         if id(candidate.chromosome) in shown:
             continue
         test = _render(candidate, goals_of.get(candidate.target, ()), locations)
-        if test.code in shown_code or (max_chars > 0 and chars + len(test.code) > max_chars):
+        # The callable's name in the label is not known here, so it is not counted.
+        length = len(test.render(len(shown) + 1, "")) + 2
+        if test.code in shown_code or (max_chars > 0 and chars + length > max_chars):
             continue
         shown.add(id(candidate.chromosome))
         shown_code.add(test.code)
-        chars += len(test.code)
+        chars += length
         chosen.setdefault(candidate.target, []).append(test)
     return {target: tuple(tests) for target, tests in chosen.items()}
 

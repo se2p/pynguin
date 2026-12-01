@@ -121,12 +121,10 @@ class UncoveredTargetsPrompt(Prompt):
         Returns:
             One code snippet per test, its label as a leading comment.
         """
-        snippets = []
-        for index, (gao, test) in enumerate(self._population_tests(), start=1):
-            name = cast("str", self._describe_callable(gao))
-            body = "\n".join(f"    {line}" for line in test.code.splitlines()) or "    pass"
-            snippets.append(f"# {test.label(name)}\ndef test_existing_{index}():\n{body}")
-        return snippets
+        return [
+            test.render(index, cast("str", self._describe_callable(gao)))
+            for index, (gao, test) in enumerate(self._population_tests(), start=1)
+        ]
 
     def build_callables_prompt_section(self) -> list[str]:
         """Generates one entry per callable: its header and what is uncovered in it.

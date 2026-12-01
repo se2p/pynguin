@@ -1254,10 +1254,11 @@ class LLMConfiguration:
 
     prompt_population_tests: int = 0
     """The number of tests of the current population that an uncovered-targets query
-    shows the LLM to extend or vary, chosen by relevance to the query's targets: tests
-    that call a target first, then those closest to covering one of its uncovered
-    goals.  Targets without a problem card are served first.  The tests take up at
-    most a quarter of ``max_context_chars``.  0 shows no tests."""
+    shows the LLM to extend or vary, chosen by relevance to the query's targets:
+    targets without a problem card are served first; per target, tests that call it
+    come first, then those that reach it and come closest to covering one of its
+    uncovered goals.  The tests take up about a quarter of ``max_context_chars`` at
+    most.  0 shows no tests."""
 
     coverage_threshold: float = 1
     """The coverage threshold when to call the LLM for low-coverage targets.

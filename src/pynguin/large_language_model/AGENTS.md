@@ -66,10 +66,11 @@ The LLM integration provides AI-assisted test generation capabilities:
 - **Population tests** (`population_tests.py`): tests of the search an uncovered-targets
   prompt shows in its `### Existing tests` section, for the LLM to extend or vary.
   - `select_population_tests()`: with `prompt_population_tests` > 0, ranks population and
-    archive tests per target (calls the target, then smallest fitness on an uncovered goal of
-    it, then fewer statements; targets without a problem card first), up to N per query and a
-    quarter of `max_context_chars`. Each test is labelled with the target goals it covers and
-    the one it nearly covers; raw `assert` statements are left out.
+    archive tests that call or reach a target (targets without a problem card first; then
+    callers, smallest fitness on an uncovered goal, fewer statements), up to N per query and
+    about a quarter of `max_context_chars`. Each test is labelled with the target goals it
+    covers and the one it nearly covers; raw `assert` statements are left out, and the
+    statement that raised is wrapped in `pytest.raises` (later statements did not run).
   - Selected in `LLMOSAAlgorithm._diagnose_targets`, so initial, stall and async producer
     queries of LLMOSA and LLDYNAMOSA share it; carried in `TargetDiagnosis.population_tests`.
 - **LLM seeding** (`llmseeding.py`): LLM-based constant and object pools
