@@ -377,3 +377,25 @@ def test_report_mutation_summary_tracks_pre_refinement_variables(monkeypatch):
     assert tracked[RuntimeVariable.PreRefinementKilledMutants] == 1
     assert tracked[RuntimeVariable.PreRefinementCheckedMutants] == 1
     assert tracked[RuntimeVariable.PreRefinementTimedOutMutants] == 0
+
+
+def test_non_holding_assertion_remover_only_removes():
+    # The remover neither captures nor adds assertions: it only runs the filtering pass
+    # and drops the assertions that failed or raised there.
+    plain = _executor_mock()
+    filtering = MagicMock()
+    holding, failing, raising = MagicMock(), MagicMock(), MagicMock()
+    statement = MagicMock()
+    statement.assertions = [holding, failing, raising]
+    test_case = MagicMock()
+    test_case.statements.return_value = [statement]
+    result = MagicMock(unsafe=True)
+    result.assertion_verification_trace = MagicMock(failed={0: {1}}, error={0: {2}})
+    result.exceptions = {}
+    filtering.execute_multiple.return_value = [result]
+    remover = ag.NonHoldingAssertionRemover(plain, filtering_executor=filtering)
+
+    remover._add_assertions([test_case])
+
+    plain.execute_multiple.assert_not_called()
+    assert statement.assertions == [holding]

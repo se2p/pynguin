@@ -361,6 +361,10 @@ class RuntimeVariable(str, enum.Enum):
     # (initial population seeding and the initial uncovered-targets query)
     LLMPreSearchTime = "LLMPreSearchTime"
 
+    # Number of query rounds of the LLM algorithm (the LLM-only baseline), the
+    # initial query included
+    LLMOnlyIterations = "LLMOnlyIterations"
+
     # Number of stall-triggered LLM queries that were sent
     LLMStallQueriesSubmitted = "LLMStallQueriesSubmitted"
 

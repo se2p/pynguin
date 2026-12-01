@@ -35,6 +35,7 @@ from pynguin.analyses.module import FilteredModuleTestCluster, ModuleTestCluster
 from pynguin.analyses.seeding import InitialPopulationProvider
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
+from pynguin.ga.algorithms.llmonlyalgorithm import LLMOnlyAlgorithm
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
 from pynguin.ga.algorithms.logosalgorithm import LogosDynaMOSAAlgorithm
 from pynguin.ga.algorithms.mioalgorithm import MIOAlgorithm
@@ -147,6 +148,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
 
     _strategies: ClassVar[dict[config.Algorithm, Callable[[], GenerationAlgorithm]]] = {
         config.Algorithm.DYNAMOSA: DynaMOSAAlgorithm,
+        config.Algorithm.LLM: LLMOnlyAlgorithm,
         config.Algorithm.LLDYNAMOSA: LLDynaMOSAAlgorithm,
         config.Algorithm.LLMOSA: LLMOSAAlgorithm,
         config.Algorithm.LOGOS_DYNAMOSA: LogosDynaMOSAAlgorithm,
@@ -240,6 +242,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
             )
         if config.configuration.algorithm in {
             config.Algorithm.DYNAMOSA,
+            config.Algorithm.LLM,
             config.Algorithm.MIO,
             config.Algorithm.MOSA,
             config.Algorithm.RANDOM_TEST_CASE_SEARCH,
@@ -395,6 +398,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
         if config.configuration.algorithm in {
             config.Algorithm.DYNAMOSA,
             config.Algorithm.LLDYNAMOSA,
+            config.Algorithm.LLM,
             config.Algorithm.MIO,
             config.Algorithm.MOSA,
             config.Algorithm.LLMOSA,

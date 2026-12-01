@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -558,3 +559,20 @@ def test_unusable_reason(code, status, counts, has_tests, expected):
         assert reason is None
     else:
         assert expected in reason
+
+
+@pytest.mark.parametrize("create_assertions", [True, False])
+def test_generate_chromosomes_keeps_assertions_as_the_context_says(
+    agent, context, create_assertions
+):
+    agent.sdk.chat.completions.create.return_value = _response(
+        _GOOD.replace("queue.enqueue(1)", "ok = queue.enqueue(1)\n    assert ok is True")
+    )
+    context = dataclasses.replace(context, create_assertions=create_assertions)
+
+    generation = agent.llm_test_case_handler.generate_chromosomes(
+        _UserPrompt("write tests"), context, purpose="initial"
+    )
+
+    (chromosome,) = generation.chromosomes
+    assert bool(chromosome.test_case.get_assertions()) is create_assertions

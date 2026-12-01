@@ -64,6 +64,13 @@ Generates tests targeting specific uncovered callables.
 - Output: Tests specifically targeting those callables
 - Purpose: Coverage-guided test generation
 
+### LLMOnlyIterationPrompt
+
+Follow-up prompt of the iterative LLM-only baseline (`llm_only_iteration.yaml`).
+- Extends `UncoveredTargetsPrompt` with `coverage_summary`, `failures` (last-round tests that
+  still failed) and `existing_tests` (rendered with the module alias, so the prompt also gets
+  `module_name` and `module_alias`)
+
 ### ConstantPoolPrompt / ObjectPoolPrompt
 
 Used by `llmseeding.py` before the search iterations start.

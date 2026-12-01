@@ -215,6 +215,18 @@ class AssertionGenerator(cv.ChromosomeVisitor):
                 previous_statement_assertions = current_statement_assertions
 
 
+class NonHoldingAssertionRemover(AssertionGenerator):
+    """Removes the existing assertions that do not hold, and adds none.
+
+    Used for test cases whose assertions were written by someone else, e.g. an LLM:
+    an assertion that fails or raises on the module under test would make the
+    exported test fail.
+    """
+
+    def _add_assertions(self, test_cases: list[tc.TestCase]):
+        self._remove_non_holding_assertions(test_cases)
+
+
 @dataclasses.dataclass
 class _MutantInfo:
     """Collect data about a single mutant."""

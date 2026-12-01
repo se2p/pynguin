@@ -97,14 +97,15 @@ def _without(
     return [chromosome for chromosome in chromosomes if id(chromosome) not in excluded_ids]
 
 
-def _describe_failures(failing: list[tcc.TestCaseChromosome]) -> str:
-    """Describes LLM test cases that raised or timed out, for a repair prompt.
+def describe_failing_tests(failing: list[tcc.TestCaseChromosome]) -> list[str]:
+    """Describes LLM test cases that raised or timed out, one part per test.
 
     Args:
         failing: The executed chromosomes that did not work.
 
     Returns:
-        A description of the failing tests and their errors.
+        A header, then the code and error of each failing test, at most
+        ``_MAX_REPORTED_FAILURES`` of them.
     """
     parts = [f"{len(failing)} of your tests did not run cleanly:"]
     for index, chromosome in enumerate(failing[:_MAX_REPORTED_FAILURES]):
@@ -121,6 +122,19 @@ def _describe_failures(failing: list[tcc.TestCaseChromosome]) -> str:
         parts.append(f"```python\n{code.strip()}\n```\nIn this test, {error}.")
     if len(failing) > _MAX_REPORTED_FAILURES:
         parts.append(f"({len(failing) - _MAX_REPORTED_FAILURES} more failing tests omitted.)")
+    return parts
+
+
+def _describe_failures(failing: list[tcc.TestCaseChromosome]) -> str:
+    """Describes LLM test cases that raised or timed out, for a repair prompt.
+
+    Args:
+        failing: The executed chromosomes that did not work.
+
+    Returns:
+        A description of the failing tests and their errors.
+    """
+    parts = describe_failing_tests(failing)
     parts.append(
         "Return only corrected versions of these failing tests; leave out the tests "
         "that already worked."
@@ -625,6 +639,20 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         Returns:
             The chromosomes that ran without exceptions or timeouts.
         """
+        return self._execute_and_repair_with_failures(generation)[0]
+
+    def _execute_and_repair_with_failures(
+        self, generation: LLMGeneration
+    ) -> tuple[list[tcc.TestCaseChromosome], list[tcc.TestCaseChromosome]]:
+        """Like ``_execute_and_repair``, but also returns the chromosomes that still fail.
+
+        Args:
+            generation: The generation to execute.
+
+        Returns:
+            The chromosomes that ran without exceptions or timeouts, and those of the
+            last response that still raised or timed out.
+        """
         working = self._filter_working_test_cases(generation.chromosomes)
         failing = _without(generation.chromosomes, working)
         while failing:
@@ -643,7 +671,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             newly_working = self._filter_working_test_cases(candidates)
             working += newly_working
             failing = _without(candidates, newly_working)
-        return working
+        return working, failing
 
     def _log_common_failure(self, chromosomes: list[tcc.TestCaseChromosome]) -> None:
         """Log the exception if every candidate chromosome failed with the same one.
