@@ -1188,9 +1188,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             for gao, rng in ranges.items()
         )
         population_tests = self._select_population_tests(
-            ranges,
-            set(self._uncovered_goals_for_targeting()),
-            {gao for gao, target_cards in cards.items() if target_cards},
+            ranges, {gao for gao, target_cards in cards.items() if target_cards}
         )
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] = {}
         for gao in ranges:
@@ -1206,14 +1204,14 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     def _select_population_tests(
         self,
         ranges: dict[GenericCallableAccessibleObject, tuple[int, int]],
-        uncovered_goals: set[ff.FitnessFunction],
         with_cards: set[GenericCallableAccessibleObject],
     ) -> dict[GenericCallableAccessibleObject, tuple[PopulationTest, ...]]:
         """Chooses the tests of the population and the archive that a prompt shows.
 
+        A test's nearest goal is one of the uncovered goals the prompt lists.
+
         Args:
             ranges: The source range of each target callable.
-            uncovered_goals: The uncovered goals that the prompt lists for the targets.
             with_cards: The targets that have a problem card.
 
         Returns:
@@ -1226,7 +1224,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             ranges,
             [*self._population, *self._archive.solutions],
             self._test_case_fitness_functions,
-            uncovered_goals,
+            set(self._uncovered_goals_for_targeting()),
             self.executor.subject_properties,
             with_cards,
             limit=llm_config.prompt_population_tests,

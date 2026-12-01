@@ -1801,5 +1801,5 @@ def test_diagnose_targets_attaches_population_tests(
 
 @patch("pynguin.ga.algorithms.llmosalgorithm.select_population_tests")
 def test_select_population_tests_is_off_by_default(mock_select, llmosa_algorithm):
-    assert llmosa_algorithm._select_population_tests({}, set(), set()) == {}
+    assert llmosa_algorithm._select_population_tests({}, set()) == {}
     mock_select.assert_not_called()
