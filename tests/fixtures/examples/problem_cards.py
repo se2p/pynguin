@@ -9,6 +9,7 @@
 import abc
 
 from pathlib import Path
+from collections.abc import Iterable
 from typing import Protocol
 
 
@@ -76,3 +77,12 @@ def copy(reader: Reader, sink: Sink | None) -> int:
 
 def transfer(source: Account, amount: int) -> int:
     return source.withdraw(amount)
+
+
+def total(values: Iterable[int], start: Path) -> int:
+    return sum(values) + len(start.name)
+
+
+class Ledger:
+    def __init__(self, account: Account) -> None:
+        self.account = account

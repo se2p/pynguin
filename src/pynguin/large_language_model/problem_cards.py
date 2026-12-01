@@ -19,6 +19,7 @@ import collections
 import dataclasses
 import inspect
 import itertools
+import sys
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -179,6 +180,11 @@ def _is_subclass(candidate: type, base: type) -> bool:
         return issubclass(candidate, base)
     except TypeError:
         return False
+
+
+def _is_standard_library(raw: type) -> bool:
+    # Builtin and standard-library types have well-known concrete implementations.
+    return raw.__module__.split(".", 1)[0] in sys.stdlib_module_names
 
 
 def _target_name(target: GenericCallableAccessibleObject) -> str:
@@ -508,7 +514,8 @@ def _setup_types(target: GenericCallableAccessibleObject) -> list[type]:
     """The classes a test has to construct before it can call the target.
 
     These are the receiver's class of an instance method and the classes of the
-    required parameters; builtin types are left out, since they need no setup.
+    required parameters; builtin and standard-library types are left out, since
+    they need no setup worth reusing.
 
     Args:
         target: The callable.
@@ -532,7 +539,7 @@ def _setup_types(target: GenericCallableAccessibleObject) -> list[type]:
         if parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
             continue
         raw = _raw_type(parameter_type)
-        if raw is not None and raw.__module__ != "builtins" and raw not in needed:
+        if raw is not None and not _is_standard_library(raw) and raw not in needed:
             needed.append(raw)
     return needed
 
@@ -612,6 +619,8 @@ def extract_mock_dependency(context: ProblemCardContext) -> list[ProblemCard]:
     """Cards for parameters of an abstract or protocol type that no test passed.
 
     Only calls that are reached count; a mock bound to the type counts as passed.
+    Abstract standard-library types, such as ``Iterable``, are left out, since
+    builtin values implement them.
 
     Args:
         context: The context.
@@ -630,6 +639,7 @@ def extract_mock_dependency(context: ProblemCardContext) -> list[ProblemCard]:
             if (
                 raw is None
                 or not _is_abstract(raw)
+                or _is_standard_library(raw)
                 or any(_is_subclass(seen, raw) for seen in observed.get(name, ()))
             ):
                 continue

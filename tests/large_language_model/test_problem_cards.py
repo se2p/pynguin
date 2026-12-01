@@ -40,7 +40,11 @@ from pynguin.large_language_model.problem_cards import (
 )
 from pynguin.testcase.execution_result import ExecutionResult
 from pynguin.testcase.testcase import Statement, TestCase
-from pynguin.utils.generic.genericaccessibleobject import GenericFunction, GenericMethod
+from pynguin.utils.generic.genericaccessibleobject import (
+    GenericConstructor,
+    GenericFunction,
+    GenericMethod,
+)
 from pynguin.utils.report import CoverageEntry, LineAnnotation
 
 if TYPE_CHECKING:
@@ -416,6 +420,38 @@ def test_no_reachability_barrier_without_setup(module):
         extract_reachability_barrier(_context(builtin_only, module.sign, executions=[integers]))
         == []
     )
+
+
+def test_reachability_barrier_for_constructor(module):
+    type_system = TypeSystem()
+    target = GenericConstructor(
+        type_system.to_type_info(module.Ledger),
+        type_system.infer_type_info(module.Ledger.__init__, HintInference()),
+    )
+    executions = [
+        _execution(_statement("account_0 = Account(3)", bound_type=module.Account)),
+    ]
+
+    cards = extract_reachability_barrier(
+        _context(target, module.Ledger.__init__, executions=executions)
+    )
+
+    assert "append a call of `Ledger`" in cards[0].text
+
+
+def test_standard_library_types_need_no_setup_or_mock(module):
+    target = _function(module.total)
+    executions = [
+        _execution(
+            _statement("list_0 = [1]", bound_type=list),
+            _statement("path_0 = Path('a')", bound_type=type(module.Path("a"))),
+        )
+    ]
+
+    context = _context(target, module.total, executions=executions)
+
+    assert extract_reachability_barrier(context) == []
+    assert extract_mock_dependency(context) == []
 
 
 def test_mock_dependency(module):
