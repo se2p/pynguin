@@ -454,6 +454,16 @@ def test_standard_library_types_need_no_setup_or_mock(module):
     assert extract_mock_dependency(context) == []
 
 
+def test_standard_library_subject_gets_mock_dependency_cards(module):
+    target = MagicMock()
+    target.inferred_signature = _function(module.total).inferred_signature
+    target.callable.__module__ = "collections.abc"
+
+    cards = extract_mock_dependency(_context(target, module.total))
+
+    assert [card.detail[0] for card in cards] == ["values"]
+
+
 def test_mock_dependency(module):
     target = _function(module.copy)
     executions = [

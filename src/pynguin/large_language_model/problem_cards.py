@@ -182,9 +182,12 @@ def _is_subclass(candidate: type, base: type) -> bool:
         return False
 
 
-def _is_standard_library(raw: type) -> bool:
-    # Builtin and standard-library types have well-known concrete implementations.
-    return raw.__module__.split(".", 1)[0] in sys.stdlib_module_names
+def _is_standard_library(raw: type, target: GenericCallableAccessibleObject) -> bool:
+    # Builtin and standard-library types have well-known concrete implementations,
+    # unless the subject under test is itself part of the standard library.
+    package = raw.__module__.split(".", 1)[0]
+    target_package = getattr(target.callable, "__module__", "").split(".", 1)[0]
+    return package in sys.stdlib_module_names and package != target_package
 
 
 def _target_name(target: GenericCallableAccessibleObject) -> str:
@@ -539,7 +542,7 @@ def _setup_types(target: GenericCallableAccessibleObject) -> list[type]:
         if parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
             continue
         raw = _raw_type(parameter_type)
-        if raw is not None and not _is_standard_library(raw) and raw not in needed:
+        if raw is not None and not _is_standard_library(raw, target) and raw not in needed:
             needed.append(raw)
     return needed
 
@@ -639,7 +642,7 @@ def extract_mock_dependency(context: ProblemCardContext) -> list[ProblemCard]:
             if (
                 raw is None
                 or not _is_abstract(raw)
-                or _is_standard_library(raw)
+                or _is_standard_library(raw, context.target)
                 or any(_is_subclass(seen, raw) for seen in observed.get(name, ()))
             ):
                 continue
