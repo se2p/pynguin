@@ -245,6 +245,21 @@ class ElementVisibility(str, enum.Enum):
     underscore, including name-mangled)."""
 
 
+class ContextRepresentation(str, enum.Enum):
+    """How the module under test is represented in search-time LLM prompts."""
+
+    SOURCE = "SOURCE"
+    """The module's full source code (default)."""
+
+    SIGNATURES = "SIGNATURES"
+    """Module, class and function signatures with type hints and the first line of
+    their docstrings, without function bodies."""
+
+    STUB = "STUB"
+    """A ``.pyi``-style stub: a stub file next to the module or from typeshed when
+    available, otherwise one generated from the module's source."""
+
+
 class StatisticsBackend(str, enum.Enum):
     """The different available statistics backends to write statistics."""
 
@@ -1268,9 +1283,20 @@ class LLMConfiguration:
     is configured; set to <= 0 to disable the guard."""
 
     max_context_chars: int = 64000
-    """Maximum number of characters of module source code sent to the LLM.  Coverage
-    gains saturate beyond this budget while token consumption keeps growing, so the
-    source is truncated to this length.  Set to <= 0 to disable truncation."""
+    """Maximum number of characters of module context sent to the LLM.  Coverage
+    gains saturate beyond this budget while token consumption keeps growing.  For
+    the search-time prompts (seeding, uncovered targets, stall, producer and pool
+    enrichment) a larger context is reduced in stages until it fits: comments are
+    stripped, then function bodies are replaced by ``...`` (those of callables that
+    are not targets of the query first), and finally the context is truncated.  Other
+    prompts truncate the source directly.  Set to <= 0 to disable the budget."""
+
+    context_representation: ContextRepresentation = ContextRepresentation.SOURCE
+    """How the module under test is represented in the search-time prompts (seeding,
+    uncovered targets, stall, producer and pool enrichment).  ``SOURCE`` sends the
+    source code, ``SIGNATURES`` only the signatures and first docstring lines, and
+    ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
+    from the imported module are sent instead."""
 
     max_retries: int = 8
     """The maximum number of retries for LLM requests."""

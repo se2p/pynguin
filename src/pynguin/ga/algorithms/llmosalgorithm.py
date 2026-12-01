@@ -56,7 +56,7 @@ from pynguin.large_language_model.targets import (
     goals_of_targets,
     source_range,
 )
-from pynguin.large_language_model.tracing import CallPurpose, count
+from pynguin.large_language_model.tracing import CallPurpose, count, reset_context_chars
 from pynguin.utils.exceptions import ConstructionFailedException
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
@@ -768,6 +768,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     def _reset_llm_statistics() -> None:
         """Starts the search-time LLM statistics at zero, so they are always reported."""
         reset_statement_ratio()
+        reset_context_chars()
         for variable in (
             RuntimeVariable.LLMCallsSucceeded,
             RuntimeVariable.LLMCallsFailed,
