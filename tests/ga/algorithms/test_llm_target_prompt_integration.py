@@ -64,7 +64,8 @@ def test_lldynamosa_prompt_lists_uncovered_goals(tmp_path: pathlib.Path) -> None
         if call.args[0] == RuntimeVariable.LLMProblemCardStats
     ]
     assert len(card_stats) == 1
-    assert "CDG_BOTTLENECK=" in card_stats[0]
+    for card_type in config.ProblemCardType:
+        assert f"{card_type.value}=" in card_stats[0]
     prompt = prompts[0]
     assert "- The function difficult_branches" in prompt
     # Random inputs essentially never hit x == 1337, the condition on line 10.

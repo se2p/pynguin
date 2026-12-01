@@ -6,7 +6,10 @@
 #
 """One small callable per problem card type."""
 
+import abc
+
 from pathlib import Path
+from typing import Protocol
 
 
 def never_called(value: int) -> int:
@@ -48,3 +51,28 @@ def describe(value: int | str | None) -> str:
 
 def read_config(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
+
+
+class Reader(abc.ABC):
+    @abc.abstractmethod
+    def read(self) -> str: ...
+
+
+class Sink(Protocol):
+    def write(self, text: str) -> None: ...
+
+
+class FileReader(Reader):
+    def read(self) -> str:
+        return "content"
+
+
+def copy(reader: Reader, sink: Sink | None) -> int:
+    text = reader.read()
+    if sink is not None:
+        sink.write(text)
+    return len(text)
+
+
+def transfer(source: Account, amount: int) -> int:
+    return source.withdraw(amount)

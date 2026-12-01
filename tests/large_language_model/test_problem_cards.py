@@ -32,12 +32,15 @@ from pynguin.large_language_model.problem_cards import (
     extract_cdg_bottleneck,
     extract_environment_barrier,
     extract_exception_barrier,
+    extract_mock_dependency,
+    extract_reachability_barrier,
+    extract_state_diversification,
     extract_type_never_attempted,
     extract_unreached_callable,
 )
 from pynguin.testcase.execution_result import ExecutionResult
 from pynguin.testcase.testcase import Statement, TestCase
-from pynguin.utils.generic.genericaccessibleobject import GenericFunction
+from pynguin.utils.generic.genericaccessibleobject import GenericFunction, GenericMethod
 from pynguin.utils.report import CoverageEntry, LineAnnotation
 
 if TYPE_CHECKING:
@@ -54,6 +57,13 @@ def module() -> types.ModuleType:
 def _function(function) -> GenericFunction:
     signature = TypeSystem().infer_type_info(function, HintInference())
     return GenericFunction(function, signature)
+
+
+def _method(cls, name: str) -> GenericMethod:
+    type_system = TypeSystem()
+    method = getattr(cls, name)
+    signature = type_system.infer_type_info(method, HintInference())
+    return GenericMethod(type_system.to_type_info(cls), method, signature, method_name=name)
 
 
 def _range(function) -> tuple[int, int]:
@@ -330,6 +340,200 @@ def test_exception_barrier_survives_unprintable_exception(module):
     )
 
     assert "raises _UnprintableError --" in cards[0].text
+
+
+def test_reachability_barrier_for_method(module):
+    target = _method(module.Account, "withdraw")
+    executions = [
+        _execution(
+            _statement("int_0 = 5", bound_type=int),
+            _statement("str_0 = 'x'", bound_type=str),
+            _statement("account_0 = Account(int_0)", bound_type=module.Account),
+            _statement("int_1 = sign(int_0)", bound_type=int),
+        ),
+        _execution(
+            _statement("account_0 = Account(3)", bound_type=module.Account),
+            _statement("int_0 = sign(1)", bound_type=int),
+        ),
+    ]
+
+    cards = extract_reachability_barrier(
+        _context(target, module.Account.withdraw, executions=executions)
+    )
+
+    assert [card.type for card in cards] == [ProblemCardType.REACHABILITY_BARRIER]
+    assert "`account_0 = Account(3)`" in cards[0].text
+    assert "append a call of `withdraw`" in cards[0].text
+
+
+def test_reachability_barrier_for_class_typed_argument(module):
+    target = _function(module.transfer)
+    executions = [
+        _execution(
+            _statement("account_0 = Account(3)", bound_type=module.Account),
+            _statement("int_0 = account_0.withdraw(1)", bound_type=int),
+        )
+    ]
+
+    cards = extract_reachability_barrier(_context(target, module.transfer, executions=executions))
+
+    assert [card.type for card in cards] == [ProblemCardType.REACHABILITY_BARRIER]
+    assert "append a call of `transfer`" in cards[0].text
+
+
+def test_no_reachability_barrier_when_a_test_reaches_the_call(module):
+    target = _method(module.Account, "withdraw")
+    setup_only = _execution(_statement("account_0 = Account(3)", bound_type=module.Account))
+    calling = _execution(
+        _statement("account_0 = Account(3)", bound_type=module.Account),
+        _statement("int_0 = account_0.withdraw(1)", accessible=target),
+    )
+
+    assert (
+        extract_reachability_barrier(
+            _context(target, module.Account.withdraw, executions=[setup_only, calling])
+        )
+        == []
+    )
+
+
+def test_no_reachability_barrier_without_setup(module):
+    account = _method(module.Account, "withdraw")
+    failed_setup = _execution(
+        _statement("account_0 = Account(-1)", bound_type=module.Account),
+        raised={0: ValueError("negative balance")},
+    )
+    builtin_only = _function(module.sign)
+    integers = _execution(_statement("int_0 = 5", bound_type=int))
+
+    assert (
+        extract_reachability_barrier(
+            _context(account, module.Account.withdraw, executions=[failed_setup])
+        )
+        == []
+    )
+    assert (
+        extract_reachability_barrier(_context(builtin_only, module.sign, executions=[integers]))
+        == []
+    )
+
+
+def test_mock_dependency(module):
+    target = _function(module.copy)
+    executions = [
+        _execution(
+            _statement("reader_0 = FileReader()", bound_type=module.FileReader),
+            _statement("int_0 = copy(reader_0, None)", accessible=target),
+        )
+    ]
+
+    cards = extract_mock_dependency(_context(target, module.copy, executions=executions))
+
+    assert [card.detail for card in cards] == [("sink", module.__name__, "Sink")]
+    assert "`unittest.mock` object for `Sink`" in cards[0].text
+
+
+def test_mock_dependency_counts_only_reached_calls(module):
+    target = _function(module.copy)
+    executions = [
+        _execution(
+            _statement("reader_0 = FileReader()", bound_type=module.FileReader),
+            _statement("sink_0 = MagicMock()", bound_type=module.Sink),
+            _statement("int_0 = copy(reader_0, sink_0)", accessible=target),
+            raised={0: RuntimeError("boom")},
+        )
+    ]
+
+    cards = extract_mock_dependency(_context(target, module.copy, executions=executions))
+
+    assert [card.detail[0] for card in cards] == ["reader", "sink"]
+
+
+def test_no_mock_dependency_when_tests_pass_implementations(module):
+    target = _function(module.copy)
+    executions = [
+        _execution(
+            _statement("reader_0 = FileReader()", bound_type=module.FileReader),
+            _statement("sink_0 = MagicMock()", bound_type=module.Sink),
+            _statement("int_0 = copy(reader_0, sink=sink_0)", accessible=target),
+        )
+    ]
+
+    assert extract_mock_dependency(_context(target, module.copy, executions=executions)) == []
+    assert extract_mock_dependency(_context(_function(module.sign), module.sign)) == []
+
+
+def _sign_calls(target, *values: int) -> list[tuple[TestCase, ExecutionResult]]:
+    return [
+        _execution(
+            _statement(f"int_0 = {value}", bound_type=int),
+            _statement("int_1 = sign(int_0)", accessible=target),
+        )
+        for value in values
+    ]
+
+
+def test_state_diversification(module):
+    target = _function(module.sign)
+    condition = _line_of(module.sign, "if value > 0")
+    uncovered = [_annotation(condition, 3, 2, branches=(2, 1))]
+
+    cards = extract_state_diversification(
+        _context(
+            target,
+            module.sign,
+            line_annotations=uncovered,
+            executions=_sign_calls(target, 5, 5, 5),
+        )
+    )
+
+    assert [card.type for card in cards] == [ProblemCardType.STATE_DIVERSIFICATION]
+    assert "the 3 tests that call it use near-identical inputs" in cards[0].text
+    assert "`int_1 = sign(int_0)`" in cards[0].text
+
+
+def test_no_state_diversification(module):
+    target = _function(module.sign)
+    condition = _line_of(module.sign, "if value > 0")
+    uncovered = [_annotation(condition, 3, 2, branches=(2, 1))]
+    covered = [_annotation(condition, 3, 3, branches=(2, 2))]
+
+    def extract(annotations, executions):
+        return extract_state_diversification(
+            _context(target, module.sign, line_annotations=annotations, executions=executions)
+        )
+
+    assert extract(uncovered, _sign_calls(target, 5, -5)) == []
+    assert extract(uncovered, _sign_calls(target, 5)) == []
+    assert extract(covered, _sign_calls(target, 5, 5)) == []
+
+
+def test_default_card_types_are_unchanged():
+    assert config.LLMConfiguration().problem_cards == [
+        ProblemCardType.UNREACHED_CALLABLE,
+        ProblemCardType.BRANCH_POLARITY_GAP,
+    ]
+
+
+def test_builder_stats_include_new_card_types(module):
+    target = _method(module.Account, "withdraw")
+    context = _context(
+        target,
+        module.Account.withdraw,
+        executions=[_execution(_statement("account_0 = Account(3)", bound_type=module.Account))],
+    )
+    builder = ProblemCardBuilder([
+        ProblemCardType.REACHABILITY_BARRIER,
+        ProblemCardType.MOCK_DEPENDENCY,
+        ProblemCardType.STATE_DIVERSIFICATION,
+    ])
+
+    builder.build([context])
+
+    assert builder.format_stats() == (
+        "REACHABILITY_BARRIER=1/1/0/0/0/0;MOCK_DEPENDENCY=0/0/0/0/0/0;"
+        "STATE_DIVERSIFICATION=0/0/0/0/0/0"
+    )
 
 
 def _card(card_type, target, detail) -> ProblemCard:
