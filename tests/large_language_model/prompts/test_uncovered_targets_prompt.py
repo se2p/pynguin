@@ -212,7 +212,7 @@ def test_build_prompt_shows_population_tests(module_info):
 
     assert prompt.population_test_ids == ["id1", "id2"]
     assert "### Existing tests" in result
-    assert "`module_` in them stands for the module" in result
+    assert "`module_` stands for the" in result
     assert (
         "```python\n"
         "# Calls the function foo. Covers line 3, line 4 (True). "

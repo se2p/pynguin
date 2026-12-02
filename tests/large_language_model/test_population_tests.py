@@ -14,6 +14,7 @@ import pytest
 import pynguin.configuration as config
 import pynguin.ga.coveragegoals as bg
 from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
+from pynguin.large_language_model import population_tests
 from pynguin.large_language_model.population_tests import (
     PopulationTest,
     context_budget,
@@ -34,6 +35,16 @@ def _branch_goal(predicate_id: int, *, value: bool) -> MagicMock:
     fitness = MagicMock(name=f"branch{predicate_id}{value}")
     fitness.goal = bg.BranchGoal(0, predicate_id, value=value)
     return fitness
+
+
+UNLISTED = MagicMock(name="unlisted")
+
+
+@pytest.fixture(autouse=True)
+def _describable(monkeypatch):
+    monkeypatch.setattr(
+        population_tests, "describe_callable", lambda gao: None if gao is UNLISTED else "f"
+    )
 
 
 @pytest.fixture
@@ -66,11 +77,13 @@ def _chromosome(
     changed: bool = False,
     raised_at: int | None = None,
     exception: BaseException | None = None,
+    timed_out: bool = False,
 ) -> MagicMock:
     values = fitness or {}
     chromosome = MagicMock(name=code)
     chromosome.changed = changed
     result = MagicMock()
+    result.timeout = timed_out
     result.get_first_position_of_thrown_exception.return_value = raised_at
     result.exceptions = {raised_at: exception}
     chromosome.get_last_execution_result.return_value = result if executed else None
@@ -258,3 +271,30 @@ def test_select_ignores_calls_after_the_raising_statement(subject_properties):
     )
 
     assert _select([chromosome], subject_properties) == {}
+
+
+def test_select_skips_timed_out_tests_and_unlisted_targets(subject_properties):
+    timed_out = _chromosome("timed_out", calls=(TARGET,), timed_out=True)
+    unlisted = _chromosome("unlisted", calls=(UNLISTED,))
+
+    selected = select_population_tests(
+        {**RANGES, UNLISTED: (40, 50)},
+        [timed_out, unlisted],
+        GOALS,
+        set(GOALS),
+        subject_properties,
+        set(),
+        limit=5,
+        max_chars=0,
+    )
+
+    assert selected == {}
+
+
+def test_select_lets_targets_take_turns(subject_properties):
+    target_tests = [_chromosome(f"t{index}", calls=(TARGET,)) for index in range(3)]
+    other_test = _chromosome("o", calls=(OTHER,), size=9)
+
+    selected = _select([*target_tests, other_test], subject_properties, limit=2)
+
+    assert _codes(selected) == {TARGET: ["t0"], OTHER: ["o"]}

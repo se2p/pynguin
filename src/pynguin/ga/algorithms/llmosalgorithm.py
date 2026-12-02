@@ -63,7 +63,6 @@ from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
-    describe_callable,
     goals_of_targets,
     source_range,
 )
@@ -1223,8 +1222,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if llm_config.prompt_population_tests <= 0:
             return {}
         return select_population_tests(
-            # Only callables the prompt lists can show tests.
-            {gao: rng for gao, rng in ranges.items() if describe_callable(gao) is not None},
+            ranges,
             [*self._population, *self._archive.solutions],
             self._test_case_fitness_functions,
             set(self._uncovered_goals_for_targeting()),

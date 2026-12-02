@@ -21,8 +21,9 @@ user_message_template: |
   These tests from Pynguin's current search come closest to the uncovered callables.
   Each comment names the callable a test is shown for, which of its goals the test
   already covers, and the uncovered goal it comes closest to. The tests carry no
-  assertions{% if module_alias %}, and `{{ module_alias }}` in them stands for the module
-  under test{% endif %}.
+  assertions and no imports: {% if module_alias %}`{{ module_alias }}` stands for the
+  module under test, {% endif %}bare names are members of the module under test or
+  builtins, and `MagicMock` is `unittest.mock.MagicMock`.
   ```python
   {{ population_tests | join("\n\n") }}
   ```

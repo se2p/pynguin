@@ -117,7 +117,7 @@ def test_lldynamosa_prompt_shows_population_tests(tmp_path: pathlib.Path) -> Non
     assert len(prompts) == 1
     prompt = prompts[0]
     assert "### Existing tests" in prompt
-    assert "`difficult_` in them stands for the module" in prompt
+    assert "`difficult_` stands for the" in prompt
     assert prompt.count("# Calls the function difficult_branches.") == 2
     assert "difficult_.difficult_branches(" in prompt
     assert prompt.count("def test_existing_") == 2

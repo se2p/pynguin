@@ -22,7 +22,11 @@ from typing import TYPE_CHECKING, cast
 import libcst as cst
 
 import pynguin.configuration as config
-from pynguin.large_language_model.targets import format_goals, goals_by_target
+from pynguin.large_language_model.targets import (
+    describe_callable,
+    format_goals,
+    goals_by_target,
+)
 from pynguin.utils.naming import canonical_module_name, get_module_alias
 
 if TYPE_CHECKING:
@@ -179,8 +183,8 @@ class _Candidate:
     distance: float
     nearest: ff.FitnessFunction | None
 
-    def key(self, has_card: bool) -> tuple[bool, bool, float, int]:  # noqa: FBT001
-        return (has_card, not self.calls_target, self.distance, self.chromosome.size())
+    def key(self) -> tuple[bool, float, int]:
+        return (not self.calls_target, self.distance, self.chromosome.size())
 
 
 def _candidate(
@@ -215,6 +219,51 @@ def _render(
     )
 
 
+def _rank(
+    ranges: Mapping[GenericCallableAccessibleObject, tuple[int, int]],
+    chromosomes: Iterable[tcc.TestCaseChromosome],
+    goals_of: Mapping[GenericCallableAccessibleObject, list[ff.FitnessFunction]],
+    uncovered_goals: Collection[ff.FitnessFunction],
+) -> dict[GenericCallableAccessibleObject, list[_Candidate]]:
+    """Ranks the relevant tests of each target that the prompt lists.
+
+    Args:
+        ranges: The source range of each target.
+        chromosomes: The tests; only executed, unchanged ones that did not time out
+            count.
+        goals_of: The goals of each target.
+        uncovered_goals: The goals that are still uncovered.
+
+    Returns:
+        Per target with a relevant test, its relevant tests, most relevant first.
+    """
+    executed = {
+        id(chromosome): chromosome
+        for chromosome in chromosomes
+        if not chromosome.changed
+        and (result := chromosome.get_last_execution_result()) is not None
+        and not result.timeout
+    }
+    ranked: dict[GenericCallableAccessibleObject, list[_Candidate]] = {}
+    for target in ranges:
+        if describe_callable(target) is None:
+            continue  # The prompt does not list it.
+        candidates = [
+            candidate
+            for chromosome in executed.values()
+            if (
+                candidate := _candidate(
+                    chromosome, target, goals_of.get(target, []), uncovered_goals
+                )
+            ).calls_target
+            or candidate.reaches_target
+        ]
+        if candidates:
+            # Stable: ties keep the order of the population.
+            ranked[target] = sorted(candidates, key=_Candidate.key)
+    return ranked
+
+
 def select_population_tests(  # noqa: PLR0917
     ranges: Mapping[GenericCallableAccessibleObject, tuple[int, int]],
     chromosomes: Iterable[tcc.TestCaseChromosome],
@@ -229,11 +278,11 @@ def select_population_tests(  # noqa: PLR0917
     """Chooses the population tests that are most relevant to the targets of a query.
 
     Only tests that call a target or cover one of its goals (so they reach its code)
-    are relevant to it. Targets without a problem card come first, so a target the
-    cards cannot explain gets tests instead. Per target, tests that call it come
-    first, then those with the smallest fitness on one of its uncovered goals, then
-    those with fewer statements. Each test is shown once, for the target it is most
-    relevant to.
+    are relevant to it, and only targets the prompt lists get tests. Per target, tests
+    that call it come first, then those with the smallest fitness on one of its
+    uncovered goals, then those with fewer statements. The targets take turns, those
+    without a problem card first, so a target the cards cannot explain gets tests
+    instead. Each test is shown once; tests whose last run timed out are not shown.
 
     Args:
         ranges: The source range of each target.
@@ -253,38 +302,43 @@ def select_population_tests(  # noqa: PLR0917
     if limit <= 0 or not ranges:
         return {}
     goals_of, locations = goals_by_target(ranges, goals, subject_properties)
-    executed = {
-        id(chromosome): chromosome
-        for chromosome in chromosomes
-        if not chromosome.changed and chromosome.get_last_execution_result() is not None
-    }
-    ranked: list[tuple[tuple[bool, bool, float, int], _Candidate]] = []
-    for target in ranges:
-        goals_of_target = goals_of.get(target, [])
-        for chromosome in executed.values():
-            candidate = _candidate(chromosome, target, goals_of_target, uncovered_goals)
-            if candidate.calls_target or candidate.reaches_target:
-                ranked.append((candidate.key(target in with_cards), candidate))
-    ranked.sort(key=itemgetter(0))  # Stable: ties keep the order of the targets.
-
+    ranked = _rank(ranges, chromosomes, goals_of, uncovered_goals)
     chosen: dict[GenericCallableAccessibleObject, list[PopulationTest]] = {}
     shown: set[int] = set()
     shown_code: set[str] = set()
     chars = 0
-    for _, candidate in ranked:
-        if len(shown) >= limit:
-            break
+
+    def take(candidate: _Candidate) -> bool:
+        nonlocal chars
         if id(candidate.chromosome) in shown:
-            continue
+            return False
         test = _render(candidate, goals_of.get(candidate.target, ()), locations)
         # The callable's name in the label is not known here, so it is not counted.
         length = len(test.render(len(shown) + 1, "")) + 2
         if test.code in shown_code or (max_chars > 0 and chars + length > max_chars):
-            continue
+            return False
         shown.add(id(candidate.chromosome))
         shown_code.add(test.code)
         chars += length
         chosen.setdefault(candidate.target, []).append(test)
+        return True
+
+    # Round-robin over the targets, those without a problem card first, so that one
+    # target with many relevant tests does not take every slot.
+    for with_card in (False, True):
+        queues = {
+            target: iter(candidates)
+            for target, candidates in sorted(
+                ranked.items(), key=lambda item: _Candidate.key(item[1][0])
+            )
+            if (target in with_cards) == with_card
+        }
+        while queues and len(shown) < limit:
+            for target, queue in list(queues.items()):
+                if len(shown) >= limit:
+                    break
+                if not any(take(candidate) for candidate in queue):
+                    del queues[target]
     return {target: tuple(tests) for target, tests in chosen.items()}
 
 
