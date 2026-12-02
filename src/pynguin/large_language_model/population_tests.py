@@ -102,12 +102,13 @@ def _exception_name(exception: BaseException) -> str:
     Returns:
         The bare name for a builtin, the name under the module alias for a type of
         the module under test, the dotted path for another importable type, and
-        ``Exception`` for a type that cannot be named (e.g. a local class).
+        ``Exception`` (``BaseException`` for a type outside that hierarchy) for a
+        type that cannot be named (e.g. a local class).
     """
     exception_type = type(exception)
     module, name = exception_type.__module__, exception_type.__qualname__
     if "<locals>" in name:
-        return "Exception"
+        return "Exception" if isinstance(exception, Exception) else "BaseException"
     if module == "builtins":
         return name
     module_name = config.configuration.module_name
@@ -315,7 +316,9 @@ def select_population_tests(  # noqa: PLR0917
         test = _render(candidate, goals_of.get(candidate.target, ()), locations)
         # The callable's name in the label is not known here, so it is not counted.
         length = len(test.render(len(shown) + 1, "")) + 2
-        if test.code in shown_code or (max_chars > 0 and chars + length > max_chars):
+        # A test containing a code fence would break the prompt's code block.
+        too_long = max_chars > 0 and chars + length > max_chars
+        if test.code in shown_code or "```" in test.code or too_long:
             return False
         shown.add(id(candidate.chromosome))
         shown_code.add(test.code)

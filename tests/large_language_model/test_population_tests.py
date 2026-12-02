@@ -298,3 +298,20 @@ def test_select_lets_targets_take_turns(subject_properties):
     selected = _select([*target_tests, other_test], subject_properties, limit=2)
 
     assert _codes(selected) == {TARGET: ["t0"], OTHER: ["o"]}
+
+
+def test_select_skips_tests_with_a_code_fence(subject_properties):
+    fenced = _chromosome("a = '```'", calls=(TARGET,))
+
+    assert _select([fenced], subject_properties) == {}
+
+
+def test_select_names_local_base_exceptions_by_base_exception(subject_properties):
+    class Stop(BaseException):
+        pass
+
+    chromosome = _chromosome("d = g()", calls=(TARGET,), raised_at=0, exception=Stop())
+
+    (test,) = _select([chromosome], subject_properties)[TARGET]
+
+    assert test.code == "with pytest.raises(BaseException):\n    d = g()\n"
