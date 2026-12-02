@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import pynguin.configuration as config
 import pynguin.ga.algorithms.llmosalgorithm as llmosa_module
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.ga.testsuitechromosome as tsc
@@ -18,6 +19,9 @@ import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
 from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition
 from pynguin.large_language_model.llmagent import LLMAgent
+from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
+from pynguin.large_language_model.targets import TargetDiagnosis
+from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
@@ -48,7 +52,8 @@ def llmosa_algorithm():
         mock_model = MagicMock()
         mock_model.llm_calls_counter = 0
         mock_model.llm_test_case_handler = MagicMock()
-        mock_model.call_llm_for_uncovered_targets = MagicMock(return_value="test response")
+        # Repair is off by default (repair_attempts=0).
+        mock_model.llm_test_case_handler.repair_chromosomes.return_value = None
         mock_llm_agent.return_value = mock_model
 
         algorithm = LLMOSAAlgorithm()
@@ -95,7 +100,7 @@ def test_target_initial_uncovered_goals_no_llm_call(llmosa_algorithm):
     llmosa_algorithm._target_initial_uncovered_goals()
 
     # Assert
-    llmosa_algorithm.model.call_llm_for_uncovered_targets.assert_not_called()
+    llmosa_algorithm.model.llm_test_case_handler.generate_chromosomes.assert_not_called()
 
 
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
@@ -103,6 +108,7 @@ def test_target_initial_uncovered_goals_with_llm_call(mock_config, llmosa_algori
     """Tests that LLM call is made when coverage is less than 1.0 and config is set."""
     # Setup
     mock_config.configuration.large_language_model.call_llm_for_uncovered_targets = True
+    mock_config.configuration.search_algorithm = config.SearchAlgorithmConfiguration()
     test_suite_before = MagicMock(spec=tsc.TestSuiteChromosome)
     test_suite_before.get_coverage.return_value = 0.5
     test_suite_after = MagicMock(spec=tsc.TestSuiteChromosome)
@@ -113,7 +119,9 @@ def test_target_initial_uncovered_goals_with_llm_call(mock_config, llmosa_algori
     )
     raw_chromosomes = [MagicMock(spec=tcc.TestCaseChromosome)]
     llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.5}, {}))
-    llmosa_algorithm._query_llm_for_targets = MagicMock(return_value=raw_chromosomes)
+    llmosa_algorithm._query_llm_for_targets = MagicMock(
+        return_value=LLMGeneration(chromosomes=raw_chromosomes)
+    )
     llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=raw_chromosomes)
 
     # Execute
@@ -135,6 +143,7 @@ def test_target_initial_uncovered_goals_filters_crashing_tests(mock_config, llmo
     """Tests that crashing/timing-out LLM test cases are dropped before population merge."""
     # Setup
     mock_config.configuration.large_language_model.call_llm_for_uncovered_targets = True
+    mock_config.configuration.search_algorithm = config.SearchAlgorithmConfiguration()
     test_suite = MagicMock(spec=tsc.TestSuiteChromosome)
     test_suite.get_coverage.return_value = 0.5
     llmosa_algorithm.create_test_suite = MagicMock(return_value=test_suite)
@@ -144,7 +153,9 @@ def test_target_initial_uncovered_goals_filters_crashing_tests(mock_config, llmo
         MagicMock(spec=tcc.TestCaseChromosome),
     ]
     llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.5}, {}))
-    llmosa_algorithm._query_llm_for_targets = MagicMock(return_value=raw_chromosomes)
+    llmosa_algorithm._query_llm_for_targets = MagicMock(
+        return_value=LLMGeneration(chromosomes=raw_chromosomes)
+    )
     # Only the second chromosome survives filtering (e.g. the first crashed).
     llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=raw_chromosomes[1:])
     llmosa_algorithm._population = []
@@ -161,8 +172,11 @@ def test_target_initial_uncovered_goals_filters_crashing_tests(mock_config, llmo
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
 def test_generate_tests_with_llm_on_stall(mock_config, llmosa_algorithm):
     """Tests the generate_tests method with LLM intervention on stall detection."""
+    mock_config.configuration.large_language_model.async_producer = False
     # Setup
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = True
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
     mock_config.configuration.large_language_model.max_llm_interventions = 2
     mock_config.configuration.large_language_model.max_plateau_len = 1
     # Use the iteration-count fallback (window <= 0) and disable the late-budget guard
@@ -230,7 +244,7 @@ def test_target_uncovered_callables(mock_get_coverage_report, llmosa_algorithm):
     # Setup mock for test case chromosomes
     test_chromosome = MagicMock(spec=tcc.TestCaseChromosome)
     handler = llmosa_algorithm.model.llm_test_case_handler
-    handler.get_test_case_chromosomes_from_llm_results.return_value = [test_chromosome]
+    handler.generate_chromosomes.return_value = LLMGeneration(chromosomes=[test_chromosome])
 
     with patch("pynguin.ga.algorithms.llmosalgorithm.config") as mock_config:
         mock_config.configuration.large_language_model.coverage_threshold = 0.8
@@ -242,9 +256,9 @@ def test_target_uncovered_callables(mock_get_coverage_report, llmosa_algorithm):
     # Assert
     assert len(result) == 1
     assert result[0] == test_chromosome
-    llmosa_algorithm.model.call_llm_for_uncovered_targets.assert_called_once()
+    llmosa_algorithm.model.build_uncovered_targets_prompt.assert_called_once()
     handler = llmosa_algorithm.model.llm_test_case_handler
-    handler.get_test_case_chromosomes_from_llm_results.assert_called_once()
+    handler.generate_chromosomes.assert_called_once()
 
 
 @patch("pynguin.ga.algorithms.llmosalgorithm.get_coverage_report")
@@ -282,7 +296,6 @@ def test_coverage_in_range(mock_get_coverage_report, llmosa_algorithm):
 
     # Mock other necessary objects
     llmosa_algorithm.test_cluster.accessible_objects_under_test = []
-    llmosa_algorithm.model.call_llm_for_uncovered_targets.return_value = []
     handler = llmosa_algorithm.model.llm_test_case_handler
     handler.get_test_case_chromosomes_from_llm_results.return_value = []
 
@@ -370,7 +383,6 @@ def test_calculate_gao_coverage_map(
 
     # Mock other necessary objects
     llmosa_algorithm.model = MagicMock()
-    llmosa_algorithm.model.call_llm_for_uncovered_targets.return_value = []
     handler = llmosa_algorithm.model.llm_test_case_handler
     handler.get_test_case_chromosomes_from_llm_results.return_value = []
 
@@ -466,50 +478,6 @@ def test_get_random_population_non_hybrid(mock_config, llmosa_algorithm):
     )
 
 
-def _annotation(line_no, existing, covered, br_existing=0, br_covered=0):
-    return LineAnnotation(
-        line_no=line_no,
-        total=CoverageEntry(existing=existing, covered=covered),
-        branches=CoverageEntry(existing=br_existing, covered=br_covered),
-        branchless_code_objects=CoverageEntry(existing=0, covered=0),
-        lines=CoverageEntry(existing=0, covered=0),
-    )
-
-
-@patch("pynguin.ga.algorithms.llmosalgorithm.inspect.getsourcelines")
-def test_diagnose_callable_never_reached(mock_getsourcelines, llmosa_algorithm):
-    mock_getsourcelines.return_value = (["l1", "l2"], 10)  # lines 10-11
-    annotations = [_annotation(10, 3, 0), _annotation(11, 2, 0)]
-    gao = MagicMock(spec=GenericCallableAccessibleObject)
-    hint = llmosa_algorithm._diagnose_callable(gao, annotations)
-    assert "never reached" in hint
-
-
-@patch("pynguin.ga.algorithms.llmosalgorithm.inspect.getsourcelines")
-def test_diagnose_callable_branch_polarity(mock_getsourcelines, llmosa_algorithm):
-    mock_getsourcelines.return_value = (["l1", "l2"], 10)
-    # Reached (covered > 0) but a branch on line 10 only took one of two outcomes.
-    annotations = [_annotation(10, 3, 2, br_existing=2, br_covered=1), _annotation(11, 2, 2)]
-    gao = MagicMock(spec=GenericCallableAccessibleObject)
-    hint = llmosa_algorithm._diagnose_callable(gao, annotations)
-    assert "only took one outcome" in hint
-    assert "10" in hint
-
-
-@patch("pynguin.ga.algorithms.llmosalgorithm.inspect.getsourcelines")
-def test_diagnose_callable_no_hint_when_covered(mock_getsourcelines, llmosa_algorithm):
-    mock_getsourcelines.return_value = (["l1"], 10)
-    annotations = [_annotation(10, 3, 3, br_existing=2, br_covered=2)]
-    gao = MagicMock(spec=GenericCallableAccessibleObject)
-    assert not llmosa_algorithm._diagnose_callable(gao, annotations)
-
-
-@patch("pynguin.ga.algorithms.llmosalgorithm.inspect.getsourcelines", side_effect=OSError)
-def test_diagnose_callable_unavailable_source(mock_getsourcelines, llmosa_algorithm):  # noqa: ARG001
-    gao = MagicMock(spec=GenericCallableAccessibleObject)
-    assert not llmosa_algorithm._diagnose_callable(gao, [])
-
-
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
 def test_enough_budget_for_llm_guard_disabled(mock_config, llmosa_algorithm):
     mock_config.configuration.large_language_model.min_remaining_budget_for_llm = -1
@@ -560,25 +528,29 @@ def test_breed_next_generation(llmosa_algorithm):
 
 
 def test_generate_initial_llm_test_cases_none(llmosa_algorithm):
-    llmosa_algorithm.model.generate_tests_for_module_under_test.return_value = None
+    handler = llmosa_algorithm.model.llm_test_case_handler
+    handler.generate_chromosomes.return_value = LLMGeneration(chromosomes=[], response=None)
     result = llmosa_algorithm._generate_initial_llm_test_cases()
-    assert result == []
+    assert result.chromosomes == []
     # The silent-timeout failure mode must be logged, not swallowed.
     llmosa_algorithm._logger.warning.assert_called_once()
 
 
 def test_generate_initial_llm_test_cases_success(llmosa_algorithm):
-    llmosa_algorithm.model.generate_tests_for_module_under_test.return_value = "def test_a(): pass"
     fake_chromosomes = [
         MagicMock(spec=tcc.TestCaseChromosome),
         MagicMock(spec=tcc.TestCaseChromosome),
     ]
     handler = llmosa_algorithm.model.llm_test_case_handler
-    handler.get_test_case_chromosomes_from_llm_results.return_value = fake_chromosomes
+    handler.generate_chromosomes.return_value = LLMGeneration(
+        chromosomes=fake_chromosomes, response="def test_a(): pass"
+    )
     with patch.object(stat, "track_output_variable") as mock_track:
         result = llmosa_algorithm._generate_initial_llm_test_cases()
-        assert result == fake_chromosomes
+        assert result.chromosomes == fake_chromosomes
         mock_track.assert_called_once_with(RuntimeVariable.TotalLTCs, 2)
+    _, kwargs = handler.generate_chromosomes.call_args
+    assert kwargs["purpose"] == "initial"
 
 
 def test_filter_working_test_cases(llmosa_algorithm):
@@ -622,7 +594,9 @@ def test_update_archive_with_initial_tests(llmosa_algorithm):
 def test_seed_archive_from_llm(llmosa_algorithm):
     candidates = [MagicMock(spec=tcc.TestCaseChromosome)]
     working = [MagicMock(spec=tcc.TestCaseChromosome)]
-    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(return_value=candidates)
+    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(
+        return_value=LLMGeneration(chromosomes=candidates)
+    )
     llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=working)
     llmosa_algorithm._update_archive_with_initial_tests = MagicMock()
 
@@ -634,7 +608,9 @@ def test_seed_archive_from_llm(llmosa_algorithm):
 
 
 def test_seed_archive_from_llm_empty_cases(llmosa_algorithm):
-    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(return_value=[])
+    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(
+        return_value=LLMGeneration(chromosomes=[])
+    )
     llmosa_algorithm._filter_working_test_cases = MagicMock()
     llmosa_algorithm._update_archive_with_initial_tests = MagicMock()
 
@@ -646,7 +622,9 @@ def test_seed_archive_from_llm_empty_cases(llmosa_algorithm):
 
 def test_seed_archive_from_llm_all_crashing(llmosa_algorithm):
     candidates = [MagicMock(spec=tcc.TestCaseChromosome)]
-    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(return_value=candidates)
+    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(
+        return_value=LLMGeneration(chromosomes=candidates)
+    )
     llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=[])
     llmosa_algorithm._update_archive_with_initial_tests = MagicMock()
 
@@ -668,7 +646,9 @@ def _crashed_chromosome(exceptions):
 def test_seed_archive_from_llm_logs_common_exception(llmosa_algorithm):
     error = ImportError("cannot import name 'is_32bit' from 'croniter'")
     candidates = [_crashed_chromosome({2: error, 5: ValueError()}) for _ in range(3)]
-    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(return_value=candidates)
+    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(
+        return_value=LLMGeneration(chromosomes=candidates)
+    )
     llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=[])
 
     llmosa_algorithm._seed_archive_from_llm()
@@ -679,7 +659,9 @@ def test_seed_archive_from_llm_logs_common_exception(llmosa_algorithm):
 
 def test_seed_archive_from_llm_does_not_log_differing_exceptions(llmosa_algorithm):
     candidates = [_crashed_chromosome({0: ValueError("a")}), _crashed_chromosome({0: KeyError()})]
-    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(return_value=candidates)
+    llmosa_algorithm._generate_initial_llm_test_cases = MagicMock(
+        return_value=LLMGeneration(chromosomes=candidates)
+    )
     llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=[])
 
     llmosa_algorithm._seed_archive_from_llm()
@@ -717,6 +699,8 @@ def test_get_random_population_no_hybrid(mock_config, llmosa_algorithm):
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
 def test_generate_tests_seeds_archive_when_hybrid(mock_config, llmosa_algorithm):
     mock_config.configuration.large_language_model.hybrid_initial_population = True
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
     mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
     llmosa_algorithm.resources_left = MagicMock(return_value=False)
 
@@ -732,6 +716,689 @@ def test_generate_tests_seeds_archive_when_hybrid(mock_config, llmosa_algorithm)
     llmosa_algorithm.generate_tests()
 
     llmosa_algorithm._seed_archive_from_llm.assert_called_once()
+
+
+def _disable_blending(mock_config):
+    search_config = mock_config.configuration.search_algorithm
+    search_config.llm_blend_goal_crossovers = 0
+    search_config.llm_blend_mutants = 0
+    search_config.llm_blend_tournament_crossovers = 0
+
+
+def _stat_value(variable):
+    output_variable = stat.statistics_tracker.output_variables.get(variable.name)
+    return None if output_variable is None else output_variable.value
+
+
+def _executed_chromosome(*, exceptions=None, timeout=False):
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.test_case = MagicMock()
+    chromosome.test_case.to_test_function.return_value.code = "def test_0():\n    pass\n"
+    result = MagicMock()
+    result.exceptions = exceptions or {}
+    result.timeout = timeout
+    chromosome.get_last_execution_result.return_value = result
+    return chromosome
+
+
+def test_execute_and_repair_repairs_failing_chromosomes(llmosa_algorithm):
+    working = _executed_chromosome()
+    failing = _executed_chromosome(exceptions={1: ValueError("bad value")})
+    repaired = _executed_chromosome()
+    generation = LLMGeneration(chromosomes=[working, failing], response="r")
+    repaired_generation = LLMGeneration(chromosomes=[repaired], response="r2", repairs_used=1)
+    handler = llmosa_algorithm.model.llm_test_case_handler
+    handler.repair_chromosomes.side_effect = [repaired_generation]
+    llmosa_algorithm._filter_working_test_cases = MagicMock(side_effect=[[working], [repaired]])
+
+    result = llmosa_algorithm._execute_and_repair(generation)
+
+    assert result == [working, repaired]
+    (call,) = handler.repair_chromosomes.call_args_list
+    assert call.args[0] is generation
+    assert "statement 2 raised ValueError: bad value" in call.args[1]
+    assert call.kwargs["may_repair"] == llmosa_algorithm.resources_left
+
+
+def test_execute_and_repair_stops_when_no_repair_is_allowed(llmosa_algorithm):
+    failing = _executed_chromosome(timeout=True)
+    llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=[])
+
+    result = llmosa_algorithm._execute_and_repair(LLMGeneration(chromosomes=[failing]))
+
+    assert result == []
+    llmosa_algorithm.model.llm_test_case_handler.repair_chromosomes.assert_called_once()
+
+
+def test_describe_failures_lists_errors_and_omits_the_rest():
+    from pynguin.ga.algorithms.llmosalgorithm import (  # noqa: PLC0415
+        _describe_failures,  # noqa: PLC2701
+    )
+
+    failing = [_executed_chromosome(timeout=True)]
+    failing += [_executed_chromosome(exceptions={0: KeyError("k")}) for _ in range(5)]
+    unknown = _executed_chromosome()
+    unknown.get_last_execution_result.return_value = None
+    failing.insert(1, unknown)
+
+    description = _describe_failures(failing)
+
+    assert description.startswith("7 of your tests did not run cleanly")
+    assert "it timed out" in description
+    assert "it raised an exception" in description
+    assert "statement 1 raised KeyError" in description
+    assert "(2 more failing tests omitted.)" in description
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_stall_skipped_for_budget_is_counted(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.max_llm_interventions = -1
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=False)
+
+    llmosa_algorithm._maybe_intervene_on_stall()
+
+    assert _stat_value(RuntimeVariable.LLMStallSkippedBudget) == 1
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_stall_intervention_skips_query_in_flight_without_counting(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.max_llm_interventions = -1
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._llm_query_strategy = MagicMock()
+    llmosa_algorithm._llm_query_strategy.is_in_progress.return_value = True
+    llmosa_algorithm._select_uncovered_targets = MagicMock()
+
+    llmosa_algorithm._maybe_intervene_on_stall()
+
+    llmosa_algorithm._select_uncovered_targets.assert_not_called()
+    # In-flight skips are counted once per query by _poll_and_handle_stall.
+    assert not _stat_value(RuntimeVariable.LLMStallSkippedInFlight)
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_inflight_state_is_cleared_when_background_query_fails(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.async_producer = False
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    strategy = MagicMock()
+    strategy.execute.return_value = None
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock())
+    llmosa_algorithm._inflight_skip_counted = True
+
+    # The background query raised: poll() yields None and nothing is in progress.
+    strategy.poll.return_value = None
+    strategy.is_in_progress.return_value = False
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    assert llmosa_algorithm._inflight_purpose is None
+    assert llmosa_algorithm._inflight_skip_counted is False
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_stall_result_is_counted_when_query_finishes_between_checks(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.async_producer = False
+    _disable_blending(mock_config)
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    finished = False
+    delivered = False
+
+    def poll():
+        nonlocal delivered, finished
+        if finished and not delivered:
+            delivered = True
+            return LLMGeneration(chromosomes=[chromosome])
+        # The background query finishes right after this poll() saw it running.
+        finished = True
+        return None
+
+    def is_in_progress():
+        return not finished
+
+    strategy = MagicMock()
+    strategy.poll.side_effect = poll
+    strategy.is_in_progress.side_effect = is_in_progress
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._inflight_purpose = CallPurpose.STALL
+    llmosa_algorithm._population = []
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert llmosa_algorithm._inflight_purpose is CallPurpose.STALL
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    assert llmosa_algorithm._population == [chromosome]
+    assert _stat_value(RuntimeVariable.LLMStallTestsPublished) == 1
+    assert llmosa_algorithm._inflight_purpose is None
+
+
+def test_execute_and_repair_drops_repeated_working_tests(llmosa_algorithm):
+    working = _executed_chromosome()
+    failing = _executed_chromosome(exceptions={0: ValueError("bad")})
+    repeated = _executed_chromosome()
+    repeated.test_case = working.test_case
+    fixed = _executed_chromosome()
+    generation = LLMGeneration(chromosomes=[working, failing], response="r")
+    handler = llmosa_algorithm.model.llm_test_case_handler
+    handler.repair_chromosomes.side_effect = [
+        LLMGeneration(chromosomes=[repeated, fixed], response="r2", repairs_used=1)
+    ]
+    llmosa_algorithm._filter_working_test_cases = MagicMock(side_effect=[[working], [fixed]])
+
+    result = llmosa_algorithm._execute_and_repair(generation)
+
+    assert result == [working, fixed]
+    second_call = llmosa_algorithm._filter_working_test_cases.call_args_list[1]
+    assert second_call.args[0] == [fixed]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_sync_stall_query_counts_submitted_and_published(mock_config, llmosa_algorithm):
+    _disable_blending(mock_config)
+    mock_config.configuration.large_language_model.max_llm_interventions = -1
+    mock_config.configuration.large_language_model.llm_queries_per_stall = 1
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    chromosomes = [MagicMock(spec=tcc.TestCaseChromosome) for _ in range(2)]
+    llmosa_algorithm._query_llm_for_targets = MagicMock(
+        return_value=LLMGeneration(chromosomes=chromosomes)
+    )
+
+    llmosa_algorithm._maybe_intervene_on_stall()
+
+    assert llmosa_algorithm._query_llm_for_targets.call_args.args[2] is CallPurpose.STALL
+    assert _stat_value(RuntimeVariable.LLMStallQueriesSubmitted) == 1
+    assert _stat_value(RuntimeVariable.LLMStallTestsPublished) == 2
+    assert llmosa_algorithm._population == chromosomes
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_stall_result_is_published_when_polled(mock_config, llmosa_algorithm):
+    _disable_blending(mock_config)
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = True
+    strategy = MagicMock()
+    strategy.execute.return_value = None
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock())
+    stall_tracker = MagicMock()
+    stall_tracker.check_stall.return_value = True
+    stall_tracker.last_length_of_covered_goals = 0
+    llmosa_algorithm._archive.covered_goals = []
+
+    # While the query is in flight, the stall that sent it is not counted as skipped.
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    assert not _stat_value(RuntimeVariable.LLMStallSkippedInFlight)
+    stall_tracker.reset.assert_not_called()
+
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+    stall_tracker.check_stall.return_value = False
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+
+    assert llmosa_algorithm._population == [chromosome]
+    assert _stat_value(RuntimeVariable.LLMStallTestsPublished) == 1
+    assert llmosa_algorithm._inflight_purpose is None
+
+
+def _async_strategy():
+    strategy = MagicMock()
+    strategy.execute.return_value = None
+    strategy.is_in_progress.return_value = True
+    strategy.poll.return_value = None
+    return strategy
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_stall_window_restarts_when_the_result_arrives(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.async_producer = False
+    _disable_blending(mock_config)
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.call_llm_on_stall_detection = True
+    llm_config.max_llm_interventions = -1
+    llm_config.llm_queries_per_stall = 1
+    strategy = _async_strategy()
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    llmosa_algorithm._archive.covered_goals = []
+    strategy.is_in_progress.return_value = False
+    stall_tracker = MagicMock()
+    stall_tracker.check_stall.return_value = True
+
+    # The stall sends a background query: the window keeps running until it arrives.
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    strategy.execute.assert_called_once()
+    stall_tracker.reset.assert_not_called()
+
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    stall_tracker.reset.assert_not_called()
+
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[])
+    stall_tracker.check_stall.return_value = False
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    stall_tracker.reset.assert_called_once()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_stall_window_restarts_when_the_query_fails(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.async_producer = False
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    strategy = _async_strategy()
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock())
+    stall_tracker = MagicMock()
+
+    strategy.is_in_progress.return_value = False
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+
+    stall_tracker.reset.assert_called_once()
+    # No query in flight: later polls leave the window alone.
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    stall_tracker.reset.assert_called_once()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_sync_stall_query_restarts_the_window_at_once(mock_config, llmosa_algorithm):
+    _disable_blending(mock_config)
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.call_llm_on_stall_detection = True
+    llm_config.max_llm_interventions = -1
+    llm_config.llm_queries_per_stall = 1
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    llmosa_algorithm._query_llm_for_targets = MagicMock(return_value=LLMGeneration(chromosomes=[]))
+    llmosa_algorithm._archive.covered_goals = []
+    stall_tracker = MagicMock()
+    stall_tracker.check_stall.return_value = True
+
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+
+    stall_tracker.reset.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "covered,covers_other,stale",
+    [
+        (["a", "b"], False, True),
+        (["a", "b"], True, False),
+        (["a"], False, False),
+    ],
+)
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_result_is_dropped_when_its_targets_were_covered(
+    mock_config, llmosa_algorithm, covered, covers_other, stale
+):
+    _disable_blending(mock_config)
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    goals = {"a": MagicMock(), "b": MagicMock()}
+    # A goal outside the query's targets, e.g. in a callee, that is still uncovered.
+    other = MagicMock()
+    llmosa_algorithm._test_case_fitness_functions = [*goals.values(), other]
+    strategy = _async_strategy()
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._targeted_goals = MagicMock(return_value=frozenset(goals.values()))
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [MagicMock()])
+    llmosa_algorithm._archive.covered_goals = {goals[name] for name in covered}
+    chromosomes = [MagicMock(spec=tcc.TestCaseChromosome) for _ in range(2)]
+    chromosomes[1].get_is_covered.side_effect = lambda goal: covers_other and goal is other
+    chromosomes[0].get_is_covered.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=chromosomes)
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    if stale:
+        assert llmosa_algorithm._population == []
+        assert _stat_value(RuntimeVariable.LLMAsyncStaleResults) == 2
+        assert _stat_value(RuntimeVariable.LLMStallTestsPublished) is None
+        # Nothing of the result can stay in the population.
+        assert llmosa_algorithm._back_off_check[0] == []
+    else:
+        assert llmosa_algorithm._population == chromosomes
+        assert _stat_value(RuntimeVariable.LLMAsyncStaleResults) is None
+    assert llmosa_algorithm._inflight_goals == frozenset()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_result_without_targeted_goals_is_never_stale(mock_config, llmosa_algorithm):
+    _disable_blending(mock_config)
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    strategy = _async_strategy()
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock())
+    llmosa_algorithm._archive.covered_goals = set()
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    assert llmosa_algorithm._population == [chromosome]
+
+
+def test_sync_query_does_not_look_up_targeted_goals(llmosa_algorithm):
+    llmosa_algorithm._targeted_goals = MagicMock()
+    llmosa_algorithm._llm_query_strategy.execute = MagicMock(
+        return_value=LLMGeneration(chromosomes=[])
+    )
+
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [MagicMock()])
+
+    llmosa_algorithm._targeted_goals.assert_not_called()
+
+
+def test_stall_query_remembers_the_goals_of_its_targets(llmosa_algorithm):
+    gao = MagicMock()
+    goal = MagicMock()
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({gao: 0.0}, {}))
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._llm_query_strategy = _async_strategy()
+    llmosa_algorithm._llm_query_strategy.is_in_progress.return_value = False
+    with (
+        patch.object(llmosa_module, "source_range", return_value=(1, 9)),
+        patch.object(llmosa_module, "goals_of_targets", return_value=frozenset({goal})) as goals,
+    ):
+        llmosa_algorithm._maybe_intervene_on_stall()
+
+    assert goals.call_args.args[0] == {gao: (1, 9)}
+    assert llmosa_algorithm._inflight_goals == frozenset({goal})
+
+
+def _producer(mock_config, llmosa_algorithm, *, delay=0.0):
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.async_producer = True
+    llm_config.async_producer_delay = delay
+    llm_config.call_llm_on_stall_detection = False
+    _disable_blending(mock_config)
+    strategy = _async_strategy()
+    strategy.is_in_progress.return_value = False
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    llmosa_algorithm._archive.covered_goals = []
+    return strategy
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_is_off_by_default(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+    mock_config.configuration.large_language_model.async_producer = False
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    strategy.execute.assert_not_called()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_keeps_one_query_in_flight(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+    assert llmosa_algorithm._inflight_purpose is CallPurpose.PRODUCER
+    query = strategy.execute.call_args.args[0].args[0]
+    assert query.args[2] is CallPurpose.PRODUCER
+
+    # In flight: no second query.
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+
+    # The result arrives and covers a goal: it is integrated, the archive sees it,
+    # and the next query is sent at once.
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    llmosa_algorithm._archive.update.side_effect = lambda _: (
+        llmosa_algorithm._archive.covered_goals.append(MagicMock())
+    )
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    assert llmosa_algorithm._population == [chromosome]
+    llmosa_algorithm._archive.update.assert_called_once_with([chromosome])
+    assert strategy.execute.call_count == 2
+    assert _stat_value(RuntimeVariable.LLMProducerQueriesSubmitted) == 2
+    assert _stat_value(RuntimeVariable.LLMProducerTestsPublished) == 1
+    assert _stat_value(RuntimeVariable.LLMStallTestsPublished) is None
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_waits_its_delay_after_a_completion(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm, delay=10.0)
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.PRODUCER, MagicMock())
+    strategy.execute.reset_mock()
+
+    with patch.object(llmosa_module.time, "time", return_value=100.0):
+        llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.execute.assert_not_called()
+    with patch.object(llmosa_module.time, "time", return_value=105.0):
+        llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.execute.assert_not_called()
+    with patch.object(llmosa_module.time, "time", return_value=110.0):
+        llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.execute.assert_called_once()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_respects_the_late_budget_guard(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=False)
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    strategy.execute.assert_not_called()
+    llmosa_algorithm._select_uncovered_targets.assert_not_called()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_without_targets_waits_for_a_coverage_change(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llmosa_algorithm._select_uncovered_targets.return_value = ({}, {})
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert llmosa_algorithm._select_uncovered_targets.call_count == 1
+
+    llmosa_algorithm._archive.covered_goals = [MagicMock()]
+    llmosa_algorithm._select_uncovered_targets.return_value = ({MagicMock(): 0.0}, {})
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    assert llmosa_algorithm._select_uncovered_targets.call_count == 2
+    strategy.execute.assert_called_once()
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_due_stall_query_goes_before_the_producer(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.call_llm_on_stall_detection = True
+    llm_config.max_llm_interventions = -1
+    llm_config.llm_queries_per_stall = 1
+    stall_tracker = MagicMock()
+    stall_tracker.check_stall.return_value = True
+
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+
+    strategy.execute.assert_called_once()
+    assert llmosa_algorithm._inflight_purpose is CallPurpose.STALL
+    assert _stat_value(RuntimeVariable.LLMProducerQueriesSubmitted) is None
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_waits_after_a_result_without_coverage_change(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+
+    # The result covers nothing new: asking again would repeat the same query.
+    strategy.poll.return_value = LLMGeneration(chromosomes=[])
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+    assert llmosa_algorithm._select_uncovered_targets.call_count == 1
+
+    # Once the search covers a goal, the producer asks again.
+    llmosa_algorithm._archive.covered_goals = [MagicMock()]
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 2
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_due_stall_sees_the_coverage_of_an_arriving_producer_result(mock_config, llmosa_algorithm):
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.call_llm_on_stall_detection = True
+    llm_config.max_llm_interventions = -1
+    llm_config.llm_queries_per_stall = 1
+    llm_config.stall_detection_window_seconds = 0
+    llm_config.max_plateau_len = 1
+    stall_tracker = llmosa_module._StallTracker(0)
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    assert llmosa_algorithm._inflight_purpose is CallPurpose.PRODUCER
+
+    # The plateau becomes due while the producer query is in flight.
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+    assert strategy.execute.call_count == 1
+
+    # Its result covers a new goal: that ends the plateau, so no stall query is sent.
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    llmosa_algorithm._archive.update.side_effect = lambda _: (
+        llmosa_algorithm._archive.covered_goals.append(MagicMock())
+    )
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+    llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+
+    assert llmosa_algorithm._inflight_purpose is CallPurpose.PRODUCER
+    assert _stat_value(RuntimeVariable.LLMStallQueriesSubmitted) is None
+
+
+class _SlowAsyncStrategy:
+    """An async strategy whose queries stay in flight for a number of polls."""
+
+    def __init__(self, polls_in_flight):
+        self._polls_in_flight = polls_in_flight
+        self._remaining = None
+        self.blocked_seconds = 0.0
+
+    def execute(self, _query_fn):
+        if self._remaining is None:
+            self._remaining = self._polls_in_flight
+
+    def is_in_progress(self):
+        return self._remaining is not None and self._remaining > 0
+
+    def poll(self):
+        # Like the real strategy, the poll that sees the query finish delivers it.
+        if self._remaining is None:
+            return None
+        self._remaining -= 1
+        if self._remaining > 0:
+            return None
+        self._remaining = None
+        return LLMGeneration(chromosomes=[])
+
+    def shutdown(self):
+        pass
+
+
+def test_stall_queries_still_fire_with_the_producer(monkeypatch, llmosa_algorithm):
+    """With a real stall tracker, a plateau gets its stall query despite the producer."""
+    llm_config = config.configuration.large_language_model
+    monkeypatch.setattr(llm_config, "async_producer", True)
+    monkeypatch.setattr(llm_config, "async_producer_delay", 0.0)
+    monkeypatch.setattr(llm_config, "call_llm_on_stall_detection", True)
+    monkeypatch.setattr(llm_config, "stall_detection_window_seconds", 0)
+    monkeypatch.setattr(llm_config, "max_plateau_len", 3)
+    monkeypatch.setattr(llm_config, "max_llm_interventions", -1)
+    monkeypatch.setattr(llm_config, "min_remaining_budget_for_llm", -1)
+    monkeypatch.setattr(llm_config, "llm_queries_per_stall", 1)
+    llmosa_algorithm._llm_query_strategy = _SlowAsyncStrategy(polls_in_flight=10)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    llmosa_algorithm._archive.covered_goals = []
+    llmosa_algorithm._population = []
+    stall_tracker = llmosa_module._StallTracker(0)
+
+    for _ in range(200):
+        llmosa_algorithm._poll_and_handle_stall(stall_tracker)
+
+    # No coverage gain at all: the plateau is due after every result, so stall and
+    # producer queries alternate.
+    assert llmosa_algorithm._stall_intervention_count > 0
+    assert _stat_value(RuntimeVariable.LLMProducerQueriesSubmitted) > 0
+    # Each stall waited for a producer query and then got its own query: none was
+    # left without one.
+    assert not _stat_value(RuntimeVariable.LLMStallSkippedInFlight)
+
+
+def test_async_initial_targets_result_is_not_counted_as_stall(llmosa_algorithm):
+    strategy = MagicMock()
+    strategy.execute.return_value = None
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.UNCOVERED_TARGETS, MagicMock())
+    strategy.poll.return_value = LLMGeneration(chromosomes=[MagicMock()])
+
+    with patch("pynguin.ga.algorithms.llmosalgorithm.config") as mock_config:
+        mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+        _disable_blending(mock_config)
+        llmosa_algorithm._poll_and_handle_stall(MagicMock())
+
+    assert len(llmosa_algorithm._population) == 1
+    assert _stat_value(RuntimeVariable.LLMStallTestsPublished) is None
+
+
+def test_query_llm_for_stall_targets_counts_responses(llmosa_algorithm):
+    gao = MagicMock()
+    gao.callable.__qualname__ = "Queue.enqueue"
+    handler = llmosa_algorithm.model.llm_test_case_handler
+    handler.generate_chromosomes.return_value = LLMGeneration(chromosomes=[], response="r")
+
+    llmosa_algorithm._query_llm_for_targets({gao: 0.0}, {}, CallPurpose.STALL)
+
+    kwargs = handler.generate_chromosomes.call_args.kwargs
+    assert kwargs["purpose"] == "stall"
+    assert kwargs["targets"] == ["Queue.enqueue"]
+    assert _stat_value(RuntimeVariable.LLMStallResponsesReceived) == 1
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_generate_tests_reports_search_llm_statistics(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.hybrid_initial_population = True
+    mock_config.configuration.large_language_model.call_llm_on_stall_detection = False
+    mock_config.configuration.large_language_model.enrich_constant_pool = False
+    mock_config.configuration.large_language_model.enrich_object_pool = False
+    llmosa_algorithm.resources_left = MagicMock(return_value=False)
+    llmosa_algorithm._seed_archive_from_llm = MagicMock(side_effect=lambda: time.sleep(0.01))
+    llmosa_algorithm._get_random_population = MagicMock(return_value=[])
+    llmosa_algorithm._target_initial_uncovered_goals = MagicMock()
+    llmosa_algorithm._compute_dominance = MagicMock()
+    llmosa_algorithm.before_search_start = MagicMock()
+    llmosa_algorithm.before_first_search_iteration = MagicMock()
+    llmosa_algorithm.create_test_suite = MagicMock()
+    llmosa_algorithm._finalize_generation = MagicMock()
+
+    llmosa_algorithm.generate_tests()
+
+    assert _stat_value(RuntimeVariable.LLMPreSearchTime) >= 0.01
+    for variable in (
+        RuntimeVariable.LLMCallsSucceeded,
+        RuntimeVariable.LLMCallsFailed,
+        RuntimeVariable.LLMCallsTimedOut,
+        RuntimeVariable.LLMStallQueriesSubmitted,
+        RuntimeVariable.LLMStallResponsesReceived,
+        RuntimeVariable.LLMStallTestsPublished,
+        RuntimeVariable.LLMStallSkippedBudget,
+        RuntimeVariable.LLMStallSkippedInFlight,
+        RuntimeVariable.LLMAsyncStaleResults,
+        RuntimeVariable.LLMProducerQueriesSubmitted,
+        RuntimeVariable.LLMProducerTestsPublished,
+    ):
+        assert _stat_value(variable) == 0
 
 
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
@@ -784,45 +1451,48 @@ def test_back_off_only_if_no_llm_test_case_stayed_and_coverage_did_not_grow(
     assert llmosa_algorithm._back_off_check is None
 
 
+def _generation_per_query(*_):
+    return LLMGeneration(chromosomes=[MagicMock(spec=tcc.TestCaseChromosome)], response="r")
+
+
 def test_query_llm_repeatedly_sends_the_given_number_of_queries(llmosa_algorithm):
     """Tests that a stall sends the same query the configured number of times."""
     llmosa_algorithm.resources_left = MagicMock(return_value=True)
     llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
-    llmosa_algorithm._query_llm_for_targets = MagicMock(
-        side_effect=lambda *_: [MagicMock(spec=tcc.TestCaseChromosome)]
-    )
+    llmosa_algorithm._query_llm_for_targets = MagicMock(side_effect=_generation_per_query)
 
-    chromosomes = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 3)
+    generation = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 3)
 
     assert llmosa_algorithm._query_llm_for_targets.call_count == 3
-    assert len(chromosomes) == 3
+    assert all(
+        call.args[2] is CallPurpose.STALL
+        for call in llmosa_algorithm._query_llm_for_targets.call_args_list
+    )
+    assert len(generation.chromosomes) == 3
+    assert generation.response == "r"
 
 
 def test_query_llm_repeatedly_stops_when_the_search_budget_is_used_up(llmosa_algorithm):
     """Tests that no further query is sent once the search budget is exhausted."""
     llmosa_algorithm.resources_left = MagicMock(return_value=False)
-    llmosa_algorithm._query_llm_for_targets = MagicMock(
-        return_value=[MagicMock(spec=tcc.TestCaseChromosome)]
-    )
+    llmosa_algorithm._query_llm_for_targets = MagicMock(side_effect=_generation_per_query)
 
-    chromosomes = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10)
+    generation = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10)
 
     assert llmosa_algorithm._query_llm_for_targets.call_count == 1
-    assert len(chromosomes) == 1
+    assert len(generation.chromosomes) == 1
 
 
 def test_query_llm_repeatedly_stops_when_too_little_search_time_remains(llmosa_algorithm):
     """Tests that the late-budget guard also applies between the queries of a stall."""
     llmosa_algorithm.resources_left = MagicMock(return_value=True)
     llmosa_algorithm._enough_budget_for_llm = MagicMock(side_effect=[True, False])
-    llmosa_algorithm._query_llm_for_targets = MagicMock(
-        side_effect=lambda *_: [MagicMock(spec=tcc.TestCaseChromosome)]
-    )
+    llmosa_algorithm._query_llm_for_targets = MagicMock(side_effect=_generation_per_query)
 
-    chromosomes = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10)
+    generation = llmosa_algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10)
 
     assert llmosa_algorithm._query_llm_for_targets.call_count == 2
-    assert len(chromosomes) == 2
+    assert len(generation.chromosomes) == 2
 
 
 @patch("pynguin.ga.algorithms.llmosalgorithm.config")
@@ -834,14 +1504,265 @@ def test_maybe_intervene_on_stall_sends_llm_queries_per_stall_queries(
     llm_config.max_llm_interventions = -1
     llm_config.min_remaining_budget_for_llm = -1
     llm_config.llm_queries_per_stall = 3
+    mock_config.configuration.search_algorithm = config.SearchAlgorithmConfiguration()
     llmosa_algorithm.resources_left = MagicMock(return_value=True)
     llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
-    llmosa_algorithm._query_llm_for_targets = MagicMock(
-        side_effect=lambda *_: [MagicMock(spec=tcc.TestCaseChromosome)]
-    )
+    llmosa_algorithm._query_llm_for_targets = MagicMock(side_effect=_generation_per_query)
 
     chromosomes = llmosa_algorithm._maybe_intervene_on_stall()
 
     assert llmosa_algorithm._query_llm_for_targets.call_count == 3
     assert len(chromosomes) == 3
     assert llmosa_algorithm._population == chromosomes
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.collect_uncovered_goals")
+@patch("pynguin.ga.algorithms.llmosalgorithm.source_range")
+def test_diagnose_targets_combines_uncovered_goals_and_problem_cards(
+    mock_source_range, mock_collect, llmosa_algorithm
+):
+    with_goals_and_card, card_only, nothing, no_source = (
+        MagicMock(spec=GenericCallableAccessibleObject) for _ in range(4)
+    )
+    mock_source_range.side_effect = lambda gao: None if gao is no_source else (1, 5)
+    mock_collect.return_value = {with_goals_and_card: TargetDiagnosis(uncovered_lines=(3,))}
+    card_a, card_b = MagicMock(), MagicMock()
+    llmosa_algorithm._problem_cards = MagicMock()
+    llmosa_algorithm._problem_cards.build.return_value = {
+        with_goals_and_card: (card_a,),
+        card_only: (card_b,),
+    }
+    executed = MagicMock(spec=tcc.TestCaseChromosome)
+    not_executed = MagicMock(spec=tcc.TestCaseChromosome)
+    not_executed.get_last_execution_result.return_value = None
+    llmosa_algorithm._population = [executed, not_executed]
+    llmosa_algorithm._archive.solutions = OrderedSet([executed])
+
+    result = llmosa_algorithm._diagnose_targets(
+        [with_goals_and_card, card_only, nothing, no_source], []
+    )
+
+    assert result == {
+        with_goals_and_card: TargetDiagnosis(cards=(card_a,), uncovered_lines=(3,)),
+        card_only: TargetDiagnosis(cards=(card_b,)),
+    }
+    ranges, goals, _ = mock_collect.call_args.args
+    assert set(ranges) == {with_goals_and_card, card_only, nothing}
+    assert goals is llmosa_algorithm._archive.uncovered_goals
+    contexts = list(llmosa_algorithm._problem_cards.build.call_args.args[0])
+    assert [context.target for context in contexts] == [with_goals_and_card, card_only, nothing]
+    assert contexts[0].executions == [
+        (executed.test_case, executed.get_last_execution_result.return_value)
+    ]
+
+
+def test_query_llm_for_targets_publishes_cards_and_records_admitted(llmosa_algorithm):
+    gao = MagicMock(spec=GenericCallableAccessibleObject)
+    card = MagicMock()
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    llmosa_algorithm._problem_cards = MagicMock()
+    handler = llmosa_algorithm.model.llm_test_case_handler
+    handler.generate_chromosomes.return_value = LLMGeneration(chromosomes=[chromosome])
+
+    result = llmosa_algorithm._query_llm_for_targets(
+        {gao: 0.0}, {gao: TargetDiagnosis(cards=(card,))}
+    )
+
+    assert result.chromosomes == [chromosome]
+    llmosa_algorithm._problem_cards.mark_published.assert_called_once_with([card])
+    llmosa_algorithm._problem_cards.record_admitted.assert_called_once_with([card], [chromosome])
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.stat")
+def test_report_problem_card_stats(mock_stat, llmosa_algorithm):
+    goal, solution = MagicMock(), MagicMock()
+    llmosa_algorithm._archive.covered_goals = OrderedSet([goal])
+    llmosa_algorithm._archive.get_covering_solution.return_value = solution
+    llmosa_algorithm._problem_cards = MagicMock()
+    llmosa_algorithm._problem_cards.format_stats.return_value = "stats"
+
+    llmosa_algorithm._report_problem_card_stats()
+
+    llmosa_algorithm._problem_cards.record_survivors.assert_called_once_with(
+        llmosa_algorithm._archive.solutions, {goal: solution}
+    )
+    mock_stat.track_output_variable.assert_called_once_with(
+        RuntimeVariable.LLMProblemCardStats, "stats"
+    )
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_stall_that_sent_the_query_is_not_counted_as_skipped(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.async_producer = False
+    _disable_blending(mock_config)
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.call_llm_on_stall_detection = True
+    llm_config.max_llm_interventions = -1
+    llm_config.llm_queries_per_stall = 1
+    llm_config.stall_detection_window_seconds = 0
+    llm_config.max_plateau_len = 2
+    strategy = _async_strategy()
+    strategy.is_in_progress.return_value = False
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    llmosa_algorithm._archive.covered_goals = []
+    tracker = llmosa_module._StallTracker(0)
+
+    for _ in range(3):
+        llmosa_algorithm._poll_and_handle_stall(tracker)
+    strategy.execute.assert_called_once()
+
+    # The stall goes on while the query is in flight: it is the same stall.
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    assert not _stat_value(RuntimeVariable.LLMStallSkippedInFlight)
+
+    # After a gain, a new stall during the flight is skipped and counted once.
+    llmosa_algorithm._archive.covered_goals = [MagicMock()]
+    for _ in range(5):
+        llmosa_algorithm._poll_and_handle_stall(tracker)
+    assert _stat_value(RuntimeVariable.LLMStallSkippedInFlight) == 1
+
+
+def _plateau_stall_setup(mock_config, llmosa_algorithm):
+    _disable_blending(mock_config)
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.call_llm_on_stall_detection = True
+    llm_config.async_producer = False
+    llm_config.max_llm_interventions = -1
+    llm_config.llm_queries_per_stall = 1
+    llm_config.stall_detection_window_seconds = 0
+    llm_config.max_plateau_len = 2
+    strategy = _async_strategy()
+    llmosa_algorithm._llm_query_strategy = strategy
+    llmosa_algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    llmosa_algorithm._archive.covered_goals = []
+    tracker = llmosa_module._StallTracker(0)
+    tracker._llm_config = llm_config
+    tracker.max_plateau_len = 2
+    return strategy, tracker
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_async_stall_result_is_checked_for_back_off_one_generation_later(
+    mock_config, llmosa_algorithm
+):
+    strategy, tracker = _plateau_stall_setup(mock_config, llmosa_algorithm)
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock())
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    # Not checked in the poll it arrived in, while it is still in the population.
+    assert llmosa_algorithm._back_off_check is not None
+    assert tracker.max_plateau_len == 2
+
+    # One generation later it left the population without a coverage gain.
+    strategy.poll.return_value = None
+    llmosa_algorithm._population = []
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+
+    assert tracker.max_plateau_len == 4
+
+
+@pytest.mark.parametrize("gain,plateau_len", [(False, 4), (True, 2)])
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_dropped_stall_result_backs_off_without_a_coverage_gain(
+    mock_config, llmosa_algorithm, gain, plateau_len
+):
+    strategy, tracker = _plateau_stall_setup(mock_config, llmosa_algorithm)
+    goal = MagicMock()
+    llmosa_algorithm._test_case_fitness_functions = [goal]
+    llmosa_algorithm._targeted_goals = MagicMock(return_value=frozenset({goal}))
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [MagicMock()])
+    llmosa_algorithm._archive.covered_goals = [goal]
+    tracker.last_length_of_covered_goals = 1
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.get_is_covered.return_value = False
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    assert _stat_value(RuntimeVariable.LLMAsyncStaleResults) == 1
+
+    strategy.poll.return_value = None
+    if gain:
+        llmosa_algorithm._archive.covered_goals = [goal, MagicMock()]
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+
+    assert tracker.max_plateau_len == plateau_len
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_dropped_stall_result_backs_off_from_the_coverage_at_arrival(mock_config, llmosa_algorithm):
+    strategy, tracker = _plateau_stall_setup(mock_config, llmosa_algorithm)
+    goal = MagicMock()
+    llmosa_algorithm._test_case_fitness_functions = [goal]
+    llmosa_algorithm._targeted_goals = MagicMock(return_value=frozenset({goal}))
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock(), [MagicMock()])
+    strategy.is_in_progress.return_value = True
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+
+    # The search covers the target in the generation before the result arrives.
+    llmosa_algorithm._archive.covered_goals = [goal]
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    chromosome.get_is_covered.return_value = False
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[chromosome])
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    assert llmosa_algorithm._back_off_check == ([], 1)
+
+    # That gain was not the query's: without a further gain, the tracker backs off.
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+
+    assert tracker.max_plateau_len == 4
+
+
+@pytest.mark.parametrize("result", [LLMGeneration(chromosomes=[]), None])
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_empty_or_failed_async_stall_query_backs_off(mock_config, llmosa_algorithm, result):
+    strategy, tracker = _plateau_stall_setup(mock_config, llmosa_algorithm)
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.STALL, MagicMock())
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = result
+
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    assert llmosa_algorithm._back_off_check == ([], 0)
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+
+    assert tracker.max_plateau_len == 4
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_due_stall_does_not_replace_a_result_that_finished_after_poll(
+    mock_config, llmosa_algorithm
+):
+    strategy, tracker = _plateau_stall_setup(mock_config, llmosa_algorithm)
+    llmosa_algorithm._dispatch_llm_query(CallPurpose.UNCOVERED_TARGETS, MagicMock())
+    strategy.execute.reset_mock()
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    finished = False
+
+    def poll():
+        nonlocal finished
+        if finished:
+            return LLMGeneration(chromosomes=[chromosome])
+        # The query finishes right after this poll() saw it running.
+        finished = True
+        return None
+
+    strategy.poll.side_effect = poll
+    strategy.is_in_progress.side_effect = lambda: not finished
+    # The stall is due in this poll.
+    tracker.plateau_counter = tracker.max_plateau_len
+
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    strategy.execute.assert_not_called()
+
+    llmosa_algorithm._poll_and_handle_stall(tracker)
+    assert llmosa_algorithm._population == [chromosome]

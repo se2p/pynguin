@@ -25,6 +25,7 @@ from inspect import isclass
 from typing import Any
 
 import libcst as cst
+from multiprocess.reduction import ForkingPickler
 
 if sys.version_info >= (3, 14):
     import annotationlib
@@ -116,6 +117,37 @@ def is_type_picklable(typ: Any) -> bool:
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def multiprocess_pickling_error(obj: object) -> Exception | None:
+    """The error multiprocess's pickler raises for an object, if any.
+
+    multiprocess pickles what it sends to another process with its own pickler,
+    which can pickle some objects the standard pickler cannot and vice versa.
+
+    Args:
+        obj: The object to check.
+
+    Returns:
+        The exception pickling the object raised, or None if it can be pickled.
+    """
+    try:
+        ForkingPickler.dumps(obj)
+    except Exception as error:  # noqa: BLE001
+        return error
+    return None
+
+
+def is_multiprocess_picklable(obj: object) -> bool:
+    """Check whether multiprocess can pickle an object to send it to another process.
+
+    Args:
+        obj: The object to check.
+
+    Returns:
+        Whether multiprocess's pickler can pickle the object.
+    """
+    return multiprocess_pickling_error(obj) is None
 
 
 def is_none_type(typ: type | None) -> bool:
@@ -742,6 +774,68 @@ def get_signature(obj: Callable, *, eval_str: bool = False) -> inspect.Signature
     if sys.version_info >= (3, 14):
         return _get_signature_tolerantly(obj, eval_str=eval_str)
     return inspect.signature(obj, eval_str=eval_str)
+
+
+def _only_takes_var_args(func: Callable) -> bool:
+    """Whether the callable takes nothing but ``*args``/``**kwargs`` (besides cls/self)."""
+    try:
+        parameters = list(get_signature(func).parameters.values())[1:]
+    except (ValueError, TypeError):
+        return False
+    return len(parameters) > 0 and all(
+        param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+        for param in parameters
+    )
+
+
+def get_constructor_function(raw_type: type | types.UnionType) -> tuple[Callable, str]:
+    """Get the function whose parameters a call ``raw_type(...)`` needs.
+
+    A class can define its constructor parameters in ``__init__`` or in ``__new__``.
+    We look for the first pure-Python definition of each in the MRO. If there is
+    only one, it is used. If there are both, the one defined lower in the MRO is
+    used (``__new__`` if both are defined in the same class), as
+    ``inspect.signature`` does, unless it only takes ``*args``/``**kwargs`` and the
+    other one does not, e.g., a singleton ``__new__(cls, *args, **kwargs)`` next to
+    an ``__init__(self, x: int)``. If there is no pure-Python definition, e.g., for
+    C-implemented classes, ``raw_type.__init__`` is used.
+
+    Args:
+        raw_type: The class
+
+    Returns:
+        The constructor function and its name, i.e., ``__init__`` or ``__new__``.
+    """
+    # The first definition of each name in the MRO, i.e., the one Python uses.
+    found: dict[str, tuple[int, Any]] = {}
+    for depth, base in enumerate(getattr(raw_type, "__mro__", ())):
+        if base is object:
+            break
+        for name in ("__new__", "__init__"):
+            if name not in found and name in vars(base):
+                value = vars(base)[name]
+                if isinstance(value, staticmethod):
+                    value = value.__func__
+                found[name] = (depth, value)
+    python_functions = {
+        name: func for name, (_, func) in found.items() if isinstance(func, types.FunctionType)
+    }
+    if not python_functions:
+        return raw_type.__init__, "__init__"  # type: ignore[misc]
+    # Lower in the MRO wins, __new__ wins on a tie.
+    ordered = sorted(found, key=lambda name: (found[name][0], name != "__new__"))
+    chosen = ordered[0]
+    if chosen not in python_functions:
+        # The constructor is implemented in C, e.g., a class that inherits from a
+        # builtin type and a Python class.
+        return raw_type.__init__, "__init__"  # type: ignore[misc]
+    if len(python_functions) == 2:
+        other = ordered[1]
+        if _only_takes_var_args(python_functions[chosen]) and not _only_takes_var_args(
+            python_functions[other]
+        ):
+            chosen = other
+    return python_functions[chosen], chosen
 
 
 def is_optional_parameter(inf_sig: InferredSignature, parameter_name: str) -> bool:

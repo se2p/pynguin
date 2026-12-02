@@ -36,6 +36,7 @@ from pynguin.analyses.seeding import InitialPopulationProvider
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
+from pynguin.ga.algorithms.logosalgorithm import LogosDynaMOSAAlgorithm
 from pynguin.ga.algorithms.mioalgorithm import MIOAlgorithm
 from pynguin.ga.algorithms.mosaalgorithm import MOSAAlgorithm
 from pynguin.ga.algorithms.randomalgorithm import RandomAlgorithm
@@ -148,6 +149,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
         config.Algorithm.DYNAMOSA: DynaMOSAAlgorithm,
         config.Algorithm.LLDYNAMOSA: LLDynaMOSAAlgorithm,
         config.Algorithm.LLMOSA: LLMOSAAlgorithm,
+        config.Algorithm.LOGOS_DYNAMOSA: LogosDynaMOSAAlgorithm,
         config.Algorithm.MIO: MIOAlgorithm,
         config.Algorithm.MOSA: MOSAAlgorithm,
         config.Algorithm.RANDOM: RandomAlgorithm,
@@ -241,6 +243,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
             config.Algorithm.MIO,
             config.Algorithm.MOSA,
             config.Algorithm.RANDOM_TEST_CASE_SEARCH,
+            config.Algorithm.LOGOS_DYNAMOSA,
         }:
             return test_case_chromosome_factory
         return tscf.TestSuiteChromosomeFactory(
@@ -367,6 +370,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
         if config.configuration.algorithm in {
             config.Algorithm.DYNAMOSA,
             config.Algorithm.LLDYNAMOSA,
+            config.Algorithm.LOGOS_DYNAMOSA,
         }:
             # DynaMOSA (and its LLM variant) gradually adds its fitness functions, so
             # we initialize with an empty set.
@@ -396,6 +400,7 @@ class TestSuiteGenerationAlgorithmFactory(GenerationAlgorithmFactory[tsc.TestSui
             config.Algorithm.LLMOSA,
             config.Algorithm.RANDOM_TEST_CASE_SEARCH,
             config.Algorithm.WHOLE_SUITE,
+            config.Algorithm.LOGOS_DYNAMOSA,
         }:
             fitness_functions: OrderedSet[ff.TestCaseFitnessFunction] = OrderedSet()
             coverage_metrics = config.configuration.search_algorithm.coverage_metrics

@@ -71,6 +71,7 @@ from pynguin.analyses.constants import (
 )
 from pynguin.analyses.module import generate_test_cluster
 from pynguin.assertion.mutation_analysis.controller import create_mutation_controller
+from pynguin.ga.algorithms.speciation import SpeciationOptions
 from pynguin.instrumentation.machinery import InstrumentationFinder, install_import_hook
 from pynguin.instrumentation.tracer import SubjectProperties
 from pynguin.islands.population_allocation import minimum_island_population_size
@@ -86,6 +87,7 @@ from pynguin.utils.exceptions import (
     CannotInstrumentCompiledModuleError,
     ConfigurationException,
 )
+from pynguin.utils.forbidden_modules import check_configured_module_allowed
 from pynguin.utils.report import (
     get_coverage_report,
     render_coverage_report,
@@ -118,6 +120,9 @@ class ReturnCode(enum.IntEnum):
     FINAL_METRICS_TRACKING_FAILED = 3
     """Symbolises that the final metrics tracking failed."""
 
+    FORBIDDEN_MODULE = 4
+    """Symbolises that the module under test is on the list of forbidden modules."""
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -141,7 +146,10 @@ def run_pynguin() -> ReturnCode:
 
     Raises:
         ConfigurationException: In case the configuration is illegal
+        ForbiddenModuleError: If the module under test is forbidden and
+            check_forbidden_modules is enabled
     """
+    check_configured_module_allowed(config.configuration)
     try:
         _LOGGER.info("Start Pynguin Test Generation…")
         if config.configuration.algorithm == config.Algorithm.LLM:
@@ -480,7 +488,28 @@ def _verify_config() -> None:
                 f"migrant_rank_bias ({island_config.migrant_rank_bias}) must be in the "
                 "range (1, 2] for rank selection of periodic migrants."
             )
+    search = config.configuration.search_algorithm
+    if search.speciation or search.speciation_track_only:
+        if config.configuration.algorithm not in {
+            config.Algorithm.DYNAMOSA,
+            config.Algorithm.LLDYNAMOSA,
+        }:
+            raise ConfigurationException(
+                "Speciation requires algorithm to be DYNAMOSA or LLDYNAMOSA -- only "
+                "their selection uses species."
+            )
+        SpeciationOptions.from_configuration()
     _verify_llm_worker_config(migration_active=migration_active)
+    _verify_async_isolation_config()
+    _verify_async_producer_config()
+
+
+def _verify_async_isolation_config() -> None:
+    """Verify that the asynchronous LLM mode is not combined with filesystem isolation.
+
+    Raises:
+        ConfigurationException: If both are enabled.
+    """
     if (
         config.configuration.algorithm in {config.Algorithm.LLMOSA, config.Algorithm.LLDYNAMOSA}
         and config.configuration.large_language_model.llm_mode is config.LLMMode.ASYNC
@@ -490,6 +519,26 @@ def _verify_config() -> None:
             "filesystem_isolation cannot be combined with llm_mode=ASYNC -- the isolation "
             "of a test execution also records the files that the query thread writes "
             "meanwhile, and deletes them when the test ends."
+        )
+
+
+def _verify_async_producer_config() -> None:
+    """Verify the options of the continuous LLM producer.
+
+    Raises:
+        ConfigurationException: If the options are not supported.
+    """
+    llm_config = config.configuration.large_language_model
+    if not llm_config.async_producer:
+        return
+    if llm_config.llm_mode is not config.LLMMode.ASYNC:
+        raise ConfigurationException(
+            "async_producer requires llm_mode=ASYNC -- a synchronous producer would "
+            "block the search in every iteration."
+        )
+    if llm_config.async_producer_delay < 0:
+        raise ConfigurationException(
+            f"async_producer_delay ({llm_config.async_producer_delay}) must not be negative."
         )
 
 

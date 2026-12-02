@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import inspect
 import logging
+import math
 import threading
 import time
 from contextlib import contextmanager
@@ -18,27 +20,105 @@ from typing import TYPE_CHECKING
 
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.utils.statistics.stats as stat
+from pynguin.ga.algorithms.llmlineage import BLEND_CHANNELS, BlendChannel, LineageTracker
 from pynguin.ga.algorithms.mosaalgorithm import MOSAAlgorithm
 from pynguin.utils import randomness
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
     import pynguin.ga.chromosomefactory as cf
+    import pynguin.ga.computations as ff
     import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.testcase.execution_result import ExecutionResult
+    from pynguin.testcase.testcase import TestCase
 
 import operator
 
 import pynguin.configuration as config
 from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition
-from pynguin.large_language_model.llmagent import LLMAgent
-from pynguin.large_language_model.query_accounting import LLMQueryAccounting, QueryOutcome
+from pynguin.large_language_model.llmagent import LLMAgent, target_name
+from pynguin.large_language_model.llmseeding import (
+    build_object_pool,
+    parse_llm_constants,
+    qualified_type_name,
+    select_object_pool_types,
+)
+from pynguin.large_language_model.llmtestcasehandler import (
+    ChromosomeContext,
+    LLMGeneration,
+    reset_statement_ratio,
+)
+from pynguin.large_language_model.problem_cards import ProblemCardBuilder, ProblemCardContext
+from pynguin.large_language_model.query_accounting import LLMQueryAccounting
 from pynguin.large_language_model.query_strategy import get_query_strategy
+from pynguin.large_language_model.targets import (
+    TargetDiagnosis,
+    collect_uncovered_goals,
+    goals_of_targets,
+    source_range,
+)
+from pynguin.large_language_model.tracing import CallPurpose, count
+from pynguin.utils.exceptions import ConstructionFailedException
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
 )
 from pynguin.utils.report import CoverageReport, LineAnnotation, get_coverage_report
+
+_MAX_REPORTED_FAILURES = 5
+
+
+def _timed(step: Callable[[], None]) -> float:
+    """Runs a step and measures how long it took.
+
+    Args:
+        step: The step to run.
+
+    Returns:
+        The wall-clock seconds the step took.
+    """
+    started = time.perf_counter()
+    step()
+    return time.perf_counter() - started
+
+
+def _without(
+    chromosomes: list[tcc.TestCaseChromosome], excluded: list[tcc.TestCaseChromosome]
+) -> list[tcc.TestCaseChromosome]:
+    excluded_ids = {id(chromosome) for chromosome in excluded}
+    return [chromosome for chromosome in chromosomes if id(chromosome) not in excluded_ids]
+
+
+def _describe_failures(failing: list[tcc.TestCaseChromosome]) -> str:
+    """Describes LLM test cases that raised or timed out, for a repair prompt.
+
+    Args:
+        failing: The executed chromosomes that did not work.
+
+    Returns:
+        A description of the failing tests and their errors.
+    """
+    parts = [f"{len(failing)} of your tests did not run cleanly:"]
+    for index, chromosome in enumerate(failing[:_MAX_REPORTED_FAILURES]):
+        result = chromosome.get_last_execution_result()
+        if result is not None and result.timeout:
+            error = "it timed out"
+        elif result is not None and result.exceptions:
+            position = min(result.exceptions)
+            exception = result.exceptions[position]
+            error = f"statement {position + 1} raised {type(exception).__name__}: {exception}"
+        else:
+            error = "it raised an exception"
+        code = chromosome.test_case.to_test_function(index).code
+        parts.append(f"```python\n{code.strip()}\n```\nIn this test, {error}.")
+    if len(failing) > _MAX_REPORTED_FAILURES:
+        parts.append(f"({len(failing) - _MAX_REPORTED_FAILURES} more failing tests omitted.)")
+    parts.append(
+        "Return only corrected versions of these failing tests; leave out the tests "
+        "that already worked."
+    )
+    return "\n\n".join(parts)
 
 
 class _StallTracker:
@@ -100,15 +180,42 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # global llm_calls_counter (which also counts pre-search/seeding queries) so
         # that ``max_llm_interventions`` caps stall queries independently.
         self._stall_intervention_count = 0
+        # Set when the search loop has ended: no further query starts, and the result of
+        # a query that returns afterwards is discarded.
+        self._llm_queries_stopped = threading.Event()
+        self._llm_accounting = LLMQueryAccounting()
+        # The purpose of the query running in the background, if any, so that its
+        # result is attributed correctly when a later poll() delivers it.
+        self._inflight_purpose: CallPurpose | None = None
+        # Whether the current in-flight query already caused a stall to be skipped,
+        # so a stall that lasts several iterations is only counted once.
+        self._inflight_skip_counted = False
+        # The uncovered goals the query in flight aims at: if the search covers all
+        # of them before the result arrives, the result is dropped as stale.
+        self._inflight_goals: frozenset[ff.FitnessFunction] = frozenset()
+        # When the last background query completed, for the producer's delay.
+        self._last_llm_completion: float | None = None
+        # The number of covered goals when the producer last found no target: it
+        # looks again only after the coverage changed.
+        self._producer_idle_at: int | None = None
+        # The number of covered goals when the producer sent its last query.
+        self._producer_sent_at: int | None = None
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
-        # Whether the outstanding background query was sent at a stall.
-        self._outstanding_is_stall_query = False
-        # Set when the search loop has ended: no further query starts, and an answer
-        # that arrives afterwards is not parsed.
-        self._llm_queries_stopped = threading.Event()
-        self._llm_accounting = LLMQueryAccounting()
+        # Lineages of injected LLM test cases, for blending, elitism and statistics.
+        self._lineage = LineageTracker()
+        self._generation = 0
+        # Injected test cases with the blend channels they still have to be bred with.
+        self._blend_queue: list[tuple[tcc.TestCaseChromosome, list[BlendChannel]]] = []
+        # Offspring of the current generation, which are part of the union in evolve().
+        self._last_offspring: list[tcc.TestCaseChromosome] = []
+        llm_config = config.configuration.large_language_model
+        self._problem_cards = ProblemCardBuilder(
+            llm_config.problem_cards,
+            max_cards_per_target=llm_config.max_problem_cards_per_target,
+            cooldown=llm_config.problem_card_cooldown,
+        )
 
     def _target_initial_uncovered_goals(self) -> None:
         """Performs an LLM intervention to improve coverage before search iteration."""
@@ -121,22 +228,24 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._logger.info("Coverage before LLM call: %5f", coverage_before)
             stat.track_output_variable(RuntimeVariable.CoverageBeforeLLMCall, coverage_before)
 
-            llm_chromosomes = self._query_initial_targets()
-            if llm_chromosomes is None:
+            generation = self._query_initial_targets()
+            if generation is None:
                 self._logger.info(
                     "Initial LLM query runs in the background; its result is integrated "
                     "when it completes."
                 )
                 return
-            working_chromosomes = self._filter_working_test_cases(llm_chromosomes)
-            self._population = working_chromosomes + self._population
+            working_chromosomes = self._execute_and_repair(generation)
+            self._population = (
+                self._register_injected_chromosomes(working_chromosomes) + self._population
+            )
             self._archive.update(self._population)
 
             coverage_after = self.create_test_suite(self._archive.solutions).get_coverage()
             self._logger.info("Coverage after LLM call: %5f", coverage_after)
             stat.track_output_variable(RuntimeVariable.CoverageAfterLLMCall, coverage_after)
 
-    def _query_initial_targets(self) -> list[tcc.TestCaseChromosome] | None:
+    def _query_initial_targets(self) -> LLMGeneration | None:
         """Runs the initial LLM query through the configured query strategy.
 
         Target selection reads the archive and the test cluster, so it runs on the
@@ -145,69 +254,291 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         in ASYNC mode it returns immediately and a later poll() delivers the result.
 
         Returns:
-            The generated chromosomes, or None if the query runs in the background.
+            The generation, or None if the query runs in the background.
         """
         targets_map, diagnostics = self._select_uncovered_targets()
         if not targets_map:
-            return []
-        return self._llm_query_strategy.execute(
-            functools.partial(self._query_llm_for_targets, targets_map, diagnostics)
+            return LLMGeneration(chromosomes=[])
+        return self._dispatch_llm_query(
+            CallPurpose.UNCOVERED_TARGETS,
+            functools.partial(
+                self._query_llm_for_targets,
+                targets_map,
+                diagnostics,
+                CallPurpose.UNCOVERED_TARGETS,
+            ),
+            targets_map,
+        )
+
+    def _dispatch_llm_query(
+        self,
+        purpose: CallPurpose,
+        query_fn: functools.partial[LLMGeneration],
+        targets: Iterable[GenericCallableAccessibleObject] = (),
+    ) -> LLMGeneration | None:
+        """Runs an LLM query through the query strategy and remembers its purpose.
+
+        Args:
+            purpose: Why the query is made.
+            query_fn: The query.
+            targets: The callables the query asks for. For a query in the background,
+                their uncovered goals are remembered to recognise a stale result.
+
+        Returns:
+            The generation, or None if the query runs in the background.
+        """
+        self._llm_accounting.sequence_dispatched()
+        generation = self._llm_query_strategy.execute(
+            functools.partial(self._run_measured_sequence, query_fn)
+        )
+        if generation is not None:
+            self._llm_accounting.sequence_delivered()
+        else:
+            self._inflight_purpose = purpose
+            # The window keeps running until the result arrives, so the stall that sent
+            # a stall query is not counted again as skipped.
+            self._inflight_skip_counted = purpose is CallPurpose.STALL
+            # The query does not read the archive, so it can be read here meanwhile.
+            self._inflight_goals = self._targeted_goals(targets)
+        return generation
+
+    def _run_measured_sequence(self, query_fn: functools.partial[LLMGeneration]) -> LLMGeneration:
+        """Runs a dispatched query sequence and measures how long it runs.
+
+        Args:
+            query_fn: The query sequence.
+
+        Returns:
+            Its generation.
+        """
+        with self._llm_accounting.sequence_running():
+            return query_fn()
+
+    def _targeted_goals(
+        self, targets: Iterable[GenericCallableAccessibleObject]
+    ) -> frozenset[ff.FitnessFunction]:
+        """The uncovered goals that a query about these callables aims at.
+
+        Args:
+            targets: The callables the query asks for.
+
+        Returns:
+            The uncovered line and branch goals that lie in the callables.
+        """
+        ranges = {gao: rng for gao in targets if (rng := source_range(gao)) is not None}
+        if not ranges:
+            return frozenset()
+        return goals_of_targets(
+            ranges, self._uncovered_goals_for_targeting(), self.executor.subject_properties
+        )
+
+    def _is_stale(
+        self,
+        targeted_goals: frozenset[ff.FitnessFunction],
+        chromosomes: list[tcc.TestCaseChromosome],
+    ) -> bool:
+        """Whether a background result has nothing left to contribute.
+
+        That is the case when the search covered every goal the query aimed at and
+        none of its test cases covers a goal that is still uncovered. The second
+        condition keeps test cases that reach goals outside the targets, e.g. goals
+        that DynaMOSA unlocked while the query ran or goals in a callee.
+
+        Args:
+            targeted_goals: The goals the query aimed at.
+            chromosomes: The test cases of the result.
+
+        Returns:
+            ``True`` if there were targeted goals, all of them are covered now, and
+            no test case covers a goal that is still uncovered.
+        """
+        if not targeted_goals:
+            return False
+        covered = self._archive.covered_goals
+        if not all(goal in covered for goal in targeted_goals):
+            return False
+        uncovered = self._uncovered_goals_of_run()
+        return not any(
+            chromosome.get_is_covered(goal) for chromosome in chromosomes for goal in uncovered
+        )
+
+    def _uncovered_goals_of_run(self) -> list[ff.FitnessFunction]:
+        """All goals of the run that the archive has not covered.
+
+        All goals, not only the archive's: DynaMOSA's archive only knows the goals it
+        unlocked, but a locked goal may matter too.
+
+        Returns:
+            The uncovered goals.
+        """
+        covered = self._archive.covered_goals
+        return [goal for goal in self._test_case_fitness_functions if goal not in covered]
+
+    def _llm_context(self) -> ChromosomeContext:
+        """Bundles what is needed to turn LLM test cases into chromosomes.
+
+        Returns:
+            The context.
+        """
+        return ChromosomeContext(
+            test_cluster=self.test_cluster,
+            test_factory=self._test_factory,
+            fitness_functions=self._test_case_fitness_functions,
+            coverage_functions=self._test_suite_coverage_functions,
         )
 
     def _poll_and_handle_stall(self, stall_tracker: _StallTracker) -> None:
-        """Polls for background LLM results and checks stall detection.
+        """Polls for background LLM results, checks stall detection, and runs the producer.
 
         Args:
             stall_tracker: State tracker for stall detection.
         """
         stall_detection = config.configuration.large_language_model.call_llm_on_stall_detection
         if stall_detection:
-            # Before a result below is collected: the test cases of a query are checked
-            # one generation after they joined the population.
+            # Before the result below is collected: a stall result that arrives now is
+            # checked in the next poll, one generation after it joined the population.
             self._back_off_if_query_did_not_help(stall_tracker, len(self._archive.covered_goals))
-        if self._collect_background_result(stall_tracker) or not stall_detection:
-            return
+        self._collect_background_result(stall_tracker)
+        self._handle_stall(stall_tracker)
+        self._maybe_produce()
 
-        current_covered = len(self._archive.covered_goals)
-        if not stall_tracker.check_stall(current_covered):
-            return
-        if self._llm_query_strategy.is_outstanding():
-            self._llm_accounting.stall_deferred()
-            return
-        self._llm_accounting.stall_detected()
-        llm_chromosomes = self._maybe_intervene_on_stall()
-        if llm_chromosomes is not None:
-            self._back_off_check = (llm_chromosomes, current_covered)
-        stall_tracker.reset()
-
-    def _collect_background_result(self, stall_tracker: _StallTracker) -> bool:
-        """Integrates the result of a background query once it has arrived.
-
-        The search continues from here as after a blocking query: the test cases join
-        the population, the stall window starts again, and the next generation shows
-        whether the query helped. Only goals covered from now on count as its gain, not
-        those the search covered while the query ran.
+    def _handle_stall(self, stall_tracker: _StallTracker) -> None:
+        """Sends a stall query if the search stalled and no query is in flight.
 
         Args:
             stall_tracker: State tracker for stall detection.
-
-        Returns:
-            Whether a result arrived.
         """
-        strategy = self._llm_query_strategy
-        if not strategy.is_outstanding() or strategy.is_in_progress():
-            return False
-        chromosomes: list[tcc.TestCaseChromosome] = strategy.poll() or []
+        if config.configuration.large_language_model.call_llm_on_stall_detection:
+            current_covered = len(self._archive.covered_goals)
+            if current_covered != stall_tracker.last_length_of_covered_goals:
+                # A gain ends the stall: a later one during the flight is a new stall.
+                self._inflight_skip_counted = False
+            if stall_tracker.check_stall(current_covered):
+                # The purpose stays set until poll() delivered the result: a query
+                # that finished after that poll() must not be replaced unread.
+                if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
+                    # Behind a producer query the stall is only deferred: it gets its
+                    # query when the slot frees, unless that result ends the stall.
+                    deferred = self._inflight_purpose is CallPurpose.PRODUCER
+                    if not deferred and not self._inflight_skip_counted:
+                        count(RuntimeVariable.LLMStallSkippedInFlight)
+                        self._inflight_skip_counted = True
+                else:
+                    llm_chromosomes = self._maybe_intervene_on_stall()
+                    if llm_chromosomes is not None:
+                        self._back_off_check = (llm_chromosomes, current_covered)
+                    if self._inflight_purpose is None:
+                        # A query in the background resets the window when it arrives.
+                        stall_tracker.reset()
+
+    def _collect_background_result(self, stall_tracker: _StallTracker) -> None:
+        """Integrates the result of the background LLM query once it has arrived.
+
+        Args:
+            stall_tracker: State tracker for stall detection.
+        """
+        # Checked before poll(): a query that finishes between the two calls must
+        # keep its purpose until the next poll() delivers its result.
+        was_in_progress = self._llm_query_strategy.is_in_progress()
+        pending = self._llm_query_strategy.poll()
+        purpose = self._inflight_purpose
+        targeted_goals = self._inflight_goals
+        finished = pending is not None or not was_in_progress
+        # The baseline for the back-off check, before this result can change coverage.
         covered_before = len(self._archive.covered_goals)
-        stall_tracker.check_stall(covered_before)
-        if self._outstanding_is_stall_query:
-            self._llm_accounting.sequence_delivered()
-            self._back_off_check = (chromosomes, covered_before)
-        if chromosomes:
-            self._llm_accounting.tests_integrated(len(chromosomes))
-            self._integrate_llm_chromosomes(chromosomes)
-        stall_tracker.reset()
-        return True
+        integrated: list[tcc.TestCaseChromosome] = []
+        if finished:
+            # The background query delivered its result: nothing is in flight any more.
+            # An exception of the query is raised by poll() and ends the run, as it does
+            # in SYNC mode.
+            if purpose is not None:
+                self._last_llm_completion = time.time()
+                self._llm_accounting.sequence_delivered()
+            if purpose is not None and purpose is not CallPurpose.PRODUCER:
+                # The stall window starts when the result arrives, not when the
+                # query was sent: a slow query must not use up the next window.
+                # Producer results leave it running, so that a real plateau still
+                # becomes due and its stall query takes the next free slot.
+                stall_tracker.reset()
+            self._inflight_purpose = None
+            self._inflight_skip_counted = False
+            self._inflight_goals = frozenset()
+        if (
+            pending is not None
+            and pending.chromosomes
+            and self._is_stale(targeted_goals, pending.chromosomes)
+        ):
+            self._logger.info(
+                "Dropping %d LLM test cases: the search covered their targets meanwhile "
+                "and they cover no goal that is still uncovered.",
+                len(pending.chromosomes),
+            )
+            count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))
+        elif pending is not None and pending.chromosomes:
+            self._integrate_llm_chromosomes(pending.chromosomes)
+            integrated = pending.chromosomes
+            if purpose is CallPurpose.STALL:
+                count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
+            elif purpose is CallPurpose.PRODUCER:
+                count(RuntimeVariable.LLMProducerTestsPublished, len(pending.chromosomes))
+                # The stall window kept running, so the stall check in this poll must
+                # already see the goals these test cases cover.
+                self._update_goals_with(pending.chromosomes)
+        if finished and purpose is CallPurpose.STALL:
+            # A dropped, empty or failed result has no test case that can stay: the
+            # query did not help unless the coverage grows anyway, as in SYNC mode.
+            self._back_off_check = (integrated, covered_before)
+        if (
+            purpose is CallPurpose.PRODUCER
+            and self._inflight_purpose is None
+            and len(self._archive.covered_goals) == self._producer_sent_at
+        ):
+            # Nothing changed since the query was sent: the next one would repeat it.
+            self._producer_idle_at = self._producer_sent_at
+
+    def _maybe_produce(self) -> None:
+        """Sends the continuous producer's next query when it is due.
+
+        The query is due when the producer is enabled, no query is in flight,
+        ``async_producer_delay`` seconds have passed since the last query completed,
+        and the late-budget guard allows a query.  After a query that left the
+        coverage unchanged, or when no target is left, it waits until the coverage
+        changes, since the next query would repeat the last one.
+        """
+        llm_config = config.configuration.large_language_model
+        if not llm_config.async_producer:
+            return
+        if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
+            return
+        if (
+            self._last_llm_completion is not None
+            and time.time() - self._last_llm_completion < llm_config.async_producer_delay
+        ):
+            return
+        if not self._enough_budget_for_llm():
+            return
+        covered = len(self._archive.covered_goals)
+        if self._producer_idle_at == covered:
+            return
+
+        targets_map, diagnostics = self._select_uncovered_targets()
+        if not targets_map:
+            self._producer_idle_at = covered
+            return
+        self._producer_idle_at = None
+        self._producer_sent_at = covered
+        count(RuntimeVariable.LLMProducerQueriesSubmitted)
+        generation = self._dispatch_llm_query(
+            CallPurpose.PRODUCER,
+            functools.partial(
+                self._query_llm_for_targets, targets_map, diagnostics, CallPurpose.PRODUCER
+            ),
+            targets_map,
+        )
+        if generation is not None and generation.chromosomes:
+            # Only reachable without ASYNC mode, which the configuration rejects.
+            self._integrate_llm_chromosomes(generation.chromosomes)
+            count(RuntimeVariable.LLMProducerTestsPublished, len(generation.chromosomes))
 
     def _back_off_if_query_did_not_help(
         self, stall_tracker: _StallTracker, current_covered: int
@@ -233,21 +564,103 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             stall_tracker.back_off()
             self._llm_accounting.backed_off()
 
+    def _enrich_pools_from_llm(self) -> None:
+        """Ask the LLM for constants and construction sequences, if enabled.
+
+        Runs after ``before_search_start()``, so the queries count against the
+        search budget, and before any test case is generated, so the initial
+        population (including seeded LLM test cases) can already use the pools.
+        """
+        llm_config = config.configuration.large_language_model
+        if not (llm_config.enrich_constant_pool or llm_config.enrich_object_pool):
+            return
+        if config.configuration.island.num_islands > 1:
+            self._logger.warning(
+                "LLM constant and object pool enrichment is not supported for parallel "
+                "island runs; skipping it."
+            )
+            return
+        if llm_config.enrich_constant_pool and self.resources_left():
+            self._enrich_constant_pool()
+        if llm_config.enrich_object_pool and self.resources_left():
+            self._enrich_object_pool()
+
+    def _enrich_constant_pool(self) -> None:
+        """Add LLM-suggested literals to the test factory's constant provider."""
+        llm_config = config.configuration.large_language_model
+        response = self.model.generate_constants_for_module_under_test()
+        pool = parse_llm_constants(response, llm_config.llm_constants_per_type)
+        stat.track_output_variable(RuntimeVariable.LLMConstantsAdded, len(pool))
+        if len(pool) == 0:
+            self._logger.warning("The LLM suggested no usable constants.")
+            return
+        self._test_factory.add_constant_pool(pool, llm_config.llm_constant_reuse_probability)
+        self._logger.info("Added %d LLM-suggested constants to the constant pool.", len(pool))
+
+    def _enrich_object_pool(self) -> None:
+        """Fill the test factory's object pool with LLM construction sequences."""
+        llm_config = config.configuration.large_language_model
+        types = select_object_pool_types(self.test_cluster, llm_config.llm_object_pool_max_types)
+        if not types:
+            self._logger.info("No parameter types to ask the LLM to construct.")
+            stat.track_output_variable(RuntimeVariable.LLMObjectPoolSequencesAdded, 0)
+            return
+        response = self.model.generate_object_construction_sequences([
+            qualified_type_name(raw) for raw in types
+        ])
+        pool = build_object_pool(response, types, self.test_cluster, self.executor)
+        stat.track_output_variable(RuntimeVariable.LLMObjectPoolSequencesAdded, len(pool))
+        if len(pool) > 0:
+            self._test_factory.object_pool = pool
+
     def _seed_archive_from_llm(self) -> None:
         """Seed valid LLM test cases directly into the archive before search iteration 0."""
-        llm_chromosomes = self._generate_initial_llm_test_cases()
-        if not llm_chromosomes:
+        generation = self._generate_initial_llm_test_cases()
+        if not generation.chromosomes:
             return
-        working_chromosomes = self._filter_working_test_cases(llm_chromosomes)
+        working_chromosomes = self._execute_and_repair(generation)
         if not working_chromosomes:
             self._logger.warning(
                 "All %d initial LLM test cases raised exceptions or timed out; "
                 "archive will not be seeded with LLM test cases.",
-                len(llm_chromosomes),
+                len(generation.chromosomes),
             )
-            self._log_common_failure(llm_chromosomes)
+            self._log_common_failure(generation.chromosomes)
             return
         self._update_archive_with_initial_tests(working_chromosomes)
+
+    def _execute_and_repair(self, generation: LLMGeneration) -> list[tcc.TestCaseChromosome]:
+        """Executes LLM chromosomes and asks the LLM to repair the ones that raise.
+
+        Every repaired response is executed again; repairs stop once all chromosomes
+        work, ``repair_attempts`` repair calls were made for the original call, or the
+        search budget is used up.
+
+        Args:
+            generation: The generation to execute.
+
+        Returns:
+            The chromosomes that ran without exceptions or timeouts.
+        """
+        working = self._filter_working_test_cases(generation.chromosomes)
+        failing = _without(generation.chromosomes, working)
+        while failing:
+            repaired = self.model.llm_test_case_handler.repair_chromosomes(
+                generation,
+                _describe_failures(failing),
+                self._llm_context(),
+                may_repair=self.resources_left,
+            )
+            if repaired is None:
+                break
+            generation = repaired
+            # A repaired response may repeat tests that already work; keep one copy.
+            known = {chromosome.test_case for chromosome in working}
+            candidates = [c for c in generation.chromosomes if c.test_case not in known]
+            newly_working = self._filter_working_test_cases(candidates)
+            working += newly_working
+            failing = _without(candidates, newly_working)
+        return working
 
     def _log_common_failure(self, chromosomes: list[tcc.TestCaseChromosome]) -> None:
         """Log the exception if every candidate chromosome failed with the same one.
@@ -274,29 +687,29 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 failures.pop(),
             )
 
-    def _generate_initial_llm_test_cases(self) -> list[tcc.TestCaseChromosome]:
+    def _generate_initial_llm_test_cases(self) -> LLMGeneration:
         """Generate initial test cases using the LLM for the module under test.
 
         Returns:
-            A list of test case chromosomes generated by the LLM.
+            The test case chromosomes generated by the LLM, with their conversation.
         """
-        llm_query_results = self.model.generate_tests_for_module_under_test()
-        if llm_query_results is None:
+        generation = self.model.llm_test_case_handler.generate_chromosomes(
+            self.model.build_test_generation_prompt(),
+            self._llm_context(),
+            purpose=CallPurpose.INITIAL.value,
+            may_repair=self.resources_left,
+        )
+        if generation.response is None:
             self._logger.warning(
                 "Initial LLM query for the module under test returned no results "
                 "(timeout or error); archive will not be seeded with LLM test cases."
             )
-            return []
-        chromosomes = self.model.llm_test_case_handler.get_test_case_chromosomes_from_llm_results(
-            llm_query_results=llm_query_results,
-            test_cluster=self.test_cluster,
-            test_factory=self._test_factory,
-            fitness_functions=self._test_case_fitness_functions,
-            coverage_functions=self._test_suite_coverage_functions,
+            return generation
+        stat.track_output_variable(RuntimeVariable.TotalLTCs, len(generation.chromosomes))
+        self._logger.info(
+            "Generated %d initial LLM test case chromosomes.", len(generation.chromosomes)
         )
-        stat.track_output_variable(RuntimeVariable.TotalLTCs, len(chromosomes))
-        self._logger.info("Generated %d initial LLM test case chromosomes.", len(chromosomes))
-        return chromosomes
+        return generation
 
     def _filter_working_test_cases(
         self, chromosomes: list[tcc.TestCaseChromosome]
@@ -343,13 +756,18 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 
+        self._reset_llm_statistics()
+        pre_search_time = _timed(self._enrich_pools_from_llm)
         if config.configuration.large_language_model.hybrid_initial_population:
-            self._seed_archive_from_llm()
+            pre_search_time += _timed(self._seed_archive_from_llm)
 
         self._population = self._get_random_population()
         self._archive.update(self._population)
 
-        self._target_initial_uncovered_goals()
+        pre_search_time += _timed(self._target_initial_uncovered_goals)
+        stat.set_output_variable_for_runtime_variable(
+            RuntimeVariable.LLMPreSearchTime, pre_search_time
+        )
 
         self._compute_dominance()
         self.before_first_search_iteration(self.create_test_suite(self._archive.solutions))
@@ -366,6 +784,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                     self.after_search_iteration(self.create_test_suite(self._archive.solutions))
         finally:
             query_exception = self._stop_llm_queries()
+            self._report_problem_card_stats()
 
         if query_exception is not None:
             raise query_exception
@@ -389,8 +808,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     def _stop_llm_queries(self) -> BaseException | None:
         """Ends the background queries when the search loop has ended.
 
-        A running request is interrupted, an answer that arrives is not parsed, and the
-        background thread is waited for. What a query delivered too late is dropped.
+        No further query of a sequence starts, a running request is interrupted, the
+        result of a query that returns afterwards is discarded, and the background
+        thread is waited for. What a query delivered too late is dropped.
 
         Returns:
             The exception of a query that had ended before the search loop did, but whose
@@ -417,17 +837,240 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._llm_accounting.publish()
         return query_exception
 
+    @staticmethod
+    def _reset_llm_statistics() -> None:
+        """Starts the search-time LLM statistics at zero, so they are always reported."""
+        reset_statement_ratio()
+        for variable in (
+            RuntimeVariable.LLMCallsSucceeded,
+            RuntimeVariable.LLMCallsFailed,
+            RuntimeVariable.LLMCallsTimedOut,
+            RuntimeVariable.LLMRepairCalls,
+            RuntimeVariable.LLMStallQueriesSubmitted,
+            RuntimeVariable.LLMStallResponsesReceived,
+            RuntimeVariable.LLMStallTestsPublished,
+            RuntimeVariable.LLMStallSkippedBudget,
+            RuntimeVariable.LLMStallSkippedInFlight,
+            RuntimeVariable.LLMAsyncStaleResults,
+            RuntimeVariable.LLMProducerQueriesSubmitted,
+            RuntimeVariable.LLMProducerTestsPublished,
+        ):
+            count(variable, 0)
+
     def _integrate_llm_chromosomes(self, llm_chromosomes: list[tcc.TestCaseChromosome]) -> None:
         """Integrates newly generated LLM test case chromosomes into the population.
 
         Args:
             llm_chromosomes: List of test case chromosomes from the LLM.
         """
-        self._population = llm_chromosomes + self._population
+        self._population = self._register_injected_chromosomes(llm_chromosomes) + self._population
         self._logger.info(
             "Added %d LLM test case chromosomes to the population.",
             len(llm_chromosomes),
         )
+
+    @staticmethod
+    def _blend_counts() -> dict[BlendChannel, int]:
+        search_config = config.configuration.search_algorithm
+        return {
+            BlendChannel.GOAL_CROSSOVER: search_config.llm_blend_goal_crossovers,
+            BlendChannel.MUTANT: search_config.llm_blend_mutants,
+            BlendChannel.TOURNAMENT_CROSSOVER: search_config.llm_blend_tournament_crossovers,
+        }
+
+    def _register_injected_chromosomes(
+        self, llm_chromosomes: list[tcc.TestCaseChromosome]
+    ) -> list[tcc.TestCaseChromosome]:
+        """Starts a lineage for each injected test case and queues it for blending.
+
+        Args:
+            llm_chromosomes: The LLM test cases that enter the population.
+
+        Returns:
+            The test cases to add to the population: all of them, unless blending is
+            enabled and ``llm_blend_keep_raw`` is off. In that case, only the archive
+            is updated with them.
+        """
+        counts = self._blend_counts()
+        brood = [channel for channel in BLEND_CHANNELS for _ in range(max(counts[channel], 0))]
+        for chromosome in llm_chromosomes:
+            self._lineage.inject(chromosome, self._generation)
+            if brood:
+                self._blend_queue.append((chromosome, list(brood)))
+        if brood and not config.configuration.search_algorithm.llm_blend_keep_raw:
+            # They do not compete, but the archive keeps the goals they cover.
+            self._update_goals_with(llm_chromosomes)
+            return []
+        return llm_chromosomes
+
+    def _breed_llm_broods(self) -> list[tcc.TestCaseChromosome]:
+        """Breeds the queued broods of injected test cases, up to the evaluation cap.
+
+        Returns:
+            The blended offspring, each starting a sub-lineage of its injected test.
+        """
+        cap = config.configuration.search_algorithm.llm_blend_max_evaluations
+        limit = cap if cap > 0 else math.inf
+        brood: list[tcc.TestCaseChromosome] = []
+        while self._blend_queue and len(brood) < limit:
+            injected, channels = self._blend_queue[0]
+            root = self._lineage.root_of(injected)
+            assert root is not None
+            while channels and len(brood) < limit:
+                channel = channels.pop(0)
+                offspring = self._blend(injected, channel)
+                if offspring is not None:
+                    self._lineage.derive(offspring, root, channel, self._generation)
+                    brood.append(offspring)
+            if not channels:
+                self._blend_queue.pop(0)
+        return brood
+
+    def _blend(
+        self, injected: tcc.TestCaseChromosome, channel: BlendChannel
+    ) -> tcc.TestCaseChromosome | None:
+        """Breeds one offspring of an injected test case.
+
+        Args:
+            injected: The injected test case.
+            channel: The blend channel to use.
+
+        Returns:
+            The offspring, or None if it is empty or equal to the injected test case.
+        """
+        offspring = injected.clone()
+        if channel is BlendChannel.MUTANT:
+            for _ in range(config.configuration.search_algorithm.number_of_mutations):
+                self._mutate(offspring)
+        else:
+            partner = (
+                self._goal_crossover_partner(injected)
+                if channel is BlendChannel.GOAL_CROSSOVER
+                else None
+            )
+            if partner is None:
+                partner = self._selection_function.select(self._population)[0]
+            try:
+                self._crossover_function.cross_over(offspring, partner.clone())
+            except ConstructionFailedException:
+                self._logger.debug("Blending crossover failed.")
+                return None
+        if offspring.size() == 0 or offspring.test_case == injected.test_case:
+            return None
+        return offspring
+
+    def _blend_target_goals(self) -> Iterable[ff.FitnessFunction]:
+        """Returns the uncovered goals a goal crossover may aim at.
+
+        Returns:
+            The uncovered goals of the archive.
+        """
+        return self._archive.uncovered_goals
+
+    def _goal_crossover_partner(
+        self, injected: tcc.TestCaseChromosome
+    ) -> tcc.TestCaseChromosome | None:
+        """Picks the partner of a goal crossover.
+
+        The target is the uncovered goal the injected test case gets closest to; the
+        partner is the population member outside its lineage that gets closest to the
+        same goal.
+
+        Args:
+            injected: The injected test case.
+
+        Returns:
+            The partner, or None if there is no uncovered goal or no candidate.
+        """
+        goals = list(self._blend_target_goals())
+        root = self._lineage.root_of(injected)
+        candidates = [
+            member
+            for member in self._population
+            if member is not injected and self._lineage.root_of(member) != root
+        ]
+        if not goals or not candidates:
+            return None
+        target = min(goals, key=injected.get_fitness_for)
+        return min(candidates, key=lambda member: member.get_fitness_for(target))
+
+    def evolve(self) -> None:
+        """Runs one evolution step, then applies lineage bookkeeping and elitism."""
+        previous_population = list(self._population)
+        self._last_offspring = []
+        super().evolve()
+        self._lineage.observe(self._population)
+        self._apply_lineage_elitism(previous_population + self._last_offspring)
+        self._generation += 1
+
+    def _apply_lineage_elitism(self, union: list[tcc.TestCaseChromosome]) -> None:
+        """Puts the best member of each young lineage back if selection dropped them all.
+
+        The best member is the one closest to an uncovered goal; rank and crowding
+        distance are not used, because the ranking stops after the first fronts that
+        fill the population, so dropped members carry stale or unset values. A
+        re-inserted member replaces the worst population member that does not belong
+        to a young lineage, so the population size stays the same.
+
+        Args:
+            union: The parents and offspring that the last selection chose from.
+        """
+        search_config = config.configuration.search_algorithm
+        generations = search_config.llm_lineage_elitism_generations
+        if generations <= 0:
+            return
+        young = self._lineage.young_roots(self._generation, generations)
+        if not young:
+            return
+        cap = math.floor(search_config.llm_lineage_elitism_max_fraction * search_config.population)
+        present = self._lineage.roots_in(self._population)
+        protected = set(young)
+        goals = list(self._blend_target_goals())
+        reinserted: list[tcc.TestCaseChromosome] = []
+        for root in young:
+            if len(reinserted) >= cap:
+                break
+            if root in present:
+                continue
+            members = [member for member in union if self._lineage.root_of(member) == root]
+            if not members:
+                continue
+            best = min(
+                members,
+                key=lambda member: min(
+                    (member.get_fitness_for(goal) for goal in goals), default=0.0
+                ),
+            )
+            replace_at = next(
+                (
+                    index
+                    for index in range(len(self._population) - 1, -1, -1)
+                    if self._lineage.root_of(self._population[index]) not in protected
+                ),
+                None,
+            )
+            if replace_at is None:
+                self._population.append(best)
+            else:
+                self._population[replace_at] = best
+            reinserted.append(best)
+        if reinserted:
+            self._lineage.reinsertions += len(reinserted)
+            self._update_goals_with(reinserted)
+
+    def _update_goals_with(self, chromosomes: list[tcc.TestCaseChromosome]) -> None:
+        """Updates the archive with chromosomes that joined the population late.
+
+        Args:
+            chromosomes: The chromosomes.
+        """
+        self._archive.update(chromosomes)
+
+    def after_search_finish(self) -> None:
+        """Reports the lineage statistics, then notifies the search observers."""
+        for variable, value in self._lineage.statistics(self._population).items():
+            stat.track_output_variable(variable, value)
+        super().after_search_finish()
 
     def _maybe_intervene_on_stall(self) -> list[tcc.TestCaseChromosome] | None:
         """Query the LLM for uncovered targets on a stall, respecting cap and budget.
@@ -450,8 +1093,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 "Skipping stall LLM query: less than %ds of search budget remain.",
                 llm_config.min_remaining_budget_for_llm,
             )
+            count(RuntimeVariable.LLMStallSkippedBudget)
             return None
-        if self._llm_query_strategy.is_outstanding():
+        if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
+            # Counted once per in-flight query by _poll_and_handle_stall.
             return None
 
         targets_map, diagnostics = self._select_uncovered_targets()
@@ -459,30 +1104,30 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             return None
 
         self._stall_intervention_count += 1
-        self._outstanding_is_stall_query = True
-        self._llm_accounting.sequence_dispatched()
-        llm_chromosomes = self._llm_query_strategy.execute(
+        generation = self._dispatch_llm_query(
+            CallPurpose.STALL,
             functools.partial(
                 self._query_llm_repeatedly,
                 targets_map,
                 diagnostics,
                 llm_config.llm_queries_per_stall,
-            )
+            ),
+            targets_map,
         )
-        if llm_chromosomes is not None:
-            self._llm_accounting.sequence_delivered()
-        if llm_chromosomes:
-            self._llm_accounting.tests_integrated(len(llm_chromosomes))
-            self._integrate_llm_chromosomes(llm_chromosomes)
-        return llm_chromosomes
+        if generation is None:
+            return None
+        if generation.chromosomes:
+            self._integrate_llm_chromosomes(generation.chromosomes)
+            count(RuntimeVariable.LLMStallTestsPublished, len(generation.chromosomes))
+        return generation.chromosomes
 
     def _query_llm_repeatedly(
         self,
         targets_map: dict[GenericCallableAccessibleObject, float],
-        diagnostics: dict[GenericCallableAccessibleObject, str],
+        diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         queries: int,
-    ) -> list[tcc.TestCaseChromosome]:
-        """Sends the same query several times, as CodaMOSA's M queries per stall.
+    ) -> LLMGeneration:
+        """Sends the same stall query several times, as CodaMOSA's M queries per stall.
 
         Before each further query it applies the same late-budget guard as before
         the first one: the search must still have resources left and at least
@@ -492,21 +1137,24 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
 
         Args:
             targets_map: Mapping of callables to their coverage ratio.
-            diagnostics: Mapping of callables to diagnostic hints.
+            diagnostics: Mapping of callables to their uncovered goals and hints.
             queries: How many queries to send, at least one.
 
         Returns:
-            The test case chromosomes of all queries.
+            The test case chromosomes of all queries, with the conversation of the
+            last one.
         """
         chromosomes: list[tcc.TestCaseChromosome] = []
-        with self._llm_accounting.sequence_running():
-            for query in range(max(1, queries)):
-                if self._llm_queries_stopped.is_set():
-                    break
-                if query > 0 and not (self.resources_left() and self._enough_budget_for_llm()):
-                    break
-                chromosomes += self._query_llm_for_targets(targets_map, diagnostics)
-        return chromosomes
+        generation = LLMGeneration(chromosomes=[])
+        for query in range(max(1, queries)):
+            if self._llm_queries_stopped.is_set():
+                break
+            if query > 0 and not (self.resources_left() and self._enough_budget_for_llm()):
+                break
+            count(RuntimeVariable.LLMStallQueriesSubmitted)
+            generation = self._query_llm_for_targets(targets_map, diagnostics, CallPurpose.STALL)
+            chromosomes += generation.chromosomes
+        return dataclasses.replace(generation, chromosomes=chromosomes)
 
     def _enough_budget_for_llm(self) -> bool:
         """Whether enough search time remains to fire a stall-triggered LLM query.
@@ -529,7 +1177,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self,
     ) -> tuple[
         dict[GenericCallableAccessibleObject, float],
-        dict[GenericCallableAccessibleObject, str],
+        dict[GenericCallableAccessibleObject, TargetDiagnosis],
     ]:
         """Identifies uncovered targets from the current archive solutions and derives diagnostics.
 
@@ -555,18 +1203,80 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
         gao_coverage_map = self._calculate_gao_coverage_map(candidates, line_annotations)
         filtered_gao_coverage_map = self._filter_gao_by_coverage(gao_coverage_map)
-
-        diagnostics = {
-            gao: self._diagnose_callable(gao, line_annotations) for gao in filtered_gao_coverage_map
-        }
-        diagnostics = {gao: hint for gao, hint in diagnostics.items() if hint}
+        diagnostics = self._diagnose_targets(filtered_gao_coverage_map, line_annotations)
         return filtered_gao_coverage_map, diagnostics
+
+    def _uncovered_goals_for_targeting(self) -> Iterable[ff.FitnessFunction]:
+        """The uncovered goals that a prompt lists for its target callables.
+
+        Returns:
+            All goals the archive has not covered yet.
+        """
+        return self._archive.uncovered_goals
+
+    def _diagnose_targets(
+        self,
+        targets: Iterable[GenericCallableAccessibleObject],
+        line_annotations: list[LineAnnotation],
+    ) -> dict[GenericCallableAccessibleObject, TargetDiagnosis]:
+        """Describes for each target callable what is uncovered in it and why.
+
+        Args:
+            targets: The callables a query asks for.
+            line_annotations: Per-line coverage annotations for the module.
+
+        Returns:
+            A diagnosis for every target that has an uncovered goal or a problem card.
+        """
+        subject_properties = self.executor.subject_properties
+        ranges = {gao: rng for gao in targets if (rng := source_range(gao)) is not None}
+        goal_diagnoses = collect_uncovered_goals(
+            ranges, self._uncovered_goals_for_targeting(), subject_properties
+        )
+        # A problem card may be about a goal DynaMOSA has not unlocked yet.
+        uncovered_goals = self._uncovered_goals_of_run()
+        executions = self._executions_for_problem_cards()
+        cards = self._problem_cards.build(
+            ProblemCardContext(
+                target=gao,
+                source_range=rng,
+                line_annotations=line_annotations,
+                uncovered_goals=uncovered_goals,
+                subject_properties=subject_properties,
+                executions=executions,
+            )
+            for gao, rng in ranges.items()
+        )
+        diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] = {}
+        for gao in ranges:
+            diagnosis = dataclasses.replace(
+                goal_diagnoses.get(gao, TargetDiagnosis()), cards=cards.get(gao, ())
+            )
+            if diagnosis:
+                diagnostics[gao] = diagnosis
+        return diagnostics
+
+    def _executions_for_problem_cards(self) -> list[tuple[TestCase, ExecutionResult]]:
+        """The current test cases with their last execution result.
+
+        Returns:
+            One entry per executed test case of the population and the archive.
+        """
+        executions = []
+        seen: set[int] = set()
+        for chromosome in [*self._population, *self._archive.solutions]:
+            result = chromosome.get_last_execution_result()
+            if result is not None and id(chromosome) not in seen:
+                seen.add(id(chromosome))
+                executions.append((chromosome.test_case, result))
+        return executions
 
     def _query_llm_for_targets(
         self,
         targets_map: dict[GenericCallableAccessibleObject, float],
-        diagnostics: dict[GenericCallableAccessibleObject, str],
-    ) -> list[tcc.TestCaseChromosome]:
+        diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
+        purpose: CallPurpose = CallPurpose.UNCOVERED_TARGETS,
+    ) -> LLMGeneration:
         """Queries the LLM for uncovered targets and parses results into chromosomes.
 
         Safe to run asynchronously on a background thread because it does not access the
@@ -574,50 +1284,45 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
 
         Args:
             targets_map: Mapping of callables to their coverage ratio.
-            diagnostics: Mapping of callables to diagnostic hints.
+            diagnostics: Mapping of callables to their uncovered goals and hints.
+            purpose: Why the query is made, for the trace and the stall counters.
 
         Returns:
-            A list of TestCaseChromosome objects.
+            The generated chromosomes, with their conversation.
         """
         if not targets_map:
-            return []
+            return LLMGeneration(chromosomes=[])
 
-        outcome = QueryOutcome.ABORTED
-        chromosomes: list[tcc.TestCaseChromosome] = []
-        answered: float | None = None
-        self._llm_accounting.query_started()
-        start = time.perf_counter()
-        try:
-            llm_query_results = self.model.call_llm_for_uncovered_targets(targets_map, diagnostics)
-            answered = time.perf_counter()
-            if self._llm_queries_stopped.is_set():
-                outcome = QueryOutcome.CANCELLED
-                return chromosomes
-            chromosomes = (
-                self.model.llm_test_case_handler.get_test_case_chromosomes_from_llm_results(
-                    llm_query_results=llm_query_results,
-                    test_cluster=self.test_cluster,
-                    test_factory=self._test_factory,
-                    fitness_functions=self._test_case_fitness_functions,
-                    coverage_functions=self._test_suite_coverage_functions,
-                )
-            )
-            if chromosomes:
-                outcome = QueryOutcome.USABLE
-            elif llm_query_results is None:
-                outcome = QueryOutcome.FAILED
-            else:
-                outcome = QueryOutcome.UNUSABLE
-            return chromosomes
-        finally:
-            end = time.perf_counter()
-            answered = end if answered is None else answered
-            self._llm_accounting.query_finished(
-                outcome,
-                request_seconds=answered - start,
-                parsing_seconds=end - answered,
-                tests=len(chromosomes),
-            )
+        cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
+        self._problem_cards.mark_published(cards)
+        generation = self.model.llm_test_case_handler.generate_chromosomes(
+            self.model.build_uncovered_targets_prompt(targets_map, diagnostics),
+            self._llm_context(),
+            purpose=purpose.value,
+            targets=[target_name(gao) for gao in targets_map],
+            may_repair=self.resources_left,
+        )
+        if self._llm_queries_stopped.is_set():
+            # The search ended while the query ran: its test cases are not used.
+            self._llm_accounting.query_cancelled()
+            return LLMGeneration(chromosomes=[])
+        if purpose is CallPurpose.STALL and generation.response is not None:
+            count(RuntimeVariable.LLMStallResponsesReceived)
+        self._problem_cards.record_admitted(cards, generation.chromosomes)
+        return generation
+
+    def _report_problem_card_stats(self) -> None:
+        """Counts the surviving LLM test cases and tracks the problem card statistics."""
+        archive = self._archive
+        covered = {
+            goal: solution
+            for goal in archive.covered_goals
+            if (solution := archive.get_covering_solution(goal)) is not None
+        }
+        self._problem_cards.record_survivors(archive.solutions, covered)
+        stat.track_output_variable(
+            RuntimeVariable.LLMProblemCardStats, self._problem_cards.format_stats()
+        )
 
     def target_uncovered_callables(self) -> list[tcc.TestCaseChromosome]:
         """Identifies uncovered targets, queries an LLM for test cases.
@@ -628,59 +1333,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             A list of `TestCaseChromosome` objects derived from the LLM query results.
         """
         targets_map, diagnostics = self._select_uncovered_targets()
-        return self._query_llm_for_targets(targets_map, diagnostics)
-
-    @staticmethod
-    def _diagnose_callable(
-        gao: GenericCallableAccessibleObject,
-        line_annotations: list[LineAnnotation],
-    ) -> str:
-        """Derive a diagnostic "problem card" for an uncovered callable.
-
-        Uses the per-line coverage annotations already computed for the search to
-        explain *why* a callable is uncovered, so the LLM can target the gap:
-
-        * **Reachability** -- none of the callable's lines were covered, i.e. it was
-          never reached (setup likely fails before the invocation).
-        * **Branch polarity** -- a branch inside the callable only ever took one
-          outcome, so the opposite outcome needs to be triggered.
-
-        Args:
-            gao: The uncovered callable.
-            line_annotations: Per-line coverage annotations for the module.
-
-        Returns:
-            A short hint string, or ``""`` when nothing informative can be derived.
-        """
-        try:
-            source_lines, start_line = inspect.getsourcelines(gao.callable)
-        except (TypeError, OSError):
-            return ""
-        end_line = start_line + len(source_lines) - 1
-
-        covered = 0
-        total = 0
-        one_sided_branch_lines: list[int] = []
-        for annotation in line_annotations:
-            if start_line <= annotation.line_no <= end_line:
-                covered += annotation.total.covered
-                total += annotation.total.existing
-                branches = annotation.branches
-                if branches.existing > 0 and 0 < branches.covered < branches.existing:
-                    one_sided_branch_lines.append(annotation.line_no)
-
-        if total > 0 and covered == 0:
-            return (
-                "never reached; the setup likely fails before the call is made -- "
-                "construct valid inputs/state and invoke it directly"
-            )
-        if one_sided_branch_lines:
-            lines_str = ", ".join(str(line_no) for line_no in one_sided_branch_lines)
-            return (
-                f"branch(es) at line(s) {lines_str} only took one outcome -- "
-                "vary one input/state axis to trigger the opposite outcome"
-            )
-        return ""
+        return self._query_llm_for_targets(targets_map, diagnostics).chromosomes
 
     @staticmethod
     def _coverage_in_range(
@@ -798,4 +1451,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             "test_case_chromosome_factory",
             self._chromosome_factory,
         )
-        return super()._breed_next_generation(actual_factory)
+        offspring = super()._breed_next_generation(actual_factory)
+        offspring.extend(self._breed_llm_broods())
+        self._last_offspring = offspring
+        return offspring

@@ -26,6 +26,7 @@ from pynguin.analyses.module import generate_test_cluster
 from pynguin.configuration import LLMMode
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
 from pynguin.instrumentation.machinery import install_import_hook
+from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
 from pynguin.large_language_model.query_strategy import LLMQueryStrategy, SyncLLMQueryStrategy
 from pynguin.testcase.execution import TestCaseExecutor
 from pynguin.utils import randomness
@@ -102,7 +103,10 @@ def _algorithm(strategy, answer):
     algorithm._archive = SimpleNamespace(covered_goals=set())
     algorithm._population = [_chromosome()]
     algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
-    algorithm._query_llm_for_targets = MagicMock(side_effect=lambda *_: list(answer))
+    algorithm._targeted_goals = MagicMock(return_value=frozenset())
+    algorithm._query_llm_for_targets = MagicMock(
+        side_effect=lambda *_: LLMGeneration(chromosomes=list(answer))
+    )
     algorithm.resources_left = MagicMock(return_value=True)
     return algorithm
 
@@ -159,21 +163,22 @@ def _generations_until_queries(
     ],
     ids=["dropped", "kept", "gain", "empty"],
 )
-def test_async_stalls_and_back_offs_follow_the_sync_schedule(
+def test_async_back_offs_follow_the_sync_schedule_and_stalls_come_one_generation_earlier(
     has_answer, keeps_llm_tests, llm_gain, pending_generations, pending_gain
 ):
     answer = [_chromosome()] if has_answer else []
     arguments = {"answer": answer, "keeps_llm_tests": keeps_llm_tests, "llm_gain": llm_gain}
 
-    sync = _generations_until_queries(LLMMode.SYNC, **arguments)
-    asynchronous = _generations_until_queries(
+    sync_waits, sync_lengths = _generations_until_queries(LLMMode.SYNC, **arguments)
+    async_waits, async_lengths = _generations_until_queries(
         LLMMode.ASYNC,
         pending_generations=pending_generations,
         pending_gain=pending_gain,
         **arguments,
     )
 
-    assert asynchronous == sync
+    assert async_lengths == sync_lengths
+    assert async_waits == [sync_waits[0]] + [wait - 1 for wait in sync_waits[1:]]
 
 
 def test_back_off_doubles_the_stall_length_only_after_queries_that_did_not_help():
@@ -223,7 +228,7 @@ def test_the_back_off_is_not_evaluated_before_a_generation_ran():
     assert tracker.max_plateau_len == PLATEAU
 
 
-def test_a_result_is_kept_although_the_search_gained_coverage_meanwhile():
+def test_a_result_with_uncovered_targets_is_kept_although_the_search_gained_coverage():
     llm_test = _chromosome()
     strategy = _ControlledStrategy()
     algorithm = _algorithm(strategy, [llm_test])
@@ -236,7 +241,7 @@ def test_a_result_is_kept_although_the_search_gained_coverage_meanwhile():
     algorithm._poll_and_handle_stall(tracker)
 
     assert llm_test in algorithm._population
-    assert algorithm._llm_accounting.values()[RuntimeVariable.LLMTestsIntegrated] == 1
+    assert algorithm._llm_accounting.values()[RuntimeVariable.LLMSequencesDelivered] == 1
 
 
 def test_no_query_is_sent_while_another_is_outstanding():
@@ -251,8 +256,8 @@ def test_no_query_is_sent_while_another_is_outstanding():
     values = algorithm._llm_accounting.values()
     assert strategy.dispatched == 1
     assert algorithm._stall_intervention_count == 1
-    assert values[RuntimeVariable.LLMStallsDetected] == 1
-    assert values[RuntimeVariable.LLMStallsDeferred] == 1
+    assert values[RuntimeVariable.LLMSequencesDispatched] == 1
+    assert values[RuntimeVariable.LLMSequencesDelivered] == 0
 
 
 class _FinishesBetweenPollAndStallCheck(_ControlledStrategy):
@@ -277,11 +282,9 @@ def test_a_result_that_arrives_between_poll_and_stall_check_is_not_replaced():
     strategy.finishes_now = True
 
     algorithm._poll_and_handle_stall(tracker)
-    assert strategy.is_in_progress() is False
-    assert strategy.is_outstanding() is True
-    assert strategy.dispatched == 1
-
     algorithm._poll_and_handle_stall(tracker)
+
+    assert strategy.dispatched == 1
     assert llm_test in algorithm._population
     assert algorithm._population.count(llm_test) == 1
     assert algorithm._llm_accounting.values()[RuntimeVariable.LLMSequencesDelivered] == 1
@@ -296,71 +299,31 @@ def test_the_initial_query_is_not_checked_for_the_back_off():
 
     algorithm._poll_and_handle_stall(tracker)
 
+    values = algorithm._llm_accounting.values()
     assert algorithm._back_off_check is None
-    assert algorithm._llm_accounting.values()[RuntimeVariable.LLMSequencesDelivered] == 0
+    assert values[RuntimeVariable.LLMSequencesDispatched] == 1
+    assert values[RuntimeVariable.LLMSequencesDelivered] == 1
 
 
-def _algorithm_with_mocked_model():
+def test_a_result_after_the_end_of_the_search_is_discarded_and_no_query_follows():
     algorithm = LLDynaMOSAAlgorithm()
     algorithm.model = MagicMock()
     algorithm._test_cluster = MagicMock()
     algorithm._test_factory = MagicMock()
     algorithm.resources_left = MagicMock(return_value=True)
-    return algorithm
-
-
-@pytest.mark.parametrize(
-    "answer, chromosomes, variable",
-    [
-        ("text", [MagicMock()], RuntimeVariable.LLMQueriesUsable),
-        ("text", [], RuntimeVariable.LLMQueriesUnusable),
-        ("", [], RuntimeVariable.LLMQueriesUnusable),
-        (None, [], RuntimeVariable.LLMQueriesFailed),
-    ],
-)
-def test_the_outcome_of_a_query_is_counted(answer, chromosomes, variable):
-    algorithm = _algorithm_with_mocked_model()
-    algorithm.model.call_llm_for_uncovered_targets.return_value = answer
     handler = algorithm.model.llm_test_case_handler
-    handler.get_test_case_chromosomes_from_llm_results.return_value = chromosomes
 
-    assert algorithm._query_llm_for_targets({MagicMock(): 0.0}, {}) == chromosomes
-
-    values = algorithm._llm_accounting.values()
-    assert values[RuntimeVariable.LLMQueriesStarted] == 1
-    assert values[variable] == 1
-
-
-@pytest.mark.parametrize("exception", [ValueError, MemoryError, TracingAbortedException])
-def test_an_exception_in_the_parsing_is_counted_and_raised(exception):
-    algorithm = _algorithm_with_mocked_model()
-    handler = algorithm.model.llm_test_case_handler
-    handler.get_test_case_chromosomes_from_llm_results.side_effect = exception("crash")
-
-    with pytest.raises(exception):
-        algorithm._query_llm_for_targets({MagicMock(): 0.0}, {})
-
-    values = algorithm._llm_accounting.values()
-    assert values[RuntimeVariable.LLMQueriesAborted] == 1
-    assert values[RuntimeVariable.LLMQueriesUnfinished] == 0
-
-
-def test_an_answer_after_the_end_of_the_search_is_not_parsed_and_no_query_follows():
-    algorithm = _algorithm_with_mocked_model()
-
-    def answer_at_the_end(*_):
+    def result_at_the_end(*_, **__):
         algorithm._llm_queries_stopped.set()
-        return "text"
+        return LLMGeneration(chromosomes=[_chromosome()])
 
-    algorithm.model.call_llm_for_uncovered_targets.side_effect = answer_at_the_end
+    handler.generate_chromosomes.side_effect = result_at_the_end
 
-    assert algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10) == []
+    generation = algorithm._query_llm_repeatedly({MagicMock(): 0.0}, {}, 10)
 
-    handler = algorithm.model.llm_test_case_handler
-    handler.get_test_case_chromosomes_from_llm_results.assert_not_called()
-    values = algorithm._llm_accounting.values()
-    assert values[RuntimeVariable.LLMQueriesStarted] == 1
-    assert values[RuntimeVariable.LLMQueriesCancelled] == 1
+    assert generation.chromosomes == []
+    handler.generate_chromosomes.assert_called_once()
+    assert algorithm._llm_accounting.values()[RuntimeVariable.LLMQueriesCancelled] == 1
 
 
 class _FakeEndpoint:
@@ -488,23 +451,11 @@ def _query_threads():
 
 def _assert_accounting_is_consistent(search):
     values = search.values
-    outcomes = [
-        RuntimeVariable.LLMQueriesUsable,
-        RuntimeVariable.LLMQueriesUnusable,
-        RuntimeVariable.LLMQueriesFailed,
-        RuntimeVariable.LLMQueriesCancelled,
-        RuntimeVariable.LLMQueriesAborted,
-        RuntimeVariable.LLMQueriesUnfinished,
-    ]
-    assert values[RuntimeVariable.LLMQueriesStarted] == sum(values[o] for o in outcomes)
-    assert values[RuntimeVariable.LLMQueriesUnfinished] == 0
-    assert values[RuntimeVariable.LLMQueriesStarted] == search.algorithm.model.llm_logical_queries
     assert (
         values[RuntimeVariable.LLMSequencesDispatched]
         == values[RuntimeVariable.LLMSequencesDelivered]
         + values[RuntimeVariable.LLMSequenceUnreadAtSearchEnd]
     )
-    assert values[RuntimeVariable.LLMTestsIntegrated] <= values[RuntimeVariable.LLMTestsExtracted]
 
 
 @pytest.mark.parametrize("mode", list(LLMMode))
@@ -517,11 +468,7 @@ def test_a_search_sends_sequences_of_single_queries(mode, subject_properties, tm
     values = search.values
     assert values[RuntimeVariable.LLMSequencesDispatched] >= 1
     assert endpoint.max_open == 1
-    assert values[RuntimeVariable.LLMMaxQueriesInFlight] == 1
-    assert (
-        values[RuntimeVariable.LLMQueriesStarted]
-        <= 3 * values[RuntimeVariable.LLMSequencesDispatched]
-    )
+    assert len(endpoint.prompts) <= 3 * values[RuntimeVariable.LLMSequencesDispatched]
     assert search.counter.generations == 30
     assert search.events
     assert not _query_threads()
@@ -609,8 +556,7 @@ def test_the_end_of_the_search_cancels_a_running_query(subject_properties, tmp_p
     assert values[RuntimeVariable.LLMSequencePendingAtSearchEnd] == 1
     assert values[RuntimeVariable.LLMSequenceUnreadAtSearchEnd] == 1
     assert values[RuntimeVariable.LLMQueriesCancelled] == 1
-    assert values[RuntimeVariable.LLMQueriesStarted] == 1
-    assert values[RuntimeVariable.LLMTestsIntegrated] == 0
+    assert not search.events
     assert values[RuntimeVariable.LLMShutdownSeconds] < 5
     assert search.counter.generations == 30
     assert not _query_threads()
@@ -624,9 +570,9 @@ def test_failed_requests_do_not_end_the_search(mode, subject_properties, tmp_pat
 
     search.run()
 
-    values = search.values
-    assert values[RuntimeVariable.LLMQueriesFailed] == 1
-    assert values[RuntimeVariable.LLMQueriesUsable] >= 2
+    assert len(endpoint.prompts) >= 3
+    assert search.events
+    assert search.counter.generations == 30
     _assert_accounting_is_consistent(search)
 
 
@@ -638,8 +584,7 @@ def test_empty_answers_lead_to_the_same_back_off(mode, subject_properties, tmp_p
     search.run()
 
     values = search.values
-    assert values[RuntimeVariable.LLMQueriesUsable] == 0
-    assert values[RuntimeVariable.LLMQueriesUnusable] >= 1
+    assert endpoint.prompts
     assert values[RuntimeVariable.LLMBackOffs] >= 1
     assert not search.events
     _assert_accounting_is_consistent(search)
@@ -660,9 +605,7 @@ def test_exceptions_in_the_parsing_end_the_search(mode, exception, subject_prope
     ):
         search.run()
 
-    values = search.values
-    assert values[RuntimeVariable.LLMQueriesAborted] == 1
-    assert values[RuntimeVariable.LLMSequencesDelivered] == 0
+    assert not search.events
     assert not _query_threads()
 
 

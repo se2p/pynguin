@@ -64,6 +64,16 @@ Generates tests targeting specific uncovered callables.
 - Output: Tests specifically targeting those callables
 - Purpose: Coverage-guided test generation
 
+### ConstantPoolPrompt / ObjectPoolPrompt
+
+Used by `llmseeding.py` before the search iterations start.
+- **ConstantPoolPrompt** (`constant_pool.yaml`): asks for literals relevant to the module
+  as a dict literal `{"int": [...], "float": [...], "str": [...], "bytes": [...]}`
+  (vars: `module_code`, `module_path`, `max_per_type`).
+- **ObjectPoolPrompt** (`object_pool.yaml`): asks for `test_build_<i>_<k>` functions that
+  construct an instance of the i-th listed type (vars: `module_code`, `module_path`,
+  `type_names`, `sequences_per_type`, `visibility_instructions`, `api_signatures`).
+
 ### Refinement Prompts (per-test)
 
 Used by `pynguin.refinement.pipeline` on one test function at a time.

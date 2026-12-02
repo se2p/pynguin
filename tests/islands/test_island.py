@@ -33,6 +33,7 @@ from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.generationalgorithm import GenerationAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
+from pynguin.ga.algorithms.logosalgorithm import LogosDynaMOSAAlgorithm
 from pynguin.ga.algorithms.mosaalgorithm import MOSAAlgorithm
 from pynguin.ga.algorithms.wholesuitealgorithm import WholeSuiteAlgorithm
 from pynguin.ga.llmtestsuitechromosomefactory import LLMTestSuiteChromosomeFactory
@@ -283,7 +284,7 @@ def test_island_extensions_are_refused_on_lldynamosa(monkeypatch):
         island_module._build_algorithm(task, MagicMock(), MagicMock(), MagicMock())
 
 
-def test_only_lldynamosa_subclasses_dynamosa_across_pynguin():
+def test_only_known_algorithms_subclass_dynamosa_across_pynguin():
     subclasses = set()
     for module_info in pkgutil.walk_packages(pynguin.__path__, "pynguin."):
         try:
@@ -299,7 +300,7 @@ def test_only_lldynamosa_subclasses_dynamosa_across_pynguin():
             except TypeError:
                 continue
 
-    assert subclasses == {LLDynaMOSAAlgorithm}
+    assert subclasses == {LLDynaMOSAAlgorithm, LogosDynaMOSAAlgorithm}
 
 
 def test_new_fds_from_hands_out_numbers_from_the_floor_only_inside_the_context():

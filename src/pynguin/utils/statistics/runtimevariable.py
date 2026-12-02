@@ -157,6 +157,21 @@ class RuntimeVariable(str, enum.Enum):
     # Total number of exceptions
     TotalExceptionsTimeline = "TotalExceptionsTimeline"
 
+    # Number of species in the population (speciation)
+    SpeciesCountTimeline = "SpeciesCountTimeline"
+
+    # Share of the population taken by the largest species (speciation)
+    LargestSpeciesShareTimeline = "LargestSpeciesShareTimeline"
+
+    # Individuals kept only by min-survivors or newborn protection (speciation)
+    ProtectedIndividualsTimeline = "ProtectedIndividualsTimeline"
+
+    # Newborn species protected in the population (speciation)
+    ProtectedSpeciesTimeline = "ProtectedSpeciesTimeline"
+
+    # Total number of species founded during the search (speciation)
+    SpeciesFounded = "SpeciesFounded"
+
     # Number of executed test cases
     Executed = "Executed"
 
@@ -296,6 +311,11 @@ class RuntimeVariable(str, enum.Enum):
     # Number of total LLM calls
     TotalLLMCalls = "TotalLLMCalls"
 
+    # Problem card counters per card type: for each enabled type, the cards
+    # extracted, selected and published, and the test cases admitted, surviving and
+    # the goals they cover, joined by slashes
+    LLMProblemCardStats = "LLMProblemCardStats"
+
     # Seconds the synchronous search loop spent blocked waiting for LLM responses
     LLMBlockingTimeSeconds = "LLMBlockingTimeSeconds"
 
@@ -312,16 +332,11 @@ class RuntimeVariable(str, enum.Enum):
     # Whether an LLM query sequence was not delivered to the search when its loop ended
     LLMSequenceUnreadAtSearchEnd = "LLMSequenceUnreadAtSearchEnd"
 
-    # Stalls detected while no LLM query sequence was outstanding
-    LLMStallsDetected = "LLMStallsDetected"
-
-    # LLM query sequences during which the stall condition held again
-    LLMStallsDeferred = "LLMStallsDeferred"
-
     # Times the stall length was doubled
     LLMBackOffs = "LLMBackOffs"
 
-    # LLM query sequences (one per stall) handed to the query strategy
+    # LLM query sequences (a stall's queries, a producer query or the initial query)
+    # handed to the query strategy
     LLMSequencesDispatched = "LLMSequencesDispatched"
 
     # LLM query sequences whose result the search received
@@ -336,47 +351,8 @@ class RuntimeVariable(str, enum.Enum):
     # Seconds spent in those generations
     LLMPendingGenerationSeconds = "LLMPendingGenerationSeconds"
 
-    # Logical queries started; equals the sum of the six outcomes below
-    LLMQueriesStarted = "LLMQueriesStarted"
-
-    # Logical queries whose answer yielded at least one test case
-    LLMQueriesUsable = "LLMQueriesUsable"
-
-    # Logical queries whose answer yielded no test case
-    LLMQueriesUnusable = "LLMQueriesUnusable"
-
-    # Logical queries that ended without an answer text
-    LLMQueriesFailed = "LLMQueriesFailed"
-
-    # Logical queries the end of the search cancelled before their answer was parsed
+    # LLM queries whose result returned after the search had ended and was discarded
     LLMQueriesCancelled = "LLMQueriesCancelled"
-
-    # Logical queries ended by an exception other than a failed request
-    LLMQueriesAborted = "LLMQueriesAborted"
-
-    # Logical queries without an outcome when the statistics were reported
-    LLMQueriesUnfinished = "LLMQueriesUnfinished"
-
-    # Maximum number of logical queries in flight at the same time
-    LLMMaxQueriesInFlight = "LLMMaxQueriesInFlight"
-
-    # Seconds spent in requests of logical queries, retries included
-    LLMRequestSeconds = "LLMRequestSeconds"
-
-    # Seconds of the longest logical query, retries included
-    LLMMaxRequestSeconds = "LLMMaxRequestSeconds"
-
-    # Seconds spent parsing answers into test cases
-    LLMParsingSeconds = "LLMParsingSeconds"
-
-    # Test cases extracted from the answers of logical queries
-    LLMTestsExtracted = "LLMTestsExtracted"
-
-    # Test cases from logical queries that joined the population
-    LLMTestsIntegrated = "LLMTestsIntegrated"
-
-    # Seconds from each parsed answer with test cases to its integration, summed
-    LLMAnswerToIntegrationSeconds = "LLMAnswerToIntegrationSeconds"
 
     # Seconds from the end of each delivered sequence to its delivery, summed
     LLMSequenceToIntegrationSeconds = "LLMSequenceToIntegrationSeconds"
@@ -402,8 +378,91 @@ class RuntimeVariable(str, enum.Enum):
     # Number of seconds LLM queries took
     LLMQueryTime = "LLMQueryTime"
 
+    # Logical LLM calls that returned a response from the endpoint (cache hits excluded)
+    LLMCallsSucceeded = "LLMCallsSucceeded"
+
+    # Logical LLM calls that failed without a response for a reason other than a timeout
+    LLMCallsFailed = "LLMCallsFailed"
+
+    # Logical LLM calls that failed because the request timed out
+    LLMCallsTimedOut = "LLMCallsTimedOut"
+
+    # Share of LLM statements admitted to a test case, over all responses parsed during
+    # the search (admitted / (admitted + dropped))
+    LLMParsedStatementRatio = "LLMParsedStatementRatio"
+
+    # Wall-clock seconds spent on LLM work before the first search iteration
+    # (initial population seeding and the initial uncovered-targets query)
+    LLMPreSearchTime = "LLMPreSearchTime"
+
+    # Number of stall-triggered LLM queries that were sent
+    LLMStallQueriesSubmitted = "LLMStallQueriesSubmitted"
+
+    # Number of stall-triggered LLM queries that returned a response
+    LLMStallResponsesReceived = "LLMStallResponsesReceived"
+
+    # Number of test cases from stall-triggered LLM queries added to the population
+    LLMStallTestsPublished = "LLMStallTestsPublished"
+
+    # Number of detected stalls without an LLM query because too little budget remained
+    LLMStallSkippedBudget = "LLMStallSkippedBudget"
+
+    # Number of detected stalls without an LLM query because a stall or initial query
+    # was still in flight; a stall behind a producer query only waits for its slot
+    LLMStallSkippedInFlight = "LLMStallSkippedInFlight"
+
+    # Number of test cases from background LLM queries dropped on arrival, because
+    # the search had covered every goal the query aimed at in the meantime and the
+    # test cases cover no goal that is still uncovered
+    LLMAsyncStaleResults = "LLMAsyncStaleResults"
+
+    # Number of LLM queries sent by the continuous producer
+    LLMProducerQueriesSubmitted = "LLMProducerQueriesSubmitted"
+
+    # Number of test cases from continuous-producer LLM queries added to the population
+    LLMProducerTestsPublished = "LLMProducerTestsPublished"
+
+    # Number of LLM calls asking the LLM to repair one of its responses during the search
+    LLMRepairCalls = "LLMRepairCalls"
+
     # Total of LLM test cases tha are merged into the population
     TotalLTCs = "TotalLTCs"
+
+    # LLM test cases injected into the population during the search
+    LLMInjectedTests = "LLMInjectedTests"
+
+    # Injected LLM test cases with a lineage member in the population after the first
+    # selection following their injection
+    LLMInjectedAdmitted = "LLMInjectedAdmitted"
+
+    # Injected LLM test cases with a lineage member in the final population
+    LLMInjectedSurvived = "LLMInjectedSurvived"
+
+    # Offspring blended from injected LLM test cases, per channel
+    LLMBlendGoalCrossoverBred = "LLMBlendGoalCrossoverBred"
+    LLMBlendMutantBred = "LLMBlendMutantBred"
+    LLMBlendTournamentCrossoverBred = "LLMBlendTournamentCrossoverBred"
+
+    # Blended offspring that made it into the population after their first selection
+    LLMBlendGoalCrossoverAdmitted = "LLMBlendGoalCrossoverAdmitted"
+    LLMBlendMutantAdmitted = "LLMBlendMutantAdmitted"
+    LLMBlendTournamentCrossoverAdmitted = "LLMBlendTournamentCrossoverAdmitted"
+
+    # Blended offspring with a descendant in the final population
+    LLMBlendGoalCrossoverSurvived = "LLMBlendGoalCrossoverSurvived"
+    LLMBlendMutantSurvived = "LLMBlendMutantSurvived"
+    LLMBlendTournamentCrossoverSurvived = "LLMBlendTournamentCrossoverSurvived"
+
+    # Lineage members put back into the population by lineage elitism
+    LLMLineageElitismReinsertions = "LLMLineageElitismReinsertions"
+    # Number of LLM-suggested constants added to the constant pool
+    LLMConstantsAdded = "LLMConstantsAdded"
+
+    # Number of LLM construction sequences added to the object pool
+    LLMObjectPoolSequencesAdded = "LLMObjectPoolSequencesAdded"
+
+    # Number of times the test factory reused a pooled LLM construction sequence
+    LLMObjectPoolSequencesUsed = "LLMObjectPoolSequencesUsed"
 
     # LLM statements admitted to a test case and resolved against the cluster
     LLMAdmitted = "LLMAdmitted"
@@ -580,6 +639,22 @@ class RuntimeVariable(str, enum.Enum):
 
     # Number of migrants skipped as duplicates, either before sending or on arrival
     MigrantsDroppedAsDuplicate = "MigrantsDroppedAsDuplicate"
+
+    # ========= LOGOS Evaluation Metrics =========
+    LogosCacheHits = "LogosCacheHits"
+    LogosCacheMisses = "LogosCacheMisses"
+
+    LogosTemplatesGenerated = "LogosTemplatesGenerated"
+    LogosFirstTrySuccesses = "LogosFirstTrySuccesses"
+
+    LogosRepairLoop1 = "LogosRepairLoop1"
+    LogosRepairLoop2 = "LogosRepairLoop2"
+    LogosRepairLoop3 = "LogosRepairLoop3"
+    LogosRepairLoopFailed = "LogosRepairLoopFailed"
+    LogosTotalCombinedTestCases = "LogosTotalCombinedTestCases"
+    LogosIntegrationSuccesses = "LogosIntegrationSuccesses"
+    LogosIntegrationFailures = "LogosIntegrationFailures"
+    LogosIntegrationTargetExceptions = "LogosIntegrationTargetExceptions"
 
     def __repr__(self):
         return f"{self.name}"

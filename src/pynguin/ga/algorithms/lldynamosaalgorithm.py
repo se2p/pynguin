@@ -14,14 +14,18 @@ from typing import TYPE_CHECKING
 
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
-from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker
+from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker, _timed
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    import pynguin.ga.computations as ff
     import pynguin.ga.testcasechromosome as tcc
     import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.large_language_model.targets import TargetDiagnosis
 
 import pynguin.configuration as config
 from pynguin.utils.generic.genericaccessibleobject import (
@@ -50,14 +54,14 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             self._logger.info("Coverage before LLM call: %5f", coverage_before)
             stat.track_output_variable(RuntimeVariable.CoverageBeforeLLMCall, coverage_before)
 
-            llm_chromosomes = self._query_initial_targets()
-            if llm_chromosomes is None:
+            generation = self._query_initial_targets()
+            if generation is None:
                 self._logger.info(
                     "Initial LLM query runs in the background; its result is integrated "
                     "when it completes."
                 )
                 return
-            self._population += llm_chromosomes
+            self._population += self._register_injected_chromosomes(generation.chromosomes)
             # DynaMOSA's UpdateTargets, not archive.update(): also unlocks any goals
             # whose parent these chromosomes just covered.
             self._goals_manager.update(self._population)
@@ -75,6 +79,23 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         super()._integrate_llm_chromosomes(llm_chromosomes)
         if hasattr(self, "_goals_manager"):
             self._goals_manager.update(self._population)
+
+    def _update_goals_with(self, chromosomes: list[tcc.TestCaseChromosome]) -> None:
+        """Updates the archive and unlocks goals with chromosomes that joined late.
+
+        Args:
+            chromosomes: The chromosomes.
+        """
+        self._goals_manager.update(chromosomes)
+
+    def _blend_target_goals(self) -> Iterable[ff.FitnessFunction]:
+        """Restricts goal crossovers to the goals DynaMOSA has unlocked.
+
+        Returns:
+            The current goals that are still uncovered.
+        """
+        uncovered = self._archive.uncovered_goals
+        return [goal for goal in self._goals_manager.current_goals if goal in uncovered]
 
     def _update_archive_with_initial_tests(
         self, working_chromosomes: list[tcc.TestCaseChromosome]
@@ -113,13 +134,18 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 
+        self._reset_llm_statistics()
+        pre_search_time = _timed(self._enrich_pools_from_llm)
         if config.configuration.large_language_model.hybrid_initial_population:
-            self._seed_archive_from_llm()
+            pre_search_time += _timed(self._seed_archive_from_llm)
 
         self._population = self._get_random_population()
         self._goals_manager.update(self._population)
 
-        self._target_initial_uncovered_goals()
+        pre_search_time += _timed(self._target_initial_uncovered_goals)
+        stat.set_output_variable_for_runtime_variable(
+            RuntimeVariable.LLMPreSearchTime, pre_search_time
+        )
 
         # Calculate dominance ranks and crowding distance
         fronts = self._ranking_function.compute_ranking_assignment(
@@ -129,6 +155,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             fast_epsilon_dominance_assignment(
                 fronts.get_sub_front(i), self._goals_manager.current_goals
             )
+        self._init_speciation(fronts)
 
         self.before_first_search_iteration(self.create_test_suite(self._archive.solutions))
 
@@ -143,6 +170,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
                     self.after_search_iteration(self.create_test_suite(self._archive.solutions))
         finally:
             query_exception = self._stop_llm_queries()
+            self._report_problem_card_stats()
 
         if query_exception is not None:
             raise query_exception
@@ -189,7 +217,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         self,
     ) -> tuple[
         dict[GenericCallableAccessibleObject, float],
-        dict[GenericCallableAccessibleObject, str],
+        dict[GenericCallableAccessibleObject, TargetDiagnosis],
     ]:
         """Identifies the highest-priority uncovered target, priority = 1 - coverage.
 
@@ -233,12 +261,20 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         )
         filtered_gao_coverage_map = self._filter_gao_by_coverage(gao_coverage_map)
         targeted_gao_coverage_map = select_highest_priority_target(filtered_gao_coverage_map)
-
-        diagnostics = {
-            gao: self._diagnose_callable(gao, line_annotations) for gao in targeted_gao_coverage_map
-        }
-        diagnostics = {gao: hint for gao, hint in diagnostics.items() if hint}
+        diagnostics = self._diagnose_targets(targeted_gao_coverage_map, line_annotations)
         return targeted_gao_coverage_map, diagnostics
+
+    def _uncovered_goals_for_targeting(self) -> Iterable[ff.FitnessFunction]:
+        """The uncovered goals among the goals DynaMOSA currently pursues.
+
+        Goals whose control-dependence parent is still uncovered are not listed: the
+        prompt asks for the parent's outcome first, as DynaMOSA does.
+
+        Returns:
+            The currently active goals that the archive has not covered yet.
+        """
+        uncovered = self._archive.uncovered_goals
+        return [goal for goal in self._goals_manager.current_goals if goal in uncovered]
 
     def target_uncovered_callables(self) -> list[tcc.TestCaseChromosome]:
         """Identifies the highest-priority uncovered target, queries an LLM.
@@ -249,4 +285,4 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             A list of `TestCaseChromosome` objects derived from the LLM query result.
         """
         targets_map, diagnostics = self._select_uncovered_targets()
-        return self._query_llm_for_targets(targets_map, diagnostics)
+        return self._query_llm_for_targets(targets_map, diagnostics).chromosomes

@@ -23,7 +23,7 @@ import pynguin.generator as gen
 from pynguin.configuration import CoverageMetric
 from pynguin.instrumentation.machinery import install_import_hook
 from pynguin.instrumentation.tracer import SubjectProperties
-from pynguin.utils.exceptions import CannotInstrumentCompiledModuleError
+from pynguin.utils.exceptions import CannotInstrumentCompiledModuleError, ForbiddenModuleError
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 from pynguin.utils.timeout import TestExecutionTimeoutError
 
@@ -401,10 +401,40 @@ def test__setup_report_dir_not_required(tmp_path: Path):
 
 
 def test_run(tmp_path):
-    gen.set_configuration(configuration=MagicMock(log_file=None, project_path=tmp_path / "nope"))
+    gen.set_configuration(
+        configuration=MagicMock(log_file=None, project_path=tmp_path / "nope", module_name="foo")
+    )
     with mock.patch("pynguin.generator._run") as run_mock:
         gen.run_pynguin()
         run_mock.assert_called_once()
+
+
+def test_run_forbidden_module(tmp_path):
+    gen.set_configuration(
+        configuration=MagicMock(
+            log_file=None, project_path=tmp_path, module_name="semantic_release.version"
+        )
+    )
+    with (
+        mock.patch("pynguin.generator._run") as run_mock,
+        pytest.raises(ForbiddenModuleError),
+    ):
+        gen.run_pynguin()
+    run_mock.assert_not_called()
+
+
+def test_run_forbidden_module_check_disabled(tmp_path):
+    gen.set_configuration(
+        configuration=MagicMock(
+            log_file=None,
+            project_path=tmp_path,
+            module_name="semantic_release.version",
+            check_forbidden_modules=False,
+        )
+    )
+    with mock.patch("pynguin.generator._run") as run_mock:
+        gen.run_pynguin()
+    run_mock.assert_called_once()
 
 
 def test_integrate(tmp_path):
@@ -724,6 +754,79 @@ def test_verify_config_migration_allows_lldynamosa(tmp_path):
     )
     gen.set_configuration(configuration)
     gen._verify_config()
+
+
+def _producer_configuration(tmp_path, **llm_options):
+    return config.Configuration(
+        algorithm=config.Algorithm.LLDYNAMOSA,
+        module_name="example",
+        test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+        project_path=str(tmp_path),
+        large_language_model=config.LLMConfiguration(async_producer=True, **llm_options),
+    )
+
+
+def test_verify_config_async_producer_requires_async_mode(tmp_path):
+    gen.set_configuration(_producer_configuration(tmp_path, llm_mode=config.LLMMode.SYNC))
+    with pytest.raises(gen.ConfigurationException, match=r"async_producer requires llm_mode"):
+        gen._verify_config()
+
+
+def test_verify_config_async_producer_rejects_negative_delay(tmp_path):
+    gen.set_configuration(
+        _producer_configuration(tmp_path, llm_mode=config.LLMMode.ASYNC, async_producer_delay=-1.0)
+    )
+    with pytest.raises(gen.ConfigurationException, match=r"must not be negative"):
+        gen._verify_config()
+
+
+def test_verify_config_async_producer_allows_async_mode(tmp_path):
+    gen.set_configuration(
+        _producer_configuration(tmp_path, llm_mode=config.LLMMode.ASYNC, async_producer_delay=5.0)
+    )
+    gen._verify_config()
+
+
+def _speciation_configuration(tmp_path, algorithm, **search_options):
+    return config.Configuration(
+        algorithm=algorithm,
+        module_name="example",
+        test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+        project_path=str(tmp_path),
+        search_algorithm=config.SearchAlgorithmConfiguration(**search_options),
+    )
+
+
+@pytest.mark.parametrize("option", ["speciation", "speciation_track_only"])
+@pytest.mark.parametrize(
+    "algorithm", [config.Algorithm.MOSA, config.Algorithm.MIO, config.Algorithm.WHOLE_SUITE]
+)
+def test_verify_config_speciation_requires_dynamosa_or_lldynamosa(tmp_path, algorithm, option):
+    gen.set_configuration(_speciation_configuration(tmp_path, algorithm, **{option: True}))
+    with pytest.raises(
+        gen.ConfigurationException,
+        match=r"Speciation requires algorithm to be DYNAMOSA or LLDYNAMOSA",
+    ):
+        gen._verify_config()
+
+
+@pytest.mark.parametrize("algorithm", [config.Algorithm.DYNAMOSA, config.Algorithm.LLDYNAMOSA])
+def test_verify_config_speciation_allows_dynamosa_and_lldynamosa(tmp_path, algorithm):
+    gen.set_configuration(_speciation_configuration(tmp_path, algorithm, speciation=True))
+    gen._verify_config()
+
+
+def test_verify_config_rejects_invalid_speciation_options(tmp_path):
+    gen.set_configuration(
+        _speciation_configuration(
+            tmp_path,
+            config.Algorithm.DYNAMOSA,
+            speciation_track_only=True,
+            speciation_max_species_share=0.0,
+        )
+    )
+    with pytest.raises(gen.ConfigurationException, match=r"speciation_max_species_share"):
+        gen._verify_config()
 
 
 @pytest.mark.parametrize(

@@ -41,6 +41,28 @@ The LLM integration provides AI-assisted test generation capabilities:
   - Integrates with deserializer and rewriter.
   - Saves intermediate results for debugging.
 
+- **Call tracing** (`tracing.py`): Structured per-call records
+  - `LLMCallRecord`: purpose, targets, prompt, response, latency, tokens, retries, outcome,
+    deserialisation counts, repair attempt index and parent call id of one logical call.
+  - Covers calls made through `LLMAgent`. Direct LLM client users are not traced: type inference,
+    the `LLM` algorithm (`generator._run_llm`) and refinement (`refinement/llm_client.py`).
+  - Written as JSON lines to `<trace_dir>/llm_calls.jsonl` when `large_language_model.trace_dir` is set.
+  - Feeds the `LLMCallsSucceeded` / `LLMCallsFailed` / `LLMCallsTimedOut` runtime variables.
+  - Search-time calls go through `LLMTestCaseHandler.generate_chromosomes`, which parses the
+    response, records the deserialisation result and, with `repair_attempts > 0`, asks for a
+    repair in the same conversation (`ConversationRepairPrompt`).
+- **LLM seeding** (`llmseeding.py`): LLM-based constant and object pools
+  - `parse_llm_constants()`: parses the answer to `ConstantPoolPrompt` (a dict literal,
+    evaluated with `ast.literal_eval`) into a `ConstantPool`, capped per type.
+  - `select_object_pool_types()`: picks the non-builtin parameter types of the SUT.
+  - `build_object_pool()`: deserializes each `test_build_<i>_<k>` function of the answer to
+    `ObjectPoolPrompt` on its own, executes it, and keeps working sequences in an
+    `LLMObjectPool` that `TestFactory._create_or_reuse_var` reuses with
+    `llm_object_pool_reuse_probability`.
+  - Enabled by `enrich_constant_pool` / `enrich_object_pool`; LLMOSA and LLDYNAMOSA fill
+    the pools right after `before_search_start()`, so the queries count against the
+    search budget.
+
 - **LLMCache** (`cache.py`): Hashed caching system
   - Correct, reproducible file-based caching under `~/.cache/pynguin/llm/`.
   - Keys on hashes computed from `RenderedRequest` values.
@@ -60,13 +82,16 @@ Jinja2 prompt templates configured via YAML files:
 - **Prompt Configurations** (`resources/*.yaml`): YAML templates specifying:
   - `system_message_template`: System role prompt template.
   - `user_message_template`: User request prompt template.
-  - `temperature` / `max_tokens` / `stop` / `model` overrides.
+  - `max_tokens` / `stop` overrides. Model and temperature come only from
+    `config.configuration.large_language_model`; a prompt YAML cannot set them.
 
 - **Prompt Subclasses**:
   - `TestCaseGenerationPrompt`
   - `AssertionGenerationPrompt`
   - `UncoveredTargetsPrompt`
+  - `ConstantPoolPrompt` and `ObjectPoolPrompt` (LLM seeding)
   - `LocalSearchPrompt`
+  - `ConversationRepairPrompt` (continues a conversation with the error its last answer caused)
   - `BaseInferencePrompt` -> `TypeInferencePrompt` and `TypeAndSubtypeInferencePrompt`
 
 ### parsing/

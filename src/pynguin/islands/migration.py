@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from multiprocess.reduction import ForkingPickler
 
 from pynguin.testcase.execution_result import ExecutionResult
+from pynguin.utils.type_utils import is_multiprocess_picklable
 
 if TYPE_CHECKING:
     import multiprocess.managers as mp_managers
@@ -44,23 +45,7 @@ def compute_test_case_hash(test_case: tc.TestCase) -> str:
     return hashlib.sha256(test_case.to_code().encode()).hexdigest()
 
 
-def _can_be_sent(obj: object) -> bool:
-    """Check whether an object can be pickled the way multiprocess sends it.
-
-    Args:
-        obj: The object to check.
-
-    Returns:
-        Whether multiprocess can pickle the object.
-    """
-    try:
-        ForkingPickler.dumps(obj)
-    except Exception:  # noqa: BLE001
-        return False
-    return True
-
-
-_can_part_be_sent = functools.cache(_can_be_sent)
+_can_part_be_sent = functools.cache(is_multiprocess_picklable)
 
 
 def pack(message: object) -> bytes:
@@ -119,7 +104,7 @@ def portable_test_case(test_case: tc.TestCase) -> tc.TestCase | None:
                 index,
                 dataclasses.replace(statement, accessible=accessible, bound_type=bound_type),
             )
-    return copy if _can_be_sent(copy) else None
+    return copy if is_multiprocess_picklable(copy) else None
 
 
 def portable_execution_result(result: ExecutionResult) -> ExecutionResult | None:
@@ -145,7 +130,7 @@ def portable_execution_result(result: ExecutionResult) -> ExecutionResult | None
     copy.execution_trace = dataclasses.replace(result.execution_trace, executed_assertions=[])
     for position, exception in result.exceptions.items():
         copy.report_new_thrown_exception(position, Exception(type(exception).__name__))
-    return copy if _can_be_sent(copy) else None
+    return copy if is_multiprocess_picklable(copy) else None
 
 
 @dataclasses.dataclass

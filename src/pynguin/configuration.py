@@ -79,6 +79,9 @@ class Algorithm(str, enum.Enum):
     --filter-covered-targets-from-test-cluster True.
     """
 
+    LOGOS_DYNAMOSA = "LOGOS_DYNAMOSA"
+    """The LOGOS Dynamic Many-Objective Sorting Algorithm with a-priori LLM seeding."""
+
 
 class AssertionGenerator(str, enum.Enum):
     """Different approaches for assertion generation supported by Pynguin."""
@@ -255,6 +258,29 @@ class StatisticsBackend(str, enum.Enum):
     """Write statistics to a CSV file."""
 
 
+class ProblemCardType(str, enum.Enum):
+    """The kinds of diagnosis an uncovered-targets prompt can give for a callable."""
+
+    UNREACHED_CALLABLE = "UNREACHED_CALLABLE"
+    """None of the callable's lines were covered."""
+
+    BRANCH_POLARITY_GAP = "BRANCH_POLARITY_GAP"
+    """A branch inside the callable only ever took one outcome."""
+
+    EXCEPTION_BARRIER = "EXCEPTION_BARRIER"
+    """Tests that call the callable raise before the call is reached."""
+
+    CDG_BOTTLENECK = "CDG_BOTTLENECK"
+    """A condition is never evaluated because the condition it depends on never took
+    the required outcome."""
+
+    TYPE_NEVER_ATTEMPTED = "TYPE_NEVER_ATTEMPTED"
+    """A parameter accepts several types, but some of them were never passed."""
+
+    ENVIRONMENT_BARRIER = "ENVIRONMENT_BARRIER"
+    """Calls of the callable fail with a file system or network error."""
+
+
 class CoverageMetric(str, enum.Enum):
     """The different available coverage metrics available for optimisation."""
 
@@ -280,6 +306,16 @@ class Selection(str, enum.Enum):
 
     TOURNAMENT_SELECTION = "TOURNAMENT_SELECTION"
     """Tournament selection.  Use `tournament_size` to set size."""
+
+
+class SpeciationMetric(str, enum.Enum):
+    """Distance metrics for grouping test cases into species."""
+
+    METHOD_CALL_JACCARD = "METHOD_CALL_JACCARD"
+    """Jaccard distance of the sets of names called in the test cases."""
+
+    TRACE_BRANCH_JACCARD = "TRACE_BRANCH_JACCARD"
+    """Jaccard distance of the sets of branches covered by the test cases."""
 
 
 @dataclasses.dataclass
@@ -675,7 +711,9 @@ class TypeInferenceConfiguration:
     """Configuration related to type inference."""
 
     type_inference_strategy: TypeInferenceStrategy = TypeInferenceStrategy.TYPE_HINTS
-    """The strategy for type-inference that shall be used"""
+    """The strategy for type-inference that shall be used.  The LLM-based strategies
+    query the LLM while the test cluster is built, before the search budget starts,
+    so their time is not counted against the search budget."""
 
     type_tracing: bool | float = 0.0
     """Probability to trace usage of parameters with unknown types to improve type
@@ -978,6 +1016,76 @@ class SearchAlgorithmConfiguration:
     number_of_mutations: int = 3
     """Number of mutations that should be applied in one breeding step."""
 
+    llm_blend_goal_crossovers: int = 0
+    """LLM-based algorithms only. Number of offspring bred from each injected LLM test
+    by crossover with the population member closest to the uncovered goal that the
+    injected test gets closest to. 0 disables this channel."""
+
+    llm_blend_mutants: int = 0
+    """LLM-based algorithms only. Number of mutants bred from each injected LLM test.
+    0 disables this channel."""
+
+    llm_blend_tournament_crossovers: int = 0
+    """LLM-based algorithms only. Number of offspring bred from each injected LLM test
+    by crossover with a partner picked by the selection operator. 0 disables this
+    channel."""
+
+    llm_blend_max_evaluations: int = 0
+    """LLM-based algorithms only. Maximum number of blended offspring added per
+    generation; the remaining offspring are bred in the next generations. 0 means no
+    limit."""
+
+    llm_blend_keep_raw: bool = True
+    """LLM-based algorithms only. Whether injected LLM tests join the population
+    themselves. If False, only their blended offspring compete; this only applies when
+    at least one blend channel is enabled."""
+
+    llm_lineage_elitism_generations: int = 0
+    """LLM-based algorithms only. For this many generations after an LLM test was
+    injected, the best member of its lineage is put back into the population if
+    selection dropped all of them. 0 disables lineage elitism."""
+
+    llm_lineage_elitism_max_fraction: float = 0.1
+    """LLM-based algorithms only. Maximum number of members lineage elitism puts back
+    per generation, as a fraction of the population size. They replace the worst
+    members of the population."""
+
+    speciation: bool = False
+    """Group the test cases of DynaMOSA (and LLDynaMOSA) into species and use the
+    species in selection, see the other `speciation_*` options."""
+
+    speciation_track_only: bool = False
+    """Assign species and record the speciation statistics without changing the
+    selection.  Has no effect if `speciation` is enabled."""
+
+    speciation_metric: SpeciationMetric = SpeciationMetric.METHOD_CALL_JACCARD
+    """The distance metric used to assign test cases to species."""
+
+    speciation_threshold: float = 0.5
+    """Maximum distance of a test case to a species' representative to join that
+    species.  Expects values in [0,1]."""
+
+    speciation_max_species_share: float = 1.0
+    """Maximum share of the next population a single species may take, applied from
+    the second front on.  The first (preference) front is always kept whole.  Expects
+    values in (0,1]; 1.0 disables the cap."""
+
+    speciation_min_survivors: int = 0
+    """Number of members each species keeps in the next population, if it has
+    them."""
+
+    speciation_newborn_protection: int = 0
+    """Number of generations a newly founded species keeps at least its best member
+    in the next population.  0 disables the protection."""
+
+    speciation_restrict_mating: bool = False
+    """Select the second parent from the species of the first parent, if that
+    species has more than one member in the population."""
+
+    speciation_fitness_sharing: bool = False
+    """Divide the crowding distance of each test case by the size of its species
+    before a front is cut."""
+
 
 @dataclasses.dataclass
 class StringStatementConfiguration:
@@ -1096,6 +1204,27 @@ class LLMConfiguration:
     iterations start.  Like seeding, this front-loads token cost; prefer
     ``call_llm_on_stall_detection`` for the recommended stagnation-only setup."""
 
+    tests_per_query: int = 0
+    """How many test functions an uncovered-targets query asks the LLM to write.  Set to
+    0 to ask for no particular number and let the model decide."""
+
+    problem_cards: list[ProblemCardType] = dataclasses.field(
+        default_factory=lambda: [
+            ProblemCardType.UNREACHED_CALLABLE,
+            ProblemCardType.BRANCH_POLARITY_GAP,
+        ]
+    )
+    """The kinds of problem card (diagnosis of why a callable is uncovered) that an
+    uncovered-targets prompt may contain."""
+
+    max_problem_cards_per_target: int = 3
+    """The maximum number of problem cards a prompt shows per callable.  Cards are
+    chosen in the order of ``problem_cards``."""
+
+    problem_card_cooldown: int = 0
+    """The number of uncovered-targets queries after a query that do not repeat its
+    problem cards.  0 sends a card whenever it applies."""
+
     coverage_threshold: float = 1
     """The coverage threshold when to call the LLM for low-coverage targets.
     The value must be from [0.0, 1.0]."""
@@ -1166,28 +1295,105 @@ class LLMConfiguration:
     entirely and leave the provider's default behaviour unchanged, e.g. for a
     non-reasoning model or a provider that rejects unknown ``extra_body`` keys."""
 
-    temperature: float | None = None
-    """The sampling temperature of every LLM request, overriding the value of the
-    prompt's YAML file (``defaults.yaml`` sets 0.0).  ``None`` keeps the YAML value.
-    CodaMOSA sampled at 0.8."""
+    temperature: float = 0.0
+    """The sampling temperature of every LLM request built from a prompt template.
+    The default of 0 makes the model choose its most likely answer; CodaMOSA sampled
+    at 0.8."""
 
     sampling_seed: bool = False
     """Whether to send a sampling seed with every LLM request, so that a run with the
     same seed asks the endpoint for the same samples.  The seed is derived from the
     run's seed (``seeding.seed``), the request's content, and how many requests with
     the same content the client has sent before, so repeated queries with the same
-    prompt (``llm_queries_per_stall``) still get different samples.  Retries of a
+    prompt still get different samples.  Retries of a
     request reuse its seed.  Endpoints may still return different samples for the same
     seed, e.g. when they batch requests together."""
 
     cache_dir: str = "~/.cache/pynguin/llm"
     """The directory to store cached responses."""
 
+    logos_n_templates: int = 3
+    """The number of diverse STF templates the LLM should generate per unknown
+    parameter when using the LOGOS_DYNAMOSA algorithm."""
+
     max_concurrency: int = 5
     """The maximum number of concurrent LLM requests when using async mode."""
 
     llm_mode: LLMMode = LLMMode.SYNC
     """The execution mode for LLM queries in search algorithms (sync or async)."""
+
+    async_producer: bool = False
+    """Whether LLMOSA and LLDYNAMOSA keep an LLM query for uncovered targets running
+    in the background during the whole search, not only after a stall: whenever no
+    query is in flight, the next one is sent.  Requires ``llm_mode`` ASYNC, so the
+    search never waits for it.  Independent of ``call_llm_on_stall_detection``; with
+    both enabled they share the single in-flight query and a due stall query goes
+    first: producer results do not restart the stall window.  Producer queries do
+    not count against ``max_llm_interventions``; they respect
+    ``min_remaining_budget_for_llm`` and ``async_producer_delay``.  After a query
+    that left the coverage unchanged, the producer waits until the coverage changes,
+    since the next query would repeat it."""
+
+    async_producer_delay: float = 0.0
+    """Seconds the continuous producer (``async_producer``) waits after an LLM query
+    completed before it sends the next one.  ``0`` sends it at once."""
+
+    trace_dir: str = ""
+    """Directory for a structured trace of the LLM calls (empty disables tracing).
+    When set, every logical LLM call made through Pynguin's LLM agent (test
+    generation in the LLM-based search algorithms, repair, assertions, local
+    search) is appended as one JSON line to ``llm_calls.jsonl`` in this directory: call id,
+    purpose, targets, prompt, response, latency, token counts, retries, outcome,
+    deserialisation counts, repair attempt index and parent call id.  Calls that
+    bypass the agent are not traced: LLM type inference, the single generation
+    call of the ``LLM`` algorithm, and the refinement calls."""
+
+    repair_attempts: int = 0
+    """How often an LLM response produced during the search (initial population,
+    uncovered targets, stall queries) is sent back for repair.  A repair is asked for
+    in the same conversation, with the error, when the response cannot be parsed,
+    all its statements are dropped, or (where Pynguin executes the LLM tests before
+    using them) some of the resulting tests raise or time out; then only those
+    tests are sent back.  Repair calls count against the search
+    budget.  ``0`` disables repair."""
+    enrich_constant_pool: bool = False
+    """Whether to ask the LLM, once before the search iterations start, for typed
+    literals (int, float, str, bytes) that are relevant to the module under test and
+    to add them to the constant pool.  The query runs after the search budget has
+    started, so it counts against the budget.  Only used by LLMOSA and LLDYNAMOSA,
+    and skipped for parallel island runs.  Can be combined with
+    ``hybrid_initial_population``."""
+
+    llm_constants_per_type: int = 20
+    """Maximum number of LLM-suggested constants kept per type (int, float, str,
+    bytes) when ``enrich_constant_pool`` is enabled."""
+
+    llm_constant_reuse_probability: float = 0.5
+    """Probability to draw a constant from the LLM constant pool when it holds a
+    value of the requested type; otherwise the request falls through to the dynamic
+    and static constant pools.  The value must be from [0.0, 1.0]."""
+
+    enrich_object_pool: bool = False
+    """Whether to ask the LLM, once before the search iterations start, for short
+    construction sequences of the parameter types of the module under test.  The
+    sequences that execute without an exception are kept in a per-type object pool,
+    which the test factory reuses when it needs an object of a pooled type.  The
+    query runs after the search budget has started, so it counts against the budget.
+    Only used by LLMOSA and LLDYNAMOSA, and skipped for parallel island runs.  Can be
+    combined with ``hybrid_initial_population``."""
+
+    llm_object_pool_max_types: int = 10
+    """Maximum number of parameter types the LLM is asked to construct when
+    ``enrich_object_pool`` is enabled."""
+
+    llm_object_pool_sequences_per_type: int = 3
+    """Number of construction sequences the LLM is asked to write per type when
+    ``enrich_object_pool`` is enabled."""
+
+    llm_object_pool_reuse_probability: float = 0.5
+    """Probability that the test factory reuses a pooled LLM construction sequence
+    when it needs a new object of a pooled type, instead of building one from the
+    test cluster's generators.  The value must be from [0.0, 1.0]."""
 
 
 @dataclasses.dataclass
@@ -1483,6 +1689,11 @@ class Configuration:
     """Whether to use filesystem isolation during test execution.
     Filesystem isolation provides some safety by tracking and controlling file operations,
     e.g. preventing file deletion of non-created files, but adds performance overhead."""
+
+    check_forbidden_modules: bool = True
+    """Refuse to run on modules that are known to cause harmful side effects, such as
+    python-semantic-release (see ``pynguin.utils.forbidden_modules``). Disable this
+    only when Pynguin runs in an isolated environment, e.g. a throwaway container."""
 
 
 # Singleton instance of the configuration.

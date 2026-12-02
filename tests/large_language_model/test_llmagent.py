@@ -20,6 +20,8 @@ from pynguin.large_language_model.llmagent import (
     get_module_source_code,
     get_visibility_instructions,
 )
+from pynguin.large_language_model.prompts.constantpoolprompt import ConstantPoolPrompt
+from pynguin.large_language_model.prompts.objectpoolprompt import ObjectPoolPrompt
 from pynguin.large_language_model.prompts.testcasegenerationprompt import (
     TestCaseGenerationPrompt,
 )
@@ -309,3 +311,41 @@ def test_generate_tests_for_module_under_test_passes_api_signatures(monkeypatch)
         "    public_method(self, x: int) -> int",
     ]
     assert "API of the module under test" in prompt.build_prompt()
+
+
+def _agent(monkeypatch) -> LLMAgent:
+    monkeypatch.setattr(config.configuration, "module_name", "tests.fixtures.examples.llm_pools")
+    monkeypatch.setattr(config.configuration.large_language_model, "model_name", "test-model")
+    monkeypatch.setattr(
+        "pynguin.large_language_model.client.require_api_key",
+        lambda: MagicMock(get_secret_value=MagicMock(return_value="test-api-key")),
+    )
+    monkeypatch.setattr("pynguin.large_language_model.llmagent.openai.OpenAI", MagicMock)
+    return LLMAgent()
+
+
+def test_generate_constants_for_module_under_test(monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "llm_constants_per_type", 3)
+    agent = _agent(monkeypatch)
+    with patch.object(LLMAgent, "query", return_value="answer") as query:
+        assert agent.generate_constants_for_module_under_test() == "answer"
+
+    prompt = query.call_args.args[0]
+    assert isinstance(prompt, ConstantPoolPrompt)
+    assert prompt.max_per_type == 3
+    assert "def is_magic" in prompt.module_code
+
+
+def test_generate_object_construction_sequences(monkeypatch):
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "llm_object_pool_sequences_per_type", 4
+    )
+    agent = _agent(monkeypatch)
+    with patch.object(LLMAgent, "query", return_value="answer") as query:
+        assert agent.generate_object_construction_sequences(["m.Config"]) == "answer"
+
+    prompt = query.call_args.args[0]
+    assert isinstance(prompt, ObjectPoolPrompt)
+    assert prompt.type_names == ["m.Config"]
+    assert prompt.sequences_per_type == 4
+    assert "class Config(name: str, limit: int)" in prompt.api_signatures
