@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import libcst as cst
 import pytest
 
+import pynguin.configuration as config
 import pynguin.ga.coveragegoals as bg
 from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
 from pynguin.large_language_model.population_tests import (
@@ -136,9 +137,27 @@ def test_select_wraps_the_raising_statement_and_drops_the_rest(subject_propertie
     first, second = _select([builtin, custom], subject_properties)[TARGET]
 
     assert first.code == "a = 1\nwith pytest.raises(ValueError):\n    b = f(a)\n"
-    assert second.code == (
-        f"with pytest.raises({__name__}.{CustomError.__qualname__}):\n    d = g()\n"
-    )
+    # A local class cannot be named in a test.
+    assert second.code == "with pytest.raises(Exception):\n    d = g()\n"
+
+
+class SutError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("module_name", "expected"),
+    [(__name__, "test_population_tests_.SutError"), ("other", f"{__name__}.SutError")],
+)
+def test_select_names_exceptions_of_the_module_under_test_by_alias(
+    subject_properties, monkeypatch, module_name, expected
+):
+    monkeypatch.setattr(config.configuration, "module_name", module_name)
+    chromosome = _chromosome("d = g()", calls=(TARGET,), raised_at=0, exception=SutError())
+
+    (test,) = _select([chromosome], subject_properties)[TARGET]
+
+    assert test.code == f"with pytest.raises({expected}):\n    d = g()\n"
 
 
 def test_select_takes_nothing_when_disabled(subject_properties):
@@ -221,3 +240,21 @@ def test_select_serves_targets_without_card_before_callers_of_carded_ones(subjec
     )
 
     assert _codes(selected) == {OTHER: ["reaches_other"]}
+
+
+def test_select_stops_at_a_raising_raw_assertion(subject_properties):
+    chromosome = _chromosome(
+        "a = f()\nassert a == 2\nb = g(a)", calls=(TARGET,), raised_at=1, exception=AssertionError()
+    )
+
+    (test,) = _select([chromosome], subject_properties)[TARGET]
+
+    assert test.code == "a = f()\n"
+
+
+def test_select_ignores_calls_after_the_raising_statement(subject_properties):
+    chromosome = _chromosome(
+        "a = f()\nb = g(a)", calls=(None, TARGET), raised_at=0, exception=ValueError()
+    )
+
+    assert _select([chromosome], subject_properties) == {}

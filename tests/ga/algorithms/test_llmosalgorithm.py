@@ -1769,13 +1769,17 @@ def test_due_stall_does_not_replace_a_result_that_finished_after_poll(
     assert llmosa_algorithm._population == [chromosome]
 
 
+@patch("pynguin.ga.algorithms.llmosalgorithm.describe_callable")
 @patch("pynguin.ga.algorithms.llmosalgorithm.select_population_tests")
 @patch("pynguin.ga.algorithms.llmosalgorithm.collect_uncovered_goals")
 @patch("pynguin.ga.algorithms.llmosalgorithm.source_range")
-def test_diagnose_targets_attaches_population_tests(
-    mock_source_range, mock_collect, mock_select, llmosa_algorithm, monkeypatch
+def test_diagnose_targets_attaches_population_tests(  # noqa: PLR0917
+    mock_source_range, mock_collect, mock_select, mock_describe, llmosa_algorithm, monkeypatch
 ):
-    with_card, without_card = (MagicMock(spec=GenericCallableAccessibleObject) for _ in range(2))
+    with_card, without_card, unknown_kind = (
+        MagicMock(spec=GenericCallableAccessibleObject) for _ in range(3)
+    )
+    mock_describe.side_effect = lambda gao: None if gao is unknown_kind else "a callable"
     mock_source_range.return_value = (1, 5)
     mock_collect.return_value = {}
     llmosa_algorithm._problem_cards = MagicMock()
@@ -1789,7 +1793,7 @@ def test_diagnose_targets_attaches_population_tests(
     monkeypatch.setattr(llm_config, "prompt_population_tests", 2)
     monkeypatch.setattr(llm_config, "max_context_chars", 400)
 
-    result = llmosa_algorithm._diagnose_targets([with_card, without_card], [])
+    result = llmosa_algorithm._diagnose_targets([with_card, without_card, unknown_kind], [])
 
     assert result[without_card] == TargetDiagnosis(population_tests=(test,))
     ranges, chromosomes, _, _, _, with_cards = mock_select.call_args.args

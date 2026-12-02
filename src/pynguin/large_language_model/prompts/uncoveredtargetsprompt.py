@@ -11,17 +11,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from pynguin.large_language_model.prompts.prompt import Prompt
-from pynguin.large_language_model.targets import TargetDiagnosis, describe
-from pynguin.utils.generic.genericaccessibleobject import (
-    GenericCallableAccessibleObject,
-    GenericConstructor,
-    GenericFunction,
-    GenericMethod,
-)
+from pynguin.large_language_model.targets import TargetDiagnosis, describe, describe_callable
 
 if TYPE_CHECKING:
     from pynguin.large_language_model.population_tests import PopulationTest
     from pynguin.large_language_model.request import RenderedRequest
+    from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 
 class UncoveredTargetsPrompt(Prompt):
@@ -78,24 +73,6 @@ class UncoveredTargetsPrompt(Prompt):
             "module_alias",
         ]
 
-    @staticmethod
-    def _describe_callable(gao: GenericCallableAccessibleObject) -> str | None:
-        """Names a callable as the prompt lists it.
-
-        Args:
-            gao: The callable.
-
-        Returns:
-            For example ``the method m of class C``, or ``None`` for an unknown kind.
-        """
-        if gao.is_method() and isinstance(gao, GenericMethod):
-            return f"the method {gao.method_name} of class {gao.owner.name}"
-        if gao.is_function() and isinstance(gao, GenericFunction):
-            return f"the function {gao.function_name}"
-        if gao.is_constructor() and isinstance(gao, GenericConstructor):
-            return f"the constructor of the class {gao.owner.name}"  # type: ignore[union-attr]
-        return None
-
     @property
     def population_test_ids(self) -> list[str]:
         """The ids of the population tests the prompt shows, in prompt order.
@@ -111,7 +88,7 @@ class UncoveredTargetsPrompt(Prompt):
         return [
             (gao, test)
             for gao in self.callables
-            if self._describe_callable(gao) is not None and gao in self.diagnostics
+            if describe_callable(gao) is not None and gao in self.diagnostics
             for test in self.diagnostics[gao].population_tests
         ]
 
@@ -122,7 +99,7 @@ class UncoveredTargetsPrompt(Prompt):
             One code snippet per test, its label as a leading comment.
         """
         return [
-            test.render(index, cast("str", self._describe_callable(gao)))
+            test.render(index, cast("str", describe_callable(gao)))
             for index, (gao, test) in enumerate(self._population_tests(), start=1)
         ]
 
@@ -136,7 +113,7 @@ class UncoveredTargetsPrompt(Prompt):
         callables_list = []
 
         for gao in self.callables:
-            description = self._describe_callable(gao)
+            description = describe_callable(gao)
             if description is None:
                 continue  # Skip unknown callable types
             callable_list_item = (

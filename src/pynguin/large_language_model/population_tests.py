@@ -17,11 +17,13 @@ import dataclasses
 import hashlib
 import math
 from operator import itemgetter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import libcst as cst
 
+import pynguin.configuration as config
 from pynguin.large_language_model.targets import format_goals, goals_by_target
+from pynguin.utils.naming import canonical_module_name, get_module_alias
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -29,6 +31,8 @@ if TYPE_CHECKING:
     import pynguin.ga.computations as ff
     import pynguin.ga.testcasechromosome as tcc
     from pynguin.instrumentation.tracer import SubjectProperties
+    from pynguin.testcase.execution_result import ExecutionResult
+    from pynguin.testcase.testcase import Statement
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 # The share of ``max_context_chars`` that the shown tests may take up together.
@@ -86,10 +90,46 @@ class PopulationTest:
 
 
 def _exception_name(exception: BaseException) -> str:
+    """How a shown test names the type of an exception.
+
+    Args:
+        exception: The raised exception.
+
+    Returns:
+        The bare name for a builtin, the name under the module alias for a type of
+        the module under test, the dotted path for another importable type, and
+        ``Exception`` for a type that cannot be named (e.g. a local class).
+    """
     exception_type = type(exception)
-    if exception_type.__module__ == "builtins":
-        return exception_type.__qualname__
-    return f"{exception_type.__module__}.{exception_type.__qualname__}"
+    module, name = exception_type.__module__, exception_type.__qualname__
+    if "<locals>" in name:
+        return "Exception"
+    if module == "builtins":
+        return name
+    module_name = config.configuration.module_name
+    if module in {module_name, canonical_module_name(module_name)}:
+        return f"{get_module_alias(module_name)}.{name}"
+    return f"{module}.{name}"
+
+
+def _executed_statements(chromosome: tcc.TestCaseChromosome) -> list[tuple[Statement, bool]]:
+    """The statements of a test that ran in its last execution.
+
+    Args:
+        chromosome: The executed test.
+
+    Returns:
+        Each statement up to the first one that raised, with whether it raised.
+    """
+    result = chromosome.get_last_execution_result()
+    raised_at = None if result is None else result.get_first_position_of_thrown_exception()
+    statements = chromosome.test_case.statements()
+    if raised_at is None:
+        return [(statement, False) for statement in statements]
+    return [
+        (statement, position == raised_at)
+        for position, statement in enumerate(statements[: raised_at + 1])
+    ]
 
 
 def _test_code(chromosome: tcc.TestCaseChromosome) -> str:
@@ -105,20 +145,20 @@ def _test_code(chromosome: tcc.TestCaseChromosome) -> str:
     Returns:
         The code.
     """
-    result = chromosome.get_last_execution_result()
-    raised_at = None if result is None else result.get_first_position_of_thrown_exception()
     lines: list[str] = []
-    for position, statement in enumerate(chromosome.test_case.statements()):
+    for statement, raised in _executed_statements(chromosome):
         if statement.is_raw_assertion:
             continue
         code = cst.Module(body=[statement.node]).code
-        if position == raised_at:
-            assert result is not None
-            name = _exception_name(result.exceptions[position])
-            lines.append(f"with pytest.raises({name}):\n")
+        if raised:
+            result = cast("ExecutionResult", chromosome.get_last_execution_result())
+            exception = result.exceptions[
+                cast("int", result.get_first_position_of_thrown_exception())
+            ]
+            lines.append(f"with pytest.raises({_exception_name(exception)}):\n")
             lines.extend(f"    {line}\n" for line in code.splitlines())
-            break
-        lines.append(code)
+        else:
+            lines.append(code)
     return "".join(lines)
 
 
@@ -127,7 +167,7 @@ def _test_id(code: str) -> str:
 
 
 def _calls(chromosome: tcc.TestCaseChromosome, target: GenericCallableAccessibleObject) -> bool:
-    return any(statement.accessible == target for statement in chromosome.test_case.statements())
+    return any(statement.accessible == target for statement, _ in _executed_statements(chromosome))
 
 
 @dataclasses.dataclass(frozen=True)

@@ -63,6 +63,7 @@ from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
+    describe_callable,
     goals_of_targets,
     source_range,
 )
@@ -1208,7 +1209,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
     ) -> dict[GenericCallableAccessibleObject, tuple[PopulationTest, ...]]:
         """Chooses the tests of the population and the archive that a prompt shows.
 
-        A test's nearest goal is one of the uncovered goals the prompt lists.
+        A test's nearest goal is an uncovered goal of its target that the prompt aims
+        at; it may be one of those the prompt leaves out of its goal list.
 
         Args:
             ranges: The source range of each target callable.
@@ -1221,7 +1223,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if llm_config.prompt_population_tests <= 0:
             return {}
         return select_population_tests(
-            ranges,
+            # Only callables the prompt lists can show tests.
+            {gao: rng for gao, rng in ranges.items() if describe_callable(gao) is not None},
             [*self._population, *self._archive.solutions],
             self._test_case_fitness_functions,
             set(self._uncovered_goals_for_targeting()),

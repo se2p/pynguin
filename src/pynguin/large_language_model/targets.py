@@ -13,6 +13,11 @@ import inspect
 from typing import TYPE_CHECKING
 
 from pynguin.ga.coveragegoals import BranchGoal, LineCoverageGoal
+from pynguin.utils.generic.genericaccessibleobject import (
+    GenericConstructor,
+    GenericFunction,
+    GenericMethod,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -58,6 +63,25 @@ class TargetDiagnosis:
         return bool(
             self.cards or self.uncovered_lines or self.missing_branches or self.population_tests
         )
+
+
+def describe_callable(gao: GenericCallableAccessibleObject) -> str | None:
+    """Names a callable as an uncovered-targets prompt lists it.
+
+    Args:
+        gao: The callable.
+
+    Returns:
+        For example ``the method m of class C``, or ``None`` for a kind of callable
+        that the prompt does not list.
+    """
+    if gao.is_method() and isinstance(gao, GenericMethod):
+        return f"the method {gao.method_name} of class {gao.owner.name}"
+    if gao.is_function() and isinstance(gao, GenericFunction):
+        return f"the function {gao.function_name}"
+    if gao.is_constructor() and isinstance(gao, GenericConstructor):
+        return f"the constructor of the class {gao.owner.name}"  # type: ignore[union-attr]
+    return None
 
 
 def source_range(gao: GenericCallableAccessibleObject) -> tuple[int, int] | None:
