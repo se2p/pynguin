@@ -424,3 +424,105 @@ def test_get_assertion_protected_variables_propagates_through_mutations():
     protected = test_case.get_assertion_protected_variables()
     assert {"handler", "val_0"} <= protected
     assert "unrelated_0" not in protected
+
+
+def _tagged(lineage: int | None, *statements: tc.Statement) -> tc.TestCase:
+    for statement in statements:
+        statement.llm_lineage = lineage
+    return make_test_case(*statements)
+
+
+def _lineages(test_case: tc.TestCase) -> list[int | None]:
+    return [statement.llm_lineage for statement in test_case.statements()]
+
+
+def test_llm_lineage_defaults_to_none_and_is_ignored_by_equality():
+    untagged = int_stmt("var_0", 1)
+    tagged = tc.Statement(node=untagged.node, bound_variable="var_0", bound_type=int)
+    tagged.llm_lineage = 3
+    assert untagged.llm_lineage is None
+    assert tagged == untagged
+
+
+def test_mark_llm_derived():
+    test_case = make_test_case(int_stmt("var_0", 1), int_stmt("var_1", 2))
+    test_case.mark_llm_derived()
+    assert _lineages(test_case) == [tc.UNTRACKED_LLM_LINEAGE] * 2
+
+
+def test_clone_keeps_llm_lineage():
+    original = _tagged(2, int_stmt("var_0", 1), assign("var_1", "var_0 + 1", bound_type=int))
+    original.add_statement(int_stmt("var_2", 3))
+
+    assert _lineages(original.clone()) == [2, 2, None]
+
+
+def test_append_test_case_from_keeps_llm_lineage():
+    head = _tagged(None, int_stmt("var_0", 1))
+    tail = _tagged(tc.UNTRACKED_LLM_LINEAGE, int_stmt("var_0", 5), int_stmt("var_1", 6))
+
+    head.append_test_case_from(tail, 1)
+
+    assert _lineages(head) == [None, tc.UNTRACKED_LLM_LINEAGE]
+
+
+def test_insert_test_case_keeps_llm_lineage():
+    test_case = _tagged(None, int_stmt("var_0", 1))
+
+    test_case.insert_test_case(_tagged(tc.UNTRACKED_LLM_LINEAGE, int_stmt("var_0", 4)), 0)
+
+    assert _lineages(test_case) == [tc.UNTRACKED_LLM_LINEAGE, None]
+
+
+def test_replace_statement_keeps_llm_lineage_of_changed_statement():
+    test_case = _tagged(4, int_stmt("var_0", 1))
+
+    test_case.replace_statement(0, int_stmt("var_0", 2))
+
+    assert _lineages(test_case) == [4]
+
+
+def test_replace_statement_with_new_statement_drops_llm_lineage():
+    test_case = _tagged(4, int_stmt("var_0", 1))
+    replacement = int_stmt("var_0", 2)
+
+    test_case.replace_statement(0, replacement, keep_llm_lineage=False)
+
+    assert _lineages(test_case) == [None]
+
+
+def test_replace_statement_stores_the_passed_statement():
+    test_case = _tagged(4, int_stmt("var_0", 1))
+    replacement = int_stmt("var_0", 2)
+
+    test_case.replace_statement(0, replacement)
+
+    assert test_case.get_statement(0) is replacement
+    assert replacement.llm_lineage == 4
+
+
+def test_replace_statement_keeps_llm_lineage_of_replacement():
+    test_case = _tagged(None, int_stmt("var_0", 1))
+    replacement = int_stmt("var_0", 2)
+    replacement.llm_lineage = 1
+
+    test_case.replace_statement(0, replacement)
+
+    assert _lineages(test_case) == [1]
+
+
+def test_inserted_statements_have_no_llm_lineage():
+    test_case = _tagged(0, int_stmt("var_0", 1))
+    test_case.insert_statement(0, int_stmt("var_1", 2))
+    test_case.add_statement(int_stmt("var_2", 3))
+
+    assert _lineages(test_case) == [None, 0, None]
+
+
+def test_remove_unused_variables_keeps_llm_lineage():
+    test_case = _tagged(1, assign("var_0", "abs(-1)", bound_type=int))
+
+    test_case.remove_unused_variables()
+
+    assert isinstance(test_case.get_statement(0).node.body[0], cst.Expr)
+    assert _lineages(test_case) == [1]

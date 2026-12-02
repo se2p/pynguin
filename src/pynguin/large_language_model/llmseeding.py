@@ -351,6 +351,7 @@ def build_object_pool(
         result = deserialize_code_to_testcases(source, test_cluster, create_assertions=False)
         if result.status is ParseStatus.UNPARSEABLE or not result.test_cases:
             continue
+        result.test_cases[0].mark_llm_derived()
         candidate = _to_candidate(result.test_cases[0], types[type_index])
         if candidate is not None:
             candidates.append((types[type_index], candidate))

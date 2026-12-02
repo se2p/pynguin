@@ -10,6 +10,9 @@ Every injected test case starts a lineage. Each blended offspring of it starts a
 sub-lineage with the same root, so that admission and survival can be counted per
 injected test case and per blend channel. A chromosome carries its lineage id in
 ``TestCaseChromosome.lineage``, which survives cloning, mutation and crossover.
+
+Statements carry their origin in ``Statement.llm_lineage``, so that the share of
+LLM-derived statements in the final population can be measured as well.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import dataclasses
 import enum
 from typing import TYPE_CHECKING
 
+import pynguin.testcase.testcase as tc
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
@@ -99,6 +103,9 @@ class LineageTracker:
     def inject(self, chromosome: tcc.TestCaseChromosome, generation: int) -> int:
         """Starts a new lineage for an injected test case.
 
+        The test case's statements that stem from an LLM response and belong to no
+        lineage yet are tagged with the lineage id as well.
+
         Args:
             chromosome: The injected test case.
             generation: The current generation.
@@ -109,6 +116,9 @@ class LineageTracker:
         lineage = len(self._records)
         self._records[lineage] = LineageRecord(lineage, BlendChannel.RAW, generation)
         chromosome.lineage = lineage
+        for statement in chromosome.test_case.statements():
+            if statement.llm_lineage == tc.UNTRACKED_LLM_LINEAGE:
+                statement.llm_lineage = lineage
         return lineage
 
     def derive(
@@ -225,3 +235,43 @@ class LineageTracker:
             values[admitted] = sum(1 for lineage in lineages if self._records[lineage].admitted)
             values[survived] = sum(1 for lineage in lineages if lineage in present)
         return values
+
+
+def derived_statement_statistics(
+    population: Iterable[tcc.TestCaseChromosome],
+    suite: Iterable[tcc.TestCaseChromosome],
+) -> dict[RuntimeVariable, int | float]:
+    """Counts the statements that stem from an LLM response.
+
+    A statement stems from an LLM response if it carries an ``llm_lineage`` tag, which
+    survives cloning, in-place mutation and crossover.
+
+    Args:
+        population: The final population.
+        suite: The chromosomes of the final test suite.
+
+    Returns:
+        The number and share of LLM-derived statements in the population and suite.
+    """
+    population_derived, population_total = _count_derived_statements(population)
+    suite_derived, suite_total = _count_derived_statements(suite)
+    return {
+        RuntimeVariable.LLMDerivedStatements: population_derived,
+        RuntimeVariable.LLMDerivedStatementShare: _share(population_derived, population_total),
+        RuntimeVariable.LLMDerivedSuiteStatements: suite_derived,
+        RuntimeVariable.LLMDerivedSuiteStatementShare: _share(suite_derived, suite_total),
+    }
+
+
+def _count_derived_statements(chromosomes: Iterable[tcc.TestCaseChromosome]) -> tuple[int, int]:
+    derived = total = 0
+    for chromosome in chromosomes:
+        for statement in chromosome.test_case.statements():
+            total += 1
+            if statement.llm_lineage is not None:
+                derived += 1
+    return derived, total
+
+
+def _share(part: int, whole: int) -> float:
+    return part / whole if whole else 0.0

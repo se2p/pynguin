@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 from logging import Logger
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,6 +25,9 @@ from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
 from pynguin.testcase.execution import TestCaseExecutor
 from pynguin.utils import randomness
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+
+if TYPE_CHECKING:
+    from pynguin.instrumentation.tracer import SubjectProperties
 
 MODULE_NAME = "tests.fixtures.examples.difficult"
 ITERATIONS = 6
@@ -41,8 +45,8 @@ def _base_breed(self, _factory=None):
     return AbstractMOSAAlgorithm._breed_next_generation(self, actual_factory)
 
 
-def _run(algorithm_kind, subject_properties, on_iteration=None):
-    """Runs an LLM algorithm that gets INJECTED test cases before its first generation.
+def _run(algorithm_kind, subject_properties, on_iteration=None, injected=INJECTED):
+    """Runs an LLM algorithm that gets `injected` test cases before its first generation.
 
     The LLM is never queried: the query strategy's poll() delivers random test cases
     once, as if an asynchronous LLM query had completed.
@@ -70,7 +74,9 @@ def _run(algorithm_kind, subject_properties, on_iteration=None):
         assert isinstance(algorithm, LLMOSAAlgorithm)
         algorithm._logger = MagicMock(Logger)
         algorithm.model = MagicMock()
-        deliveries = [[algorithm._get_random_chromosome() for _ in range(INJECTED)]]
+        deliveries = [[algorithm._get_random_chromosome() for _ in range(injected)]]
+        for chromosome in deliveries[0]:
+            chromosome.test_case.mark_llm_derived()
         algorithm._llm_query_strategy.poll = lambda: (
             LLMGeneration(chromosomes=deliveries.pop()) if deliveries else None
         )
@@ -105,6 +111,37 @@ def test_defaults_behave_like_the_search_without_lineage_hooks(
 
     assert population == baseline_population
     assert rng_state == randomness.RNG.getstate()
+
+
+@pytest.mark.parametrize("algorithm_kind", [config.Algorithm.LLMOSA, config.Algorithm.LLDYNAMOSA])
+@pytest.mark.parametrize("injected", [INJECTED, 0])
+def test_llm_derived_statement_share_is_reported(
+    algorithm_kind: config.Algorithm, injected: int, subject_properties: SubjectProperties
+) -> None:
+    tracked: dict[RuntimeVariable, float] = {}
+
+    def track(variable: RuntimeVariable, value: float) -> None:
+        tracked[variable] = value
+
+    with patch("pynguin.ga.algorithms.llmosalgorithm.stat.track_output_variable", track):
+        algorithm, _ = _run(algorithm_kind, subject_properties, injected=injected)
+
+    statements = [
+        statement
+        for chromosome in algorithm._population
+        for statement in chromosome.test_case.statements()
+    ]
+    derived = sum(1 for statement in statements if statement.llm_lineage is not None)
+    assert tracked[RuntimeVariable.LLMDerivedStatements] == derived
+    assert tracked[RuntimeVariable.LLMDerivedStatementShare] == pytest.approx(
+        derived / len(statements)
+    )
+    assert RuntimeVariable.LLMDerivedSuiteStatementShare in tracked
+    if injected:
+        assert tracked[RuntimeVariable.LLMDerivedStatementShare] > 0
+    else:
+        assert tracked[RuntimeVariable.LLMDerivedStatements] == 0
+        assert tracked[RuntimeVariable.LLMDerivedSuiteStatementShare] == 0
 
 
 @pytest.mark.parametrize("algorithm_kind", [config.Algorithm.LLMOSA, config.Algorithm.LLDYNAMOSA])

@@ -717,6 +717,7 @@ class TestFactory:
                 bound_type=new_raw,
                 accessible=None,
             ),
+            keep_llm_lineage=False,
         )
         return True
 
@@ -800,6 +801,7 @@ class TestFactory:
                 accessible=accessible,
                 assertions=list(old_stmt.assertions) if keep_assertions else [],
             ),
+            keep_llm_lineage=False,
         )
         if accessible is not None:
             gen_type = accessible.generated_type()
@@ -856,6 +858,7 @@ class TestFactory:
                 assertions=list(statement.assertions),
                 accessible=replacement,
             ),
+            keep_llm_lineage=False,
         )
         return True
 

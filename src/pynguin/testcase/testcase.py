@@ -320,6 +320,11 @@ class MockStatementInfo:
         )
 
 
+# The Statement.llm_lineage of a statement from an LLM response whose test case did not
+# start a lineage, e.g. one seeded into the archive before the search.
+UNTRACKED_LLM_LINEAGE = -1
+
+
 @dataclasses.dataclass
 class Statement:
     """Wraps a single libcst statement node."""
@@ -338,6 +343,16 @@ class Statement:
     :meth:`TestCase.append_test_case_from` (both rebuild ``Statement`` instances
     without passing it), so it resets to ``False`` on clone -- a deliberate,
     slightly more exploratory choice."""
+    llm_lineage: int | None = dataclasses.field(default=None, compare=False, repr=False)
+    """Where the statement came from: None if it does not stem from an LLM response,
+    otherwise the lineage id of the injected LLM test case it stems from, or
+    :data:`UNTRACKED_LLM_LINEAGE` if its LLM test case never started a lineage.
+    :meth:`TestCase.clone`, :meth:`TestCase.append_test_case_from` and
+    :meth:`TestCase.insert_test_case` copy it (so statements of pooled LLM construction
+    sequences count as LLM-derived), and :meth:`TestCase.replace_statement`
+    keeps it for a statement changed in place (a new value, argument, class or enum
+    member); other inserted statements and statements a mutation replaces with a
+    different call, field access or literal type are untagged."""
     _used_vars: frozenset[str] | None = dataclasses.field(
         default=None, init=False, repr=False, compare=False
     )
@@ -550,14 +565,25 @@ class TestCase:  # noqa: PLR0904
         self._rebuild_registry()
         return stmt
 
-    def replace_statement(self, index: int, stmt: Statement) -> None:
+    def replace_statement(
+        self, index: int, stmt: Statement, *, keep_llm_lineage: bool = True
+    ) -> None:
         """Replace the statement at *index* in-place; rebuild the type registry.
+
+        By default, the statement counts as changed in place: an untagged replacement
+        takes over the replaced statement's :attr:`Statement.llm_lineage`, which is set
+        on the given statement.
 
         Args:
             index: The index of the statement to replace.
             stmt: The replacement statement.
+            keep_llm_lineage: False if the replacement is a new statement rather than
+                a change of the replaced one, so that it keeps its own tag.
         """
         self._code_cache = None
+        old_lineage = self._statements[index].llm_lineage
+        if keep_llm_lineage and stmt.llm_lineage is None and old_lineage is not None:
+            stmt.llm_lineage = old_lineage
         self._statements[index] = stmt
         self._rebuild_registry()
 
@@ -698,6 +724,7 @@ class TestCase:  # noqa: PLR0904
                     accessible=stmt.accessible,
                     ml_info=stmt.ml_info,
                     mock_info=stmt.mock_info.clone() if stmt.mock_info is not None else None,
+                    llm_lineage=stmt.llm_lineage,
                 )
             )
         self.external_imports.update(other.external_imports)
@@ -737,6 +764,7 @@ class TestCase:  # noqa: PLR0904
                     accessible=stmt.accessible,
                     ml_info=stmt.ml_info,
                     mock_info=stmt.mock_info.clone() if stmt.mock_info is not None else None,
+                    llm_lineage=stmt.llm_lineage,
                 )
             )
         self._code_cache = None
@@ -888,6 +916,11 @@ class TestCase:  # noqa: PLR0904
     # Misc
     # ------------------------------------------------------------------
 
+    def mark_llm_derived(self) -> None:
+        """Tag every statement as stemming from an LLM response without a lineage."""
+        for stmt in self._statements:
+            stmt.llm_lineage = UNTRACKED_LLM_LINEAGE
+
     def size(self) -> int:
         """Return the number of statements.
 
@@ -940,6 +973,7 @@ class TestCase:  # noqa: PLR0904
                 accessible=stmt.accessible,
                 ml_info=stmt.ml_info,
                 mock_info=stmt.mock_info.clone() if stmt.mock_info is not None else None,
+                llm_lineage=stmt.llm_lineage,
             )
             s._used_vars = stmt._used_vars  # noqa: SLF001 # propagate cached set; nodes are immutable
             s._bound_names = stmt._bound_names  # noqa: SLF001
@@ -1032,6 +1066,7 @@ class TestCase:  # noqa: PLR0904
                             assertions=list(stmt.assertions),
                             accessible=stmt.accessible,
                             ml_info=stmt.ml_info,
+                            llm_lineage=stmt.llm_lineage,
                         )
                     # Even if unused, the RHS might use other variables
                     alive_vars.update(_get_used_variables(stmt))

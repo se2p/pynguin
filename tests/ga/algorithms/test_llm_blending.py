@@ -13,17 +13,29 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import pynguin.configuration as config
+import pynguin.ga.testcasechromosome as tcc
+import pynguin.testcase.testcase as tc
 from pynguin.ga.algorithms.llmlineage import BlendChannel
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
 from pynguin.utils.exceptions import ConstructionFailedException
+from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+from tests.testcase._builders import int_stmt, make_test_case
+
+
+class _TestCase:
+    """A minimal stand-in for a test case without statements."""
+
+    @staticmethod
+    def statements() -> list[tc.Statement]:
+        return []
 
 
 class _Chromosome:
     """A minimal stand-in for a test case chromosome."""
 
     def __init__(self, fitness=None, rank=0, distance=0.0, size=3):
-        self.test_case = object()
+        self.test_case = _TestCase()
         self.lineage = None
         self.changed = False
         self.rank = rank
@@ -41,7 +53,7 @@ class _Chromosome:
         return self._size
 
     def mutate(self):
-        self.test_case = object()
+        self.test_case = _TestCase()
         self.changed = True
 
     def get_fitness_for(self, goal):
@@ -170,7 +182,7 @@ def test_blend_tournament_crossover_uses_selection(algorithm):
     algorithm._selection_function.select.return_value = [partner]
 
     def cross_over(offspring, _other):
-        offspring.test_case = object()
+        offspring.test_case = _TestCase()
 
     algorithm._crossover_function.cross_over.side_effect = cross_over
 
@@ -193,7 +205,7 @@ def test_blend_empty_offspring_is_dropped(algorithm):
     algorithm._lineage.inject(injected, 0)
 
     def mutate(offspring):
-        offspring.test_case = object()
+        offspring.test_case = _TestCase()
 
     with patch.object(LLMOSAAlgorithm, "_mutate", side_effect=mutate):
         assert algorithm._blend(injected, BlendChannel.MUTANT) is None
@@ -228,7 +240,7 @@ def test_goal_crossover_falls_back_to_selection(algorithm):
     algorithm._selection_function.select.return_value = [partner]
 
     def cross_over(offspring, _other):
-        offspring.test_case = object()
+        offspring.test_case = _TestCase()
 
     algorithm._crossover_function.cross_over.side_effect = cross_over
 
@@ -343,3 +355,21 @@ def test_after_search_finish_reports_lineage_statistics(algorithm):
     }
     assert tracked[RuntimeVariable.LLMInjectedTests] == 1
     assert tracked[RuntimeVariable.LLMInjectedSurvived] == 1
+
+
+def test_after_search_finish_reports_suite_share_of_best_individuals_without_archive(
+    algorithm: LLMOSAAlgorithm,
+) -> None:
+    test_case = make_test_case(int_stmt("var_0", 1), int_stmt("var_1", 2))
+    test_case.get_statement(0).llm_lineage = tc.UNTRACKED_LLM_LINEAGE
+    algorithm._archive.solutions = OrderedSet()
+    algorithm._get_best_individuals = lambda: [tcc.TestCaseChromosome(test_case)]
+    with patch("pynguin.ga.algorithms.llmosalgorithm.stat") as mock_stat:
+        algorithm.after_search_finish()
+
+    tracked = {
+        call.args[0]: call.args[1] for call in mock_stat.track_output_variable.call_args_list
+    }
+    assert tracked[RuntimeVariable.LLMDerivedSuiteStatements] == 1
+    assert tracked[RuntimeVariable.LLMDerivedSuiteStatementShare] == pytest.approx(0.5)
+    assert tracked[RuntimeVariable.LLMDerivedStatementShare] == 0.0

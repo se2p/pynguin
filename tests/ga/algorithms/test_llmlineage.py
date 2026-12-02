@@ -11,8 +11,13 @@ from unittest.mock import MagicMock
 import pytest
 
 import pynguin.ga.testcasechromosome as tcc
-from pynguin.ga.algorithms.llmlineage import BlendChannel, LineageTracker
+from pynguin.ga.algorithms.llmlineage import (
+    BlendChannel,
+    LineageTracker,
+    derived_statement_statistics,
+)
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+from tests.testcase._builders import int_stmt, make_test_case
 
 
 def _chromosome(lineage: int | None = None) -> tcc.TestCaseChromosome:
@@ -87,3 +92,39 @@ def test_statistics(tracker):
     assert values[RuntimeVariable.LLMBlendTournamentCrossoverAdmitted] == 1
     assert values[RuntimeVariable.LLMBlendTournamentCrossoverSurvived] == 0
     assert values[RuntimeVariable.LLMBlendGoalCrossoverBred] == 0
+
+
+def _with_statements(*lineages: int | None) -> tcc.TestCaseChromosome:
+    statements = [int_stmt(f"var_{index}", index) for index in range(len(lineages))]
+    for statement, lineage in zip(statements, lineages, strict=True):
+        statement.llm_lineage = lineage
+    return tcc.TestCaseChromosome(make_test_case(*statements))
+
+
+def test_inject_tags_untracked_llm_statements_with_lineage(tracker):
+    first, second = _with_statements(None, -1), _with_statements(-1, 0)
+    tracker.inject(first, 0)
+    tracker.inject(second, 0)
+    assert [s.llm_lineage for s in first.test_case.statements()] == [None, 0]
+    assert [s.llm_lineage for s in second.test_case.statements()] == [1, 0]
+
+
+def test_derived_statement_statistics():
+    population = [_with_statements(0, None, None), _with_statements(-1)]
+    suite = [_with_statements(None, 2)]
+
+    values = derived_statement_statistics(population, suite)
+
+    assert values[RuntimeVariable.LLMDerivedStatements] == 2
+    assert values[RuntimeVariable.LLMDerivedStatementShare] == pytest.approx(0.5)
+    assert values[RuntimeVariable.LLMDerivedSuiteStatements] == 1
+    assert values[RuntimeVariable.LLMDerivedSuiteStatementShare] == pytest.approx(0.5)
+
+
+def test_derived_statement_statistics_without_llm_statements():
+    values = derived_statement_statistics([_with_statements(None, None)], [])
+
+    assert values[RuntimeVariable.LLMDerivedStatements] == 0
+    assert values[RuntimeVariable.LLMDerivedStatementShare] == 0.0
+    assert values[RuntimeVariable.LLMDerivedSuiteStatements] == 0
+    assert values[RuntimeVariable.LLMDerivedSuiteStatementShare] == 0.0

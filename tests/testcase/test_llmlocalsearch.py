@@ -11,13 +11,16 @@ import pytest
 
 import pynguin.configuration as config
 import pynguin.testcase.llmlocalsearch as llmls
+import pynguin.testcase.testcase as tc
 from pynguin.testcase.llmlocalsearch import LLMLocalSearch
+from pynguin.testcase.testcase import Statement, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericConstructor,
     GenericFunction,
     GenericMethod,
 )
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+from tests.testcase._builders import assign, int_stmt, make_test_case, stmt
 
 
 def _make_search(*, failing: bool = False):
@@ -212,3 +215,73 @@ def test_setup_whole_module_returns_inputs(monkeypatch):
     assert result == ("def test_0():\n    pass", "module source", ["ann"])
     # Restore default so other tests are unaffected.
     config.configuration.local_search.ls_llm_whole_module = False
+
+
+def _lineages(test_case: TestCase) -> list[int | None]:
+    return [statement.llm_lineage for statement in test_case.statements()]
+
+
+def _rewrite(original: TestCase, *statements: Statement) -> list[int | None]:
+    rewritten = make_test_case(*statements)
+    rewritten.mark_llm_derived()
+    llmls._keep_origins_of_copied_statements(original, rewritten)
+    return _lineages(rewritten)
+
+
+@pytest.fixture
+def original() -> TestCase:
+    test_case = make_test_case(
+        int_stmt("var_0", 1), assign("var_1", "abs(var_0)"), assign("var_2", "str(var_1)")
+    )
+    for lineage, statement in zip((None, 3, 4), test_case.statements(), strict=True):
+        statement.llm_lineage = lineage
+    return test_case
+
+
+def test_keep_origins_of_copied_statements_with_other_names_and_formatting(
+    original: TestCase,
+) -> None:
+    assert _rewrite(
+        original,
+        int_stmt("x", 1),
+        stmt("y = abs( x )  # copied", bound_variable="y"),
+        assign("z", "str(y)"),
+    ) == [None, 3, 4]
+
+
+def test_keep_origins_of_changed_statements(original: TestCase) -> None:
+    assert _rewrite(
+        original, int_stmt("var_0", 7), assign("var_1", "len(var_0)"), assign("var_2", "str(var_1)")
+    ) == [None, 3, 4]
+
+
+def test_added_statements_stem_from_the_llm(original: TestCase) -> None:
+    assert _rewrite(
+        original,
+        int_stmt("var_9", 1),
+        int_stmt("var_0", 1),
+        assign("var_1", "abs(var_0)"),
+        assign("var_8", "abs(var_9)"),
+        assign("var_2", "str(var_1)"),
+    ) == [tc.UNTRACKED_LLM_LINEAGE, None, 3, tc.UNTRACKED_LLM_LINEAGE, 4]
+
+
+def test_keep_origins_of_changed_statement_next_to_added_one(original: TestCase) -> None:
+    assert _rewrite(
+        original,
+        int_stmt("var_0", 2),
+        int_stmt("var_9", 5),
+        assign("var_1", "abs(var_0)"),
+        assign("var_2", "str(var_1)"),
+    ) == [None, tc.UNTRACKED_LLM_LINEAGE, 3, 4]
+
+
+def test_keep_origins_of_tuple_unpacking() -> None:
+    original = make_test_case(stmt("a, b = (1, 2)"), assign("c", "abs(a)"))
+    assert _rewrite(original, stmt("x, y = (1, 2)"), assign("c", "abs(x)")) == [None, None]
+
+
+def test_statement_codes_fall_back_to_source_if_python_rejects_it() -> None:
+    test_case = make_test_case(stmt("x = 'a\x00b'", bound_variable="x"))
+
+    assert "\x00" in llmls._statement_codes(test_case)[0]

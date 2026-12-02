@@ -265,6 +265,8 @@ class LLMTestCaseHandler:
             return llm_test_cases_str, deserialization_result
 
         test_cases = deserialization_result.test_cases
+        for test_case in test_cases:
+            test_case.mark_llm_derived()
 
         tests_source_code = "\n\n".join(
             test_case.to_test_function(i).code for i, test_case in enumerate(test_cases)

@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING
 
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.utils.statistics.stats as stat
-from pynguin.ga.algorithms.llmlineage import BLEND_CHANNELS, BlendChannel, LineageTracker
+from pynguin.ga.algorithms.llmlineage import (
+    BLEND_CHANNELS,
+    BlendChannel,
+    LineageTracker,
+    derived_statement_statistics,
+)
 from pynguin.ga.algorithms.mosaalgorithm import MOSAAlgorithm
 from pynguin.utils import randomness
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
@@ -994,9 +999,14 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._archive.update(chromosomes)
 
     def after_search_finish(self) -> None:
-        """Reports the lineage statistics, then notifies the search observers."""
+        """Reports the lineage and LLM-derived statement statistics, then notifies observers."""
         for variable, value in self._lineage.statistics(self._population).items():
             stat.track_output_variable(variable, value)
+        # The suite as _finalize_generation() builds it from the archive.
+        suite = self._archive.solutions or self._get_best_individuals()
+        derived = derived_statement_statistics(self._population, suite)
+        for variable, measure in derived.items():
+            stat.track_output_variable(variable, measure)
         super().after_search_finish()
 
     def _maybe_intervene_on_stall(self) -> list[tcc.TestCaseChromosome] | None:
