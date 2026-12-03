@@ -13,6 +13,7 @@ import pytest
 
 import pynguin.configuration as config
 import pynguin.ga.testcasechromosome as tcc
+import pynguin.testcase.testcase as tc
 from pynguin.large_language_model.llmtestcasehandler import LLMTestCaseHandler
 from pynguin.large_language_model.parsing.deserializer import (
     DeserializationResult,
@@ -69,6 +70,21 @@ def test_get_test_cases_from_llm_results_returns_bare_test_cases(handler, mock_m
 
     assert len(result) == 1
     assert result[0].size() == 2
+
+
+def test_get_test_cases_from_llm_results_tags_statements_as_llm_derived(
+    handler, mock_model, test_cluster
+):
+    mock_model.extract_python_code_from_llm_output.return_value = """def test_something():
+    x = 1
+    y = 2
+"""
+    result = handler.get_test_cases_from_llm_results("raw llm output", test_cluster)
+
+    assert [statement.llm_lineage for statement in result[0].statements()] == [
+        tc.UNTRACKED_LLM_LINEAGE,
+        tc.UNTRACKED_LLM_LINEAGE,
+    ]
 
 
 def test_get_test_case_chromosomes_from_llm_results_none_returns_empty(handler):

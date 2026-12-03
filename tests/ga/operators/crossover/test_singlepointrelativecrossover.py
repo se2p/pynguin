@@ -8,7 +8,9 @@ from unittest import mock
 from unittest.mock import MagicMock
 
 import pynguin.ga.operators.crossover as cross
+import pynguin.ga.testcasechromosome as tcc
 import pynguin.ga.testsuitechromosome as tsc
+from tests.testcase._builders import int_stmt, make_test_case
 
 
 def test_single_point_relative_crossover_to_small():
@@ -37,3 +39,19 @@ def test_single_point_relative_crossover():
         crossover.cross_over(parent1, parent2)
         parent1.cross_over.assert_called_with(clone2, 7, 14)
         parent2.cross_over.assert_called_with(clone1, 14, 7)
+
+
+def test_splice_test_case_chromosomes_keeps_llm_lineage_of_both_parents():
+    factory = MagicMock()
+    parent = tcc.TestCaseChromosome(
+        make_test_case(int_stmt("var_0", 1), int_stmt("var_1", 2)), test_factory=factory
+    )
+    other = tcc.TestCaseChromosome(
+        make_test_case(int_stmt("var_0", 3), int_stmt("var_1", 4)), test_factory=factory
+    )
+    for statement in parent.test_case.statements():
+        statement.llm_lineage = 0
+
+    cross.splice_test_case_chromosomes(parent, other, 1, 1)
+
+    assert [s.llm_lineage for s in parent.test_case.statements()] == [0, None]

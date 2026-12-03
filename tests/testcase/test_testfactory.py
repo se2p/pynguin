@@ -1951,3 +1951,22 @@ def test_class_reference_local_class_falls_back():
 def test_follow():
     assert tf._follow(collections, ["abc", "Iterable"]) is collections.abc.Iterable
     assert tf._follow(collections, ["missing", "Iterable"]) is None
+
+
+def test_mutate_value_keeps_llm_lineage():
+    config.configuration.search_algorithm.random_perturbation = 0.0
+    test_case = make_test_case(int_stmt("var_0", 1))
+    test_case.get_statement(0).llm_lineage = 5
+
+    assert _make_factory().mutate_value(test_case, 0) is True
+
+    assert test_case.get_statement(0).llm_lineage == 5
+
+
+def test_change_statement_type_drops_llm_lineage():
+    test_case = make_test_case(int_stmt("var_0", 5))
+    test_case.get_statement(0).llm_lineage = 5
+    with mock.patch.object(tf.randomness, "next_float", return_value=0.0):
+        assert _make_factory().change_statement_type(test_case, 0) is True
+
+    assert test_case.get_statement(0).llm_lineage is None

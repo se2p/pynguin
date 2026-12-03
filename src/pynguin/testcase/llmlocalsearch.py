@@ -18,8 +18,12 @@ depend on it.
 
 from __future__ import annotations
 
+import ast
+import difflib
 import logging
 from typing import TYPE_CHECKING
+
+import libcst as cst
 
 import pynguin.configuration as config
 import pynguin.utils.statistics.stats as stat
@@ -42,7 +46,7 @@ if TYPE_CHECKING:
     from pynguin.ga.testsuitechromosome import TestSuiteChromosome
     from pynguin.testcase.execution import TestCaseExecutor
     from pynguin.testcase.localsearchobjective import LocalSearchObjective
-    from pynguin.testcase.testcase import Statement
+    from pynguin.testcase.testcase import Statement, TestCase
     from pynguin.testcase.testfactory import TestFactory
     from pynguin.utils.report import LineAnnotation
 
@@ -115,6 +119,7 @@ class LLMLocalSearch:
             )
             return False
         candidate = test_cases[0]
+        _keep_origins_of_copied_statements(self._chromosome.test_case, candidate.test_case)
 
         if self._objective.has_improved(candidate):
             self._logger.debug("The LLM request improved the fitness of the test case.")
@@ -242,3 +247,67 @@ class LLMLocalSearch:
             return accessible.owner.full_name.split(".", 1)[1] + ".__init__"
         self._logger.debug("No named accessible object for statement, skipping.")
         return None
+
+
+def _keep_origins_of_copied_statements(original: TestCase, rewritten: TestCase) -> None:
+    """Gives the statements of the LLM's rewrite the origin they had in the original.
+
+    The rewrite is treated like a mutation: aligned with the original, a copied or
+    changed statement keeps its ``llm_lineage``, while a statement the LLM added
+    stems from its response and keeps the tag the deserializer gave it.
+
+    Args:
+        original: The test case sent to the LLM.
+        rewritten: The deserialized answer of the LLM.
+    """
+    old = original.statements()
+    new = rewritten.statements()
+    matcher = difflib.SequenceMatcher(
+        a=_statement_codes(original), b=_statement_codes(rewritten), autojunk=False
+    )
+    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if tag in {"equal", "replace"}:
+            # Pair a replaced block by position; any surplus statements were added.
+            for offset in range(min(old_end - old_start, new_end - new_start)):
+                new[new_start + offset].llm_lineage = old[old_start + offset].llm_lineage
+
+
+def _statement_codes(test_case: TestCase) -> list[str]:
+    """Renders each statement independent of formatting, comments and variable names.
+
+    The LLM or the deserializer may rename variables in a copied statement, so every
+    name the test case binds is replaced by a placeholder; other names, e.g. callees,
+    are kept.
+
+    Args:
+        test_case: The test case.
+
+    Returns:
+        The normalized code of each statement.
+    """
+    trees: list[ast.Module | str] = []
+    bound: set[str] = set()
+    for statement in test_case.statements():
+        bound.update(statement.bound_names())
+        code = cst.Module(body=[statement.node]).code
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError):
+            trees.append(code)
+            continue
+        bound.update(
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        )
+        trees.append(tree)
+    codes: list[str] = []
+    for tree in trees:
+        if isinstance(tree, str):
+            codes.append(tree)
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in bound:
+                node.id = "_"
+        codes.append(ast.dump(tree))
+    return codes

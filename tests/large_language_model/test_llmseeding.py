@@ -264,6 +264,10 @@ def test_build_object_pool(llm_pools_module):
     assert sequence.test_case.size() == 2
     assert "'open sesame'" in sequence.test_case.to_code()
     assert "assert" not in sequence.test_case.to_code()
+    assert all(
+        statement.llm_lineage == tc.UNTRACKED_LLM_LINEAGE
+        for statement in sequence.test_case.statements()
+    )
     executed = list(executor.execute_multiple.call_args.args[0])
     assert len(executed) == 2
 

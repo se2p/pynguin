@@ -234,7 +234,9 @@ class StatementLocalSearch(abc.ABC):
     def _restore(self) -> None:
         """Restore the statement/execution state from the last snapshot."""
         assert self._old_statement is not None, "_restore() called before _snapshot()"
-        self._chromosome.test_case.replace_statement(self._position, self._old_statement)
+        self._chromosome.test_case.replace_statement(
+            self._position, self._old_statement, keep_llm_lineage=False
+        )
         if self._last_execution_result is not None:
             self._chromosome.set_last_execution_result(self._last_execution_result)
         self._chromosome.changed = self._old_changed

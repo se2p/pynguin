@@ -417,6 +417,22 @@ class RuntimeVariable(str, enum.Enum):
 
     # Lineage members put back into the population by lineage elitism
     LLMLineageElitismReinsertions = "LLMLineageElitismReinsertions"
+
+    # Statements of the final population that stem from an LLM response (an LLM test
+    # case or a pooled LLM construction sequence), kept through cloning, mutation and
+    # crossover
+    LLMDerivedStatements = "LLMDerivedStatements"
+
+    # Share of the final population's statements that stem from an LLM response
+    LLMDerivedStatementShare = "LLMDerivedStatementShare"
+
+    # Statements of the final test suite (the archive, or the best individuals if the
+    # archive is empty) before post-processing that stem from an LLM response
+    LLMDerivedSuiteStatements = "LLMDerivedSuiteStatements"
+
+    # Share of the final test suite's statements that stem from an LLM response
+    LLMDerivedSuiteStatementShare = "LLMDerivedSuiteStatementShare"
+
     # Number of LLM-suggested constants added to the constant pool
     LLMConstantsAdded = "LLMConstantsAdded"
 
