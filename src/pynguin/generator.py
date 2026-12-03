@@ -497,7 +497,26 @@ def _verify_config() -> None:
             )
         SpeciationOptions.from_configuration()
     _verify_llm_worker_config(migration_active=migration_active)
+    _verify_async_isolation_config()
     _verify_async_producer_config()
+
+
+def _verify_async_isolation_config() -> None:
+    """Verify that the asynchronous LLM mode is not combined with filesystem isolation.
+
+    Raises:
+        ConfigurationException: If both are enabled.
+    """
+    if (
+        config.configuration.algorithm in {config.Algorithm.LLMOSA, config.Algorithm.LLDYNAMOSA}
+        and config.configuration.large_language_model.llm_mode is config.LLMMode.ASYNC
+        and config.configuration.filesystem_isolation
+    ):
+        raise ConfigurationException(
+            "filesystem_isolation cannot be combined with llm_mode=ASYNC -- the isolation "
+            "of a test execution also records the files that the query thread writes "
+            "meanwhile, and deletes them when the test ends."
+        )
 
 
 def _verify_async_producer_config() -> None:

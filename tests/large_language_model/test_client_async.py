@@ -7,11 +7,15 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import pynguin.configuration as config
+import pynguin.large_language_model.client as client_module
 from pynguin.large_language_model.client import OpenAIClient
 from pynguin.large_language_model.request import RenderedRequest
 
@@ -235,3 +239,75 @@ def test_cancel_all_during_in_flight_send(monkeypatch):
     req = _request("test")
     result = client.send(req)
     assert result is None
+
+
+def test_cancel_all_ends_the_wait_before_a_retry(monkeypatch):
+    client = _make_client(monkeypatch)
+    monkeypatch.setattr(client, "_handle_retry_error", lambda **_kwargs: 60.0)
+    failed = threading.Event()
+
+    def fake_create(**_kwargs):
+        failed.set()
+        raise RuntimeError("boom")
+
+    client._client.chat.completions.create = MagicMock(side_effect=fake_create)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(client.send(_request())))
+    thread.start()
+    assert failed.wait(timeout=5.0)
+
+    client.cancel_all()
+    thread.join(timeout=5.0)
+
+    assert not thread.is_alive()
+    assert results == [None]
+    client._client.chat.completions.create.assert_called_once()
+
+
+def test_cancel_all_interrupts_a_request_that_waits_for_its_answer(monkeypatch):
+    server = socket.create_server(("127.0.0.1", 0))
+    received = threading.Event()
+    connections = []
+
+    def accept_without_answering():
+        connection, _ = server.accept()
+        connections.append(connection)
+        connection.recv(65536)
+        received.set()
+
+    threading.Thread(target=accept_without_answering, daemon=True).start()
+    url = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
+    monkeypatch.setattr("pynguin.large_language_model.client.get_llm_url", lambda: url)
+    monkeypatch.setattr(config.configuration.large_language_model, "request_timeout", 60.0)
+    client = OpenAIClient(api_key=_FakeSecret(), model="test-model")
+    results = []
+    thread = threading.Thread(target=lambda: results.append(client.send(_request())))
+    try:
+        thread.start()
+        assert received.wait(timeout=10.0)
+
+        client.cancel_all()
+        thread.join(timeout=10.0)
+
+        assert not thread.is_alive()
+        assert results == [None]
+        assert client.get_usage()["endpoint_requests"] == 1
+    finally:
+        for connection in connections:
+            connection.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(
+            _client=SimpleNamespace(
+                _transport=SimpleNamespace(_pool=SimpleNamespace(connections=[object()]))
+            )
+        ),
+    ],
+)
+def test_interrupting_requests_tolerates_an_unknown_client_structure(client):
+    client_module._interrupt_open_requests(client)

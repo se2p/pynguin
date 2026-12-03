@@ -13,7 +13,9 @@ import functools
 import inspect
 import logging
 import math
+import threading
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import pynguin.ga.testcasechromosome as tcc
@@ -29,11 +31,14 @@ from pynguin.utils import randomness
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
     import pynguin.ga.chromosomefactory as cf
     import pynguin.ga.computations as ff
     import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
+        UncoveredTargetsPrompt,
+    )
     from pynguin.testcase.execution_result import ExecutionResult
     from pynguin.testcase.testcase import TestCase
 
@@ -59,6 +64,7 @@ from pynguin.large_language_model.population_tests import (
     select_population_tests,
 )
 from pynguin.large_language_model.problem_cards import ProblemCardBuilder, ProblemCardContext
+from pynguin.large_language_model.query_accounting import LLMQueryAccounting
 from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
@@ -201,6 +207,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # global llm_calls_counter (which also counts pre-search/seeding queries) so
         # that ``max_llm_interventions`` caps stall queries independently.
         self._stall_intervention_count = 0
+        # Set when the search loop has ended: no further query starts, and the result of
+        # a query that returns afterwards is discarded.
+        self._llm_queries_stopped = threading.Event()
+        self._llm_accounting = LLMQueryAccounting()
         # The purpose of the query running in the background, if any, so that its
         # result is attributed correctly when a later poll() delivers it.
         self._inflight_purpose: CallPurpose | None = None
@@ -283,6 +293,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map,
                 diagnostics,
                 CallPurpose.UNCOVERED_TARGETS,
+                prompt=self._build_targets_prompt(targets_map, diagnostics),
             ),
             targets_map,
         )
@@ -304,8 +315,13 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         Returns:
             The generation, or None if the query runs in the background.
         """
-        generation = self._llm_query_strategy.execute(query_fn)
-        if generation is None:
+        self._llm_accounting.sequence_dispatched()
+        generation = self._llm_query_strategy.execute(
+            functools.partial(self._run_measured_sequence, query_fn)
+        )
+        if generation is not None:
+            self._llm_accounting.sequence_delivered()
+        else:
             self._inflight_purpose = purpose
             # The window keeps running until the result arrives, so the stall that sent
             # a stall query is not counted again as skipped.
@@ -313,6 +329,18 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             # The query does not read the archive, so it can be read here meanwhile.
             self._inflight_goals = self._targeted_goals(targets)
         return generation
+
+    def _run_measured_sequence(self, query_fn: functools.partial[LLMGeneration]) -> LLMGeneration:
+        """Runs a dispatched query sequence and measures how long it runs.
+
+        Args:
+            query_fn: The query sequence.
+
+        Returns:
+            Its generation.
+        """
+        with self._llm_accounting.sequence_running():
+            return query_fn()
 
     def _targeted_goals(
         self, targets: Iterable[GenericCallableAccessibleObject]
@@ -448,10 +476,12 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         covered_before = len(self._archive.covered_goals)
         integrated: list[tcc.TestCaseChromosome] = []
         if finished:
-            # The background query delivered its result, or finished without one
-            # (e.g. it raised): nothing is in flight any more.
+            # The background query delivered its result: nothing is in flight any more.
+            # An exception of the query is raised by poll() and ends the run, as it does
+            # in SYNC mode.
             if purpose is not None:
                 self._last_llm_completion = time.time()
+                self._llm_accounting.sequence_delivered()
             if purpose is not None and purpose is not CallPurpose.PRODUCER:
                 # The stall window starts when the result arrives, not when the
                 # query was sent: a slow query must not use up the next window.
@@ -529,7 +559,11 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         generation = self._dispatch_llm_query(
             CallPurpose.PRODUCER,
             functools.partial(
-                self._query_llm_for_targets, targets_map, diagnostics, CallPurpose.PRODUCER
+                self._query_llm_for_targets,
+                targets_map,
+                diagnostics,
+                CallPurpose.PRODUCER,
+                prompt=self._build_targets_prompt(targets_map, diagnostics),
             ),
             targets_map,
         )
@@ -560,6 +594,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         stayed = any(id(chromosome) in kept for chromosome in llm_chromosomes)
         if not stayed and current_covered <= covered_before:
             stall_tracker.back_off()
+            self._llm_accounting.backed_off()
 
     def _enrich_pools_from_llm(self) -> None:
         """Ask the LLM for constants and construction sequences, if enabled.
@@ -762,6 +797,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
 
     def generate_tests(self) -> tsc.TestSuiteChromosome:  # noqa: D102
+        self._llm_accounting.search_started()
         self.before_search_start()
         self._number_of_goals = len(self._test_case_fitness_functions)
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
@@ -789,18 +825,63 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 and self._number_of_goals - len(self._archive.covered_goals) != 0
             ):
                 self._poll_and_handle_stall(stall_tracker)
-                self.evolve()
-                self.after_search_iteration(self.create_test_suite(self._archive.solutions))
+                with self._measured_generation():
+                    self.evolve()
+                    self.after_search_iteration(self.create_test_suite(self._archive.solutions))
         finally:
-            if hasattr(self.model, "cancel_all"):
-                self.model.cancel_all()
-            self._llm_query_strategy.shutdown()
-            stat.track_output_variable(
-                RuntimeVariable.LLMBlockingTimeSeconds, self._llm_query_strategy.blocked_seconds
-            )
+            query_exception = self._stop_llm_queries()
             self._report_problem_card_stats()
 
+        if query_exception is not None:
+            raise query_exception
         return self._finalize_generation()
+
+    @contextmanager
+    def _measured_generation(self) -> Generator[None, None, None]:
+        """Measures whether a generation ran while a background query was running.
+
+        Yields:
+            Nothing.
+        """
+        pending = self._llm_query_strategy.is_in_progress()
+        start = time.perf_counter()
+        yield
+        self._llm_accounting.generation_finished(
+            time.perf_counter() - start,
+            pending=pending and self._llm_query_strategy.is_in_progress(),
+        )
+
+    def _stop_llm_queries(self) -> BaseException | None:
+        """Ends the background queries when the search loop has ended.
+
+        No further query of a sequence starts, a running request is interrupted, the
+        result of a query that returns afterwards is discarded, and the background
+        thread is waited for. What a query delivered too late is dropped.
+
+        Returns:
+            The exception of a query that had ended before the search loop did, but whose
+            result the search had not read yet. It must end the run, as it does when the
+            search reads the result.
+        """
+        strategy = self._llm_query_strategy
+        query_exception = strategy.unread_exception()
+        self._llm_accounting.search_ended(
+            query_pending=strategy.is_in_progress(), sequence_unread=strategy.is_outstanding()
+        )
+        self._llm_queries_stopped.set()
+        if hasattr(self.model, "cancel_all"):
+            self.model.cancel_all()
+        strategy.shutdown()
+        self._llm_accounting.shutdown_finished()
+        late_exception = strategy.unread_exception()
+        if query_exception is None and late_exception is not None:
+            self._logger.error(
+                "A background LLM query failed after the search had ended.",
+                exc_info=late_exception,
+            )
+        stat.track_output_variable(RuntimeVariable.LLMBlockingTimeSeconds, strategy.blocked_seconds)
+        self._llm_accounting.publish()
+        return query_exception
 
     @staticmethod
     def _reset_llm_statistics() -> None:
@@ -1082,6 +1163,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map,
                 diagnostics,
                 llm_config.llm_queries_per_stall,
+                prompt=self._build_targets_prompt(targets_map, diagnostics),
             ),
             targets_map,
         )
@@ -1097,18 +1179,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         targets_map: dict[GenericCallableAccessibleObject, float],
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         queries: int,
+        *,
+        prompt: UncoveredTargetsPrompt | None = None,
     ) -> LLMGeneration:
         """Sends the same stall query several times, as CodaMOSA's M queries per stall.
 
         Before each further query it applies the same late-budget guard as before
         the first one: the search must still have resources left and at least
         ``min_remaining_budget_for_llm`` seconds, so that the queries of one stall
-        cannot run past the end of the search.
+        cannot run past the end of the search. In the background, no query starts after
+        the search loop has ended either, which can be before the budget is used up.
 
         Args:
             targets_map: Mapping of callables to their coverage ratio.
             diagnostics: Mapping of callables to their uncovered goals and hints.
             queries: How many queries to send, at least one.
+            prompt: The prompt of the queries, if it was already built.
 
         Returns:
             The test case chromosomes of all queries, with the conversation of the
@@ -1117,10 +1203,14 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         chromosomes: list[tcc.TestCaseChromosome] = []
         generation = LLMGeneration(chromosomes=[])
         for query in range(max(1, queries)):
+            if self._llm_queries_stopped.is_set():
+                break
             if query > 0 and not (self.resources_left() and self._enough_budget_for_llm()):
                 break
             count(RuntimeVariable.LLMStallQueriesSubmitted)
-            generation = self._query_llm_for_targets(targets_map, diagnostics, CallPurpose.STALL)
+            generation = self._query_llm_for_targets(
+                targets_map, diagnostics, CallPurpose.STALL, prompt=prompt
+            )
             chromosomes += generation.chromosomes
         return dataclasses.replace(generation, chromosomes=chromosomes)
 
@@ -1280,6 +1370,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         targets_map: dict[GenericCallableAccessibleObject, float],
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         purpose: CallPurpose = CallPurpose.UNCOVERED_TARGETS,
+        *,
+        prompt: UncoveredTargetsPrompt | None = None,
     ) -> LLMGeneration:
         """Queries the LLM for uncovered targets and parses results into chromosomes.
 
@@ -1290,6 +1382,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             targets_map: Mapping of callables to their coverage ratio.
             diagnostics: Mapping of callables to their uncovered goals and hints.
             purpose: Why the query is made, for the trace and the stall counters.
+            prompt: The prompt, if it was already built; otherwise it is built here.
 
         Returns:
             The generated chromosomes, with their conversation.
@@ -1299,17 +1392,44 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
 
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
+        if prompt is None:
+            prompt = self._build_targets_prompt(targets_map, diagnostics)
         generation = self.model.llm_test_case_handler.generate_chromosomes(
-            self.model.build_uncovered_targets_prompt(targets_map, diagnostics),
+            prompt,
             self._llm_context(),
             purpose=purpose.value,
             targets=[target_name(gao) for gao in targets_map],
             may_repair=self.resources_left,
         )
+        if self._llm_queries_stopped.is_set():
+            # The search ended while the query ran: its test cases are not used.
+            self._llm_accounting.query_cancelled()
+            return LLMGeneration(chromosomes=[])
         if purpose is CallPurpose.STALL and generation.response is not None:
             count(RuntimeVariable.LLMStallResponsesReceived)
         self._problem_cards.record_admitted(cards, generation.chromosomes)
         return generation
+
+    def _build_targets_prompt(
+        self,
+        targets_map: dict[GenericCallableAccessibleObject, float],
+        diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
+    ) -> UncoveredTargetsPrompt:
+        """Builds the prompt for the targets on the calling thread.
+
+        The dispatched queries get the prompt built on the search thread, as in SYNC
+        mode: building it imports the module under test, inspects it and reads files,
+        which on the query thread would run while a test executes and can fail through
+        the test's side effects, e.g., exhausted file descriptors or an aborted tracer.
+
+        Args:
+            targets_map: Mapping of callables to their coverage ratio.
+            diagnostics: Mapping of callables to their uncovered goals and hints.
+
+        Returns:
+            The prompt.
+        """
+        return self.model.build_uncovered_targets_prompt(targets_map, diagnostics)
 
     def _report_problem_card_stats(self) -> None:
         """Counts the surviving LLM test cases and tracks the problem card statistics."""

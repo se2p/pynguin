@@ -1140,7 +1140,7 @@ def test_producer_keeps_one_query_in_flight(mock_config, llmosa_algorithm):
     llmosa_algorithm._poll_and_handle_stall(MagicMock())
     assert strategy.execute.call_count == 1
     assert llmosa_algorithm._inflight_purpose is CallPurpose.PRODUCER
-    query = strategy.execute.call_args.args[0]
+    query = strategy.execute.call_args.args[0].args[0]
     assert query.args[2] is CallPurpose.PRODUCER
 
     # In flight: no second query.
@@ -1452,7 +1452,7 @@ def test_back_off_only_if_no_llm_test_case_stayed_and_coverage_did_not_grow(
     assert llmosa_algorithm._back_off_check is None
 
 
-def _generation_per_query(*_):
+def _generation_per_query(*_, **__):
     return LLMGeneration(chromosomes=[MagicMock(spec=tcc.TestCaseChromosome)], response="r")
 
 
