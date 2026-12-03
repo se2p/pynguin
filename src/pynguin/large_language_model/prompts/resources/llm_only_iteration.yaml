@@ -1,0 +1,72 @@
+# This file is part of Pynguin.
+#
+# SPDX-FileCopyrightText: 2019–2026 Pynguin Contributors
+#
+# SPDX-License-Identifier: MIT
+
+user_message_template: |
+  ### Task
+  The pytest tests written so far do not cover all of the module under test. Write
+  additional tests that exercise the uncovered callables below, covering their
+  statements and branches.
+  {% if tests_per_query > 0 -%}
+  Write exactly {{ tests_per_query }} test functions.
+  {% endif %}
+
+  ### Coverage so far
+  {{ coverage_summary }}
+
+  ### Uncovered callables
+  {% for target in uncovered_targets -%}
+  {{ target }}
+  {% endfor %}
+  {% if failures -%}
+  ### Failures of the last tests
+  The following tests from your last answer raised an exception or timed out and were
+  discarded. Avoid the same mistakes:
+  {{ failures }}
+
+  {% endif -%}
+  {% if existing_tests -%}
+  ### Existing tests that reach these callables
+  Use them as examples of how to set up the objects; do not repeat them. In these tests,
+  `{{ module_alias }}` is the module under test (`import {{ module_name }} as {{ module_alias }}`).
+  {% for test in existing_tests -%}
+  ```python
+  {{ test }}
+  ```
+  {% endfor %}
+  {% endif -%}
+  ### Instructions
+  - Use pytest only; do not use the `unittest` module.
+  - Derive imports from the module path: for `a/b/c.py`, import via `from a.b.c import ...`.
+  - Focus each test on reaching an uncovered callable and its branches.
+  - When a callable lists uncovered lines or branch outcomes never taken, aim each test
+    at some of them. "line 14 (False)" means the condition at line 14 has never
+    evaluated to False; choose inputs or state that make it do so.
+  - Only wrap calls in `with pytest.raises(...)` when the callable actually raises or
+    propagates an uncaught exception. If the callable catches, suppresses, or logs the
+    exception internally (handling it without re-raising), invoke the callable directly
+    without `pytest.raises`.
+  - When a callable has a `Hint:` note, use it: it diagnoses why the tests so far did
+    not cover the callable (e.g. it was never reached, or a branch only took one
+    outcome). Address the hint directly.
+  - Write test functions named `test_<callable>_<scenario>`.
+  - When testing class properties, descriptors, or callables that require a dummy class,
+    do not define module-level or nested `class` statements. Instead, create classes
+    dynamically inside the test function using `type('ClassName', (), {'attr': value})`,
+    or for dataclasses use `from dataclasses import make_dataclass; Cls = make_dataclass('Cls', [('field', type)])`.
+    Keep tests flat and self-contained.
+  {% if visibility_instructions -%}
+  - {{ visibility_instructions }}
+  {% endif %}
+
+  ### Module under test
+  - Module path: `{{ module_path }}`
+  - Module source code:
+  ```python
+  {{ module_code }}
+  ```
+
+  ### Output
+  Return only the new tests as a single ```python code block.

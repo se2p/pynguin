@@ -692,6 +692,35 @@ def test_verify_config(tmp_path, algorithm):
     gen._verify_config()
 
 
+@pytest.mark.parametrize(
+    "algorithm, llm_mode, filesystem_isolation, rejected",
+    [
+        (config.Algorithm.LLDYNAMOSA, config.LLMMode.ASYNC, True, True),
+        (config.Algorithm.LLMOSA, config.LLMMode.ASYNC, True, True),
+        (config.Algorithm.LLDYNAMOSA, config.LLMMode.ASYNC, False, False),
+        (config.Algorithm.LLDYNAMOSA, config.LLMMode.SYNC, True, False),
+        (config.Algorithm.DYNAMOSA, config.LLMMode.ASYNC, True, False),
+    ],
+)
+def test_verify_config_async_llm_mode_excludes_filesystem_isolation(
+    tmp_path, algorithm, llm_mode, filesystem_isolation, rejected
+):
+    configuration = config.Configuration(
+        algorithm=algorithm,
+        module_name="example",
+        test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+        project_path=str(tmp_path),
+        large_language_model=config.LLMConfiguration(llm_mode=llm_mode),
+        filesystem_isolation=filesystem_isolation,
+    )
+    gen.set_configuration(configuration)
+    if rejected:
+        with pytest.raises(gen.ConfigurationException, match=r"filesystem_isolation"):
+            gen._verify_config()
+    else:
+        gen._verify_config()
+
+
 def test_verify_config_migration_requires_dynamosa_or_lldynamosa(tmp_path):
     configuration = config.Configuration(
         algorithm=config.Algorithm.MOSA,

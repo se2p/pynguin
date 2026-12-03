@@ -319,6 +319,44 @@ class RuntimeVariable(str, enum.Enum):
     # Seconds the synchronous search loop spent blocked waiting for LLM responses
     LLMBlockingTimeSeconds = "LLMBlockingTimeSeconds"
 
+    # Seconds from the start of the search to the end of its loop, without the shutdown
+    # of the LLM queries (unlike SearchTime)
+    LLMActiveSearchSeconds = "LLMActiveSearchSeconds"
+
+    # Seconds between the end of the search loop and the end of the LLM query shutdown
+    LLMShutdownSeconds = "LLMShutdownSeconds"
+
+    # Whether an LLM query sequence was still running when the search loop ended
+    LLMSequencePendingAtSearchEnd = "LLMSequencePendingAtSearchEnd"
+
+    # Whether an LLM query sequence was not delivered to the search when its loop ended
+    LLMSequenceUnreadAtSearchEnd = "LLMSequenceUnreadAtSearchEnd"
+
+    # Times the stall length was doubled
+    LLMBackOffs = "LLMBackOffs"
+
+    # LLM query sequences (a stall's queries, a producer query or the initial query)
+    # handed to the query strategy
+    LLMSequencesDispatched = "LLMSequencesDispatched"
+
+    # LLM query sequences whose result the search received
+    LLMSequencesDelivered = "LLMSequencesDelivered"
+
+    # Seconds in which an LLM query sequence was running, on any thread
+    LLMPendingSeconds = "LLMPendingSeconds"
+
+    # Generations that started and ended while the same LLM query sequence was running
+    LLMPendingGenerations = "LLMPendingGenerations"
+
+    # Seconds spent in those generations
+    LLMPendingGenerationSeconds = "LLMPendingGenerationSeconds"
+
+    # LLM queries whose result returned after the search had ended and was discarded
+    LLMQueriesCancelled = "LLMQueriesCancelled"
+
+    # Seconds from the end of each delivered sequence to its delivery, summed
+    LLMSequenceToIntegrationSeconds = "LLMSequenceToIntegrationSeconds"
+
     # Number of input tokens sent LLM to model
     TotalLLMInputTokens = "TotalLLMInputTokens"
 
@@ -360,6 +398,10 @@ class RuntimeVariable(str, enum.Enum):
     # Wall-clock seconds spent on LLM work before the first search iteration
     # (initial population seeding and the initial uncovered-targets query)
     LLMPreSearchTime = "LLMPreSearchTime"
+
+    # Number of query rounds of the LLM algorithm (the LLM-only baseline), the
+    # initial query included
+    LLMOnlyIterations = "LLMOnlyIterations"
 
     # Number of stall-triggered LLM queries that were sent
     LLMStallQueriesSubmitted = "LLMStallQueriesSubmitted"

@@ -54,6 +54,25 @@ class LLMQueryStrategy(abc.ABC):
     def is_in_progress(self) -> bool:
         """Return True if a query is currently running in the background."""
 
+    def is_outstanding(self) -> bool:
+        """Whether a dispatched query's result was not delivered by poll() yet.
+
+        Unlike is_in_progress(), this is also True for a query that has finished but
+        whose result nobody has read.
+
+        Returns:
+            False by default: without background execution nothing can be outstanding.
+        """
+        return False
+
+    def unread_exception(self) -> BaseException | None:
+        """The exception of a finished query whose result poll() did not deliver yet.
+
+        Returns:
+            None by default: without background execution nothing can be unread.
+        """
+        return None
+
     @abc.abstractmethod
     def shutdown(self) -> None:
         """Clean up any background resources or workers."""
@@ -145,8 +164,8 @@ class AsyncLLMQueryStrategy(LLMQueryStrategy):
         Returns:
             None immediately (the result will be retrieved via poll()).
         """
-        if self.is_in_progress():
-            _logger.debug("Skipping LLM query: another query is already in progress.")
+        if self.is_outstanding():
+            _logger.debug("Skipping LLM query: another query is still outstanding.")
             return None
         self._future = self._executor.submit(query_fn)
         return None
@@ -154,21 +173,35 @@ class AsyncLLMQueryStrategy(LLMQueryStrategy):
     def poll(self) -> Any | None:
         """Poll for completed background query results.
 
+        An exception of the query is raised here, as execute() raises it in synchronous
+        mode: failed requests and unusable answers are already handled by the query
+        function, so that what is left is not recoverable.
+
         Returns:
             The result if a query has finished, else None.
         """
-        if self._future is None:
+        if self._future is None or not self._future.done():
             return None
-        if not self._future.done():
+        future, self._future = self._future, None
+        return future.result()
+
+    def is_outstanding(self) -> bool:
+        """Whether a dispatched query's result was not delivered by poll() yet.
+
+        Returns:
+            True from execute() until poll() delivered the result.
+        """
+        return self._future is not None
+
+    def unread_exception(self) -> BaseException | None:
+        """The exception of a finished query whose result poll() did not deliver yet.
+
+        Returns:
+            The exception, or None if there is none or the query is still running.
+        """
+        if self._future is None or not self._future.done() or self._future.cancelled():
             return None
-        try:
-            result = self._future.result()
-        except Exception:
-            _logger.exception("Background LLM query raised an exception.")
-            result = None
-        finally:
-            self._future = None
-        return result
+        return self._future.exception()
 
     def is_in_progress(self) -> bool:
         """Whether a background query is currently executing.

@@ -38,9 +38,12 @@ class Algorithm(str, enum.Enum):
     of the targets.  TSE vol. 44 issue 2)."""
 
     LLM = "LLM"
-    """Query a large language model for tests.  NOTE: This does not execute the usual test and
-    assertion generation stages of Pynguin but queries an LLM and writes the resulting test cases to
-    the output file."""
+    """Generate tests with a large language model only, without a search (an LLM-only
+    baseline).  The tests of every response are deserialised, repaired, executed and
+    measured like those of the other algorithms, and count against the same budget.  See
+    ``large_language_model.llm_only_mode`` for the one-shot and the iterative variant.
+    The LLM-authored assertions are kept; Pynguin generates no assertions and does not
+    minimise the tests."""
 
     MIO = "MIO"
     """The MIO test suite generation algorithm (cf. Andrea Arcuri. Many Independent
@@ -189,6 +192,18 @@ class LogosSeedingMode(str, enum.Enum):
     BOTH = "BOTH"
     """Seed the initial population and, on a coverage plateau, the callables that
     are still uncovered."""
+
+
+class LLMOnlyMode(str, enum.Enum):
+    """How the ``LLM`` algorithm queries the LLM."""
+
+    ONE_SHOT = "ONE_SHOT"
+    """Send one prompt that asks for a test suite for the module under test."""
+
+    ITERATIVE = "ITERATIVE"
+    """Start like ``ONE_SHOT``, then re-query with the uncovered goals, the coverage so
+    far, the failures of the last round and a few existing tests until the budget is
+    used up or all goals are covered."""
 
 
 class MinimizationDirection(str, enum.Enum):
@@ -1255,6 +1270,14 @@ class LLMConfiguration:
     """Whether to call the LLM for the uncovered targets once, before the search
     iterations start.  Like seeding, this front-loads token cost; prefer
     ``call_llm_on_stall_detection`` for the recommended stagnation-only setup."""
+
+    llm_only_mode: LLMOnlyMode = LLMOnlyMode.ONE_SHOT
+    """How the ``LLM`` algorithm (the LLM-only baseline) queries the LLM: once, or
+    iteratively until the search budget is used up or all goals are covered."""
+
+    llm_only_example_tests: int = 3
+    """``LLM`` algorithm in ``ITERATIVE`` mode only: the maximum number of existing tests
+    that reach the targeted callables to show in each follow-up prompt."""
 
     tests_per_query: int = 0
     """How many test functions an uncovered-targets query asks the LLM to write.  Set to

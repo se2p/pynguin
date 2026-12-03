@@ -19,6 +19,7 @@ algorithms/
 ├── abstractmosaalgorithm.py        # Base class for MOSA variants
 ├── mosaalgorithm.py                # Many-Objective Sorting Algorithm
 ├── llmosalgorithm.py               # LLM-guided MOSA variant
+├── llmonlyalgorithm.py             # LLM-only baselines (Algorithm.LLM)
 ├── mioalgorithm.py                 # Many Independent Objective algorithm
 ├── wholesuitealgorithm.py          # Traditional whole-suite evolution
 ├── randomalgorithm.py              # Randoop-style feedback-directed random
@@ -216,6 +217,26 @@ Standard MOSA implementation - activates all coverage goals from the start.
 MOSA variant with LLM guidance for test generation.
 
 **Note**: Experimental feature. See implementation for LLM integration details.
+
+## LLM-Only Baselines
+
+**File**: `llmonlyalgorithm.py` (`Algorithm.LLM`)
+
+Generates tests with the LLM only, without a search. Subclasses `LLMOSAAlgorithm` to reuse
+its deserialisation, conversation repair, execution and target selection.
+- `ONE_SHOT` (`large_language_model.llm_only_mode`, default): one module prompt
+  (`TestCaseGenerationPrompt`).
+- `ITERATIVE`: after the first round, re-queries with `LLMOnlyIterationPrompt` (uncovered
+  callables with their goals and problem cards, coverage so far, last-round failures, up to
+  `llm_only_example_tests` archive tests that reach the targets) until the budget is used up,
+  all goals are covered, no uncovered callable is left, or 3 calls in a row returned nothing.
+- Each round is one search iteration (coverage timeline); `LLMOnlyIterations` counts rounds.
+- LLM `assert` statements are kept as assertions. An `assert` the deserialiser keeps raw (not
+  lifted) that raises `AssertionError` during execution is replaced by its calls and the test
+  is executed again (`_drop_failing_raw_assertion`), so one wrong expectation does not discard
+  the test. `generator.finalize_generation_result` skips
+  assertion generation and minimisation for `LLM` and only removes the assertions that do not
+  hold (`NonHoldingAssertionRemover`).
 
 ## MIO Algorithm
 

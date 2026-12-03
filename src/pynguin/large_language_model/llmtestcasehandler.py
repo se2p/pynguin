@@ -80,6 +80,9 @@ class ChromosomeContext:
     test_factory: TestFactory
     fitness_functions: Iterable[FitnessFunction]
     coverage_functions: Iterable[CoverageFunction]
+    create_assertions: bool | None = None
+    """Whether to keep the ``assert`` statements of the LLM tests as assertions; None
+    keeps them only if the configured assertion generator is ``LLM``."""
 
 
 @dataclasses.dataclass
@@ -239,13 +242,19 @@ class LLMTestCaseHandler:
         return deserialization_result.test_cases
 
     def _deserialize(
-        self, llm_query_results: str, test_cluster: TestCluster
+        self,
+        llm_query_results: str,
+        test_cluster: TestCluster,
+        *,
+        create_assertions: bool | None = None,
     ) -> tuple[str, DeserializationResult]:
         """Extracts the code from a response, deserialises it and tracks the statistics.
 
         Args:
             llm_query_results: The raw LLM response.
             test_cluster: Test cluster used during deserialization.
+            create_assertions: Whether to keep the ``assert`` statements as assertions;
+                None uses the deserializer's default.
 
         Returns:
             The extracted code and its deserialisation result.
@@ -254,7 +263,7 @@ class LLMTestCaseHandler:
         llm_test_cases_str = self.extract_test_cases_from_llm_output(llm_query_results)
 
         deserialization_result = deserialize_code_to_testcases(
-            llm_test_cases_str, test_cluster=test_cluster
+            llm_test_cases_str, test_cluster=test_cluster, create_assertions=create_assertions
         )
 
         if deserialization_result.status is ParseStatus.UNPARSEABLE:
@@ -399,7 +408,9 @@ class LLMTestCaseHandler:
         reason: str | None = None
         result: DeserializationResult | None = None
         if response is not None:
-            code, result = self._deserialize(response, context.test_cluster)
+            code, result = self._deserialize(
+                response, context.test_cluster, create_assertions=context.create_assertions
+            )
             reason = _unusable_reason(code, result)
             if result.status is ParseStatus.OK:
                 test_cases = result.test_cases

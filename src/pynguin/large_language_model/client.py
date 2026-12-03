@@ -17,6 +17,7 @@ import hashlib
 import logging
 import random
 import re
+import socket
 import threading
 import time
 from itertools import starmap
@@ -92,6 +93,30 @@ def _retry_fits_in_budget(
         # the budget has not been spent yet.
         return elapsed + wait < budget
     return elapsed + wait + timeout <= budget
+
+
+def _interrupt_open_requests(client: openai.OpenAI) -> None:
+    """Shuts down the sockets of a client's open connections.
+
+    Closing the client alone does not wake a thread that waits for an answer: it keeps
+    waiting until the server answers or the request times out. Shutting its socket down
+    makes the request fail at once. httpx has no public access to the socket, so that a
+    changed internal structure only means that the request is not interrupted.
+
+    Args:
+        client: The client whose requests are interrupted.
+    """
+    try:
+        connections = list(client._client._transport._pool.connections)  # type: ignore[attr-defined]  # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        _logger.debug("Could not access the client's connections.", exc_info=True)
+        return
+    for connection in connections:
+        try:
+            stream = connection._connection._network_stream  # noqa: SLF001
+            stream.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+        except Exception:  # noqa: BLE001, PERF203
+            _logger.debug("Could not interrupt an open request.", exc_info=True)
 
 
 def extract_python_code(text: str | None) -> str:
@@ -327,6 +352,7 @@ class OpenAIClient(LLMClient):
         self._time_seconds = 0.0
         self._calls_with_no_python_code = 0
         self._is_cancelled = False
+        self._cancel_event = threading.Event()
         self._logical_queries = 0
         self._endpoint_requests = 0
         self._cache_hits = 0
@@ -578,7 +604,7 @@ class OpenAIClient(LLMClient):
             usage.retries += 1
         return wait
 
-    def send(
+    def send(  # noqa: C901
         self,
         request: RenderedRequest,
         timeout: float | None = None,
@@ -668,7 +694,8 @@ class OpenAIClient(LLMClient):
                     timeout=timeout,
                     usage=usage,
                 )
-                time.sleep(wait)
+                if self._cancel_event.wait(wait):
+                    return None
 
         return None
 
@@ -770,7 +797,9 @@ class OpenAIClient(LLMClient):
         """Forcefully cancel all in-flight requests and close client connections."""
         with self._lock:
             self._is_cancelled = True
+        self._cancel_event.set()
         if hasattr(self, "_client") and self._client is not None:
+            _interrupt_open_requests(self._client)
             try:
                 self._client.close()
             except Exception:
