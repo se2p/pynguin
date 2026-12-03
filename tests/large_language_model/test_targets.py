@@ -17,7 +17,9 @@ from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
     describe,
+    format_goals,
     format_line_numbers,
+    goals_by_target,
     goals_of_targets,
     source_range,
 )
@@ -160,3 +162,36 @@ def test_source_range_of_builtin_is_none():
     gao = MagicMock()
     gao.callable = len
     assert source_range(gao) is None
+
+
+def test_goals_by_target_groups_goals_with_their_locations(subject_properties):
+    outer, inner = MagicMock(), MagicMock()
+    line_3, line_12, line_30 = _line_goal(0), _line_goal(3), _line_goal(4)
+    branch = _branch_goal(0, value=False)
+    unknown = _line_goal(99)
+
+    grouped, locations = goals_by_target(
+        {outer: (1, 20), inner: (10, 13)},
+        [line_3, line_12, line_30, branch, unknown],
+        subject_properties,
+    )
+
+    assert grouped == {outer: [line_3, branch], inner: [line_12]}
+    assert locations == {line_3: (3, None), line_12: (12, None), branch: (2, False)}
+
+
+@pytest.mark.parametrize(
+    ("goals", "expected"),
+    [
+        ([], ""),
+        ([(4, None)], "line 4"),
+        ([(5, None), (3, None), (4, None), (9, None)], "lines 3-5, 9"),
+        ([(4, True), (2, False), (7, None)], "line 7, line 2 (False), line 4 (True)"),
+    ],
+)
+def test_format_goals(goals, expected):
+    assert format_goals(goals) == expected
+
+
+def test_diagnosis_with_only_population_tests_is_truthy():
+    assert TargetDiagnosis(population_tests=(MagicMock(),))

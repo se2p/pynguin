@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ import pynguin.configuration as config
 import pynguin.generator as gen
 import pynguin.utils.statistics.stats as stat
 from pynguin.large_language_model.client import OpenAIClient
+from pynguin.large_language_model.tracing import TRACE_FILE_NAME
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
@@ -76,3 +78,49 @@ def test_lldynamosa_prompt_lists_uncovered_goals(tmp_path: pathlib.Path) -> None
         "Hint: the condition at line 11 is only evaluated when the condition at line 10 is True"
         in prompt
     )
+
+
+def test_lldynamosa_prompt_shows_population_tests(tmp_path: pathlib.Path) -> None:
+    """With ``prompt_population_tests``, the prompt shows tests of the search."""
+    configuration = config.Configuration(
+        algorithm=config.Algorithm.LLDYNAMOSA,
+        stopping=config.StoppingConfiguration(maximum_iterations=2),
+        module_name="tests.fixtures.examples.difficult",
+        test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+        project_path=str(pathlib.Path().absolute()),
+        statistics_output=config.StatisticsOutputConfiguration(
+            report_dir=str(tmp_path), statistics_backend=config.StatisticsBackend.NONE
+        ),
+        seeding=config.SeedingConfiguration(seed=42),
+        large_language_model=config.LLMConfiguration(
+            call_llm_for_uncovered_targets=True,
+            prompt_population_tests=2,
+            trace_dir=str(tmp_path / "trace"),
+        ),
+    )
+    gen.set_configuration(configuration)
+    prompts: list[str] = []
+
+    def record_prompt(_client: OpenAIClient, request: RenderedRequest, **_kwargs) -> str:
+        prompts.append(request.messages[-1]["content"])
+        return "def test_x():\n    difficult_branches('a', 1337, 42)\n"
+
+    with (
+        patch("pynguin.large_language_model.client.require_api_key") as mock_key,
+        patch("pynguin.large_language_model.llmagent.openai.OpenAI"),
+        patch.object(OpenAIClient, "send", autospec=True, side_effect=record_prompt),
+    ):
+        mock_key.return_value = MagicMock()
+        mock_key.return_value.get_secret_value.return_value = "test-api-key"
+        assert gen.run_pynguin() == gen.ReturnCode.OK
+
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert "### Existing tests" in prompt
+    assert "`difficult_` stands for the" in prompt
+    assert prompt.count("# Calls the function difficult_branches.") == 2
+    assert "difficult_.difficult_branches(" in prompt
+    assert prompt.count("def test_existing_") == 2
+    trace = (tmp_path / "trace" / TRACE_FILE_NAME).read_text(encoding="utf-8")
+    records = [json.loads(line) for line in trace.splitlines()]
+    assert len(records[0]["population_tests"]) == 2

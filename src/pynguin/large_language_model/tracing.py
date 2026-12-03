@@ -99,6 +99,8 @@ class LLMCallRecord:
     purpose: str
     prompt: list[dict[str, str]]
     targets: list[str] = dataclasses.field(default_factory=list)
+    population_tests: list[str] = dataclasses.field(default_factory=list)
+    """The ids of the population tests the prompt shows (see ``population_tests``)."""
     call_id: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
     timestamp: str = dataclasses.field(
         default_factory=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()

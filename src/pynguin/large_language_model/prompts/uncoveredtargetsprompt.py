@@ -6,15 +6,17 @@
 #
 """Provides class prompt for generating tests for a module."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
 from pynguin.large_language_model.prompts.prompt import Prompt
-from pynguin.large_language_model.request import RenderedRequest
-from pynguin.large_language_model.targets import TargetDiagnosis, describe
-from pynguin.utils.generic.genericaccessibleobject import (
-    GenericCallableAccessibleObject,
-    GenericConstructor,
-    GenericFunction,
-    GenericMethod,
-)
+from pynguin.large_language_model.targets import TargetDiagnosis, describe, describe_callable
+
+if TYPE_CHECKING:
+    from pynguin.large_language_model.population_tests import PopulationTest
+    from pynguin.large_language_model.request import RenderedRequest
+    from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 
 class UncoveredTargetsPrompt(Prompt):
@@ -31,6 +33,7 @@ class UncoveredTargetsPrompt(Prompt):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] | None = None,
         visibility_instructions: str = "",
         tests_per_query: int = 0,
+        module_alias: str = "",
     ):
         """Initializes the prompt.
 
@@ -47,6 +50,8 @@ class UncoveredTargetsPrompt(Prompt):
                 ``llmagent.get_visibility_instructions``).
             tests_per_query: How many test functions to ask for; 0 asks for no
                 particular number.
+            module_alias: The name under which the population tests that the
+                diagnostics carry refer to the module under test.
         """
         self.callables: list[GenericCallableAccessibleObject] = callables
         self.module_path = module_path
@@ -54,6 +59,7 @@ class UncoveredTargetsPrompt(Prompt):
         self.diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] = diagnostics or {}
         self.visibility_instructions = visibility_instructions
         self.tests_per_query = tests_per_query
+        self.module_alias = module_alias
         super().__init__()
 
     def _template_vars(self) -> list[str]:
@@ -63,6 +69,38 @@ class UncoveredTargetsPrompt(Prompt):
             "module_path",
             "visibility_instructions",
             "tests_per_query",
+            "population_tests",
+            "module_alias",
+        ]
+
+    @property
+    def population_test_ids(self) -> list[str]:
+        """The ids of the population tests the prompt shows, in prompt order.
+
+        Returns:
+            The ids, for the LLM call trace.
+        """
+        return [test.test_id for _, test in self._population_tests()]
+
+    def _population_tests(
+        self,
+    ) -> list[tuple[GenericCallableAccessibleObject, PopulationTest]]:
+        return [
+            (gao, test)
+            for gao in self.callables
+            if describe_callable(gao) is not None and gao in self.diagnostics
+            for test in self.diagnostics[gao].population_tests
+        ]
+
+    def build_population_tests_section(self) -> list[str]:
+        """Renders the population tests as labelled pytest functions.
+
+        Returns:
+            One code snippet per test, its label as a leading comment.
+        """
+        return [
+            test.render(index, cast("str", describe_callable(gao)))
+            for index, (gao, test) in enumerate(self._population_tests(), start=1)
         ]
 
     def build_callables_prompt_section(self) -> list[str]:
@@ -75,22 +113,12 @@ class UncoveredTargetsPrompt(Prompt):
         callables_list = []
 
         for gao in self.callables:
-            signature = str(gao.inferred_signature)
-            if gao.is_method() and isinstance(gao, GenericMethod):
-                method_gao: GenericMethod = gao
-                callable_list_item = (
-                    f"- The method {method_gao.method_name} of class "
-                    f"{method_gao.owner.name}{signature}"
-                )
-            elif gao.is_function() and isinstance(gao, GenericFunction):
-                fn_gao: GenericFunction = gao
-                callable_list_item = f"- The function {fn_gao.function_name}{signature}"
-            elif gao.is_constructor() and isinstance(gao, GenericConstructor):
-                constructor_gao: GenericConstructor = gao
-                class_name = constructor_gao.owner.name  # type: ignore[union-attr]
-                callable_list_item = f"- The constructor of the class {class_name}{signature}"
-            else:
+            description = describe_callable(gao)
+            if description is None:
                 continue  # Skip unknown callable types
+            callable_list_item = (
+                f"- {description[0].upper()}{description[1:]}{gao.inferred_signature}"
+            )
 
             diagnosis = self.diagnostics.get(gao)
             if diagnosis:
@@ -113,4 +141,6 @@ class UncoveredTargetsPrompt(Prompt):
             module_path=self.module_path,
             visibility_instructions=self.visibility_instructions,
             tests_per_query=self.tests_per_query,
+            population_tests=self.build_population_tests_section(),
+            module_alias=self.module_alias,
         )

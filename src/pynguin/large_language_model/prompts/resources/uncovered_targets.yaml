@@ -16,6 +16,19 @@ user_message_template: |
   {% for target in uncovered_targets -%}
   {{ target }}
   {% endfor %}
+  {% if population_tests -%}
+  ### Existing tests
+  These tests from Pynguin's current search come closest to the uncovered callables.
+  Each comment names the callable a test is shown for, which of its goals the test
+  already covers, and the uncovered goal it comes closest to. The tests carry no
+  assertions and no imports: {% if module_alias %}`{{ module_alias }}` stands for the
+  module under test, {% endif %}bare names are members of the module under test or
+  builtins, and `MagicMock` is `unittest.mock.MagicMock`.
+  ```python
+  {{ population_tests | join("\n\n") }}
+  ```
+
+  {% endif -%}
   ### Instructions
   - Use pytest only; do not use the `unittest` module.
   - Derive imports from the module path: for `a/b/c.py`, import via `from a.b.c import ...`.
@@ -31,6 +44,11 @@ user_message_template: |
     not cover the callable (e.g. it was never reached, or a branch only took one
     outcome). Address the hint directly — construct valid inputs to reach it, or vary
     one input/state axis to flip an unobserved branch.
+  {% if population_tests -%}
+  - Build on the existing tests: extend or vary them, e.g. by changing the input that
+    keeps a test from taking a missing branch, instead of starting from scratch. Write
+    them as new, self-contained tests with the imports they need.
+  {% endif -%}
   - Write test functions named `test_<callable>_<scenario>`.
   - When testing class properties, descriptors, or callables that require a dummy class,
     do not define module-level or nested `class` statements. Instead, create classes

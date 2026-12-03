@@ -53,6 +53,11 @@ from pynguin.large_language_model.llmtestcasehandler import (
     LLMGeneration,
     reset_statement_ratio,
 )
+from pynguin.large_language_model.population_tests import (
+    PopulationTest,
+    context_budget,
+    select_population_tests,
+)
 from pynguin.large_language_model.problem_cards import ProblemCardBuilder, ProblemCardContext
 from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.targets import (
@@ -1182,14 +1187,50 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             )
             for gao, rng in ranges.items()
         )
+        population_tests = self._select_population_tests(
+            ranges, {gao for gao, target_cards in cards.items() if target_cards}
+        )
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] = {}
         for gao in ranges:
             diagnosis = dataclasses.replace(
-                goal_diagnoses.get(gao, TargetDiagnosis()), cards=cards.get(gao, ())
+                goal_diagnoses.get(gao, TargetDiagnosis()),
+                cards=cards.get(gao, ()),
+                population_tests=population_tests.get(gao, ()),
             )
             if diagnosis:
                 diagnostics[gao] = diagnosis
         return diagnostics
+
+    def _select_population_tests(
+        self,
+        ranges: dict[GenericCallableAccessibleObject, tuple[int, int]],
+        with_cards: set[GenericCallableAccessibleObject],
+    ) -> dict[GenericCallableAccessibleObject, tuple[PopulationTest, ...]]:
+        """Chooses the tests of the population and the archive that a prompt shows.
+
+        A test's nearest goal is an uncovered goal of its target that the prompt aims
+        at; it may be one of those the prompt leaves out of its goal list.
+
+        Args:
+            ranges: The source range of each target callable.
+            with_cards: The targets that have a problem card.
+
+        Returns:
+            The chosen tests per target; empty unless ``prompt_population_tests`` > 0.
+        """
+        llm_config = config.configuration.large_language_model
+        if llm_config.prompt_population_tests <= 0:
+            return {}
+        return select_population_tests(
+            ranges,
+            [*self._population, *self._archive.solutions],
+            self._test_case_fitness_functions,
+            set(self._uncovered_goals_for_targeting()),
+            self.executor.subject_properties,
+            with_cards,
+            limit=llm_config.prompt_population_tests,
+            max_chars=context_budget(llm_config.max_context_chars),
+        )
 
     def _executions_for_problem_cards(self) -> list[tuple[TestCase, ExecutionResult]]:
         """The current test cases with their last execution result.

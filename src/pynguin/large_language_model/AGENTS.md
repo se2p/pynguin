@@ -52,9 +52,9 @@ The LLM integration provides AI-assisted test generation capabilities:
   - Saves intermediate results for debugging.
 
 - **Call tracing** (`tracing.py`): Structured per-call records
-  - `LLMCallRecord`: purpose, targets, prompt, response, latency, tokens, retries, outcome,
-    deserialisation counts, repair attempt index, parent call id and module context size
-    (`context_chars`) of one logical call.
+  - `LLMCallRecord`: purpose, targets, ids of the shown population tests, prompt, response,
+    latency, tokens, retries, outcome, deserialisation counts, repair attempt index, parent
+    call id and module context size (`context_chars`) of one logical call.
   - Covers calls made through `LLMAgent`. Direct LLM client users are not traced: type inference,
     the `LLM` algorithm (`generator._run_llm`) and refinement (`refinement/llm_client.py`).
   - Written as JSON lines to `<trace_dir>/llm_calls.jsonl` when `large_language_model.trace_dir` is set.
@@ -63,6 +63,16 @@ The LLM integration provides AI-assisted test generation capabilities:
   - Search-time calls go through `LLMTestCaseHandler.generate_chromosomes`, which parses the
     response, records the deserialisation result and, with `repair_attempts > 0`, asks for a
     repair in the same conversation (`ConversationRepairPrompt`).
+- **Population tests** (`population_tests.py`): tests of the search an uncovered-targets
+  prompt shows in its `### Existing tests` section, for the LLM to extend or vary.
+  - `select_population_tests()`: with `prompt_population_tests` > 0, ranks population and
+    archive tests that call or reach a target (targets without a problem card first; then
+    callers, smallest fitness on an uncovered goal, fewer statements), up to N per query and
+    about a quarter of `max_context_chars`. Each test is labelled with the target goals it
+    covers and the one it nearly covers; raw `assert` statements are left out, and the
+    statement that raised is wrapped in `pytest.raises` (later statements did not run).
+  - Selected in `LLMOSAAlgorithm._diagnose_targets`, so initial, stall and async producer
+    queries of LLMOSA and LLDYNAMOSA share it; carried in `TargetDiagnosis.population_tests`.
 - **LLM seeding** (`llmseeding.py`): LLM-based constant and object pools
   - `parse_llm_constants()`: parses the answer to `ConstantPoolPrompt` (a dict literal,
     evaluated with `ast.literal_eval`) into a `ConstantPool`, capped per type.
