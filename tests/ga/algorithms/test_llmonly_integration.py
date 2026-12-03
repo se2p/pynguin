@@ -33,6 +33,10 @@ def test_equilateral():
     result = triangle(1, 1, 1)
     assert result == "Equilateral triangle"
     assert result == "not what triangle returns"
+
+
+def test_isosceles():
+    assert triangle(2, 2, 3) == "a wrong expectation"
 ```"""
 
 FOLLOW_UP_RESPONSE = f"""```python
@@ -114,6 +118,9 @@ def test_llm_algorithm_measures_its_tests(
     # The LLM assertion that holds is kept, the one that does not is removed.
     assert 'assert result == "Equilateral triangle"' in test_file
     assert "not what triangle returns" not in test_file
+    # A raw assert that does not hold loses the assert, but keeps its call.
+    assert "triangle(2, 2, 3)" in test_file
+    assert "a wrong expectation" not in test_file
     if mode is config.LLMOnlyMode.ITERATIVE:
         assert "### Coverage so far" in prompts[1]
         assert "- The function triangle" in prompts[1]

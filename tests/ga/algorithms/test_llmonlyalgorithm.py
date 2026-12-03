@@ -22,8 +22,10 @@ from pynguin.ga.algorithms.llmonlyalgorithm import (
     LLMOnlyAlgorithm,
 )
 from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
+from pynguin.large_language_model.parsing.deserializer import deserialize_code_to_testcases
 from pynguin.large_language_model.prompts.llmonlyiterationprompt import LLMOnlyIterationPrompt
 from pynguin.large_language_model.targets import TargetDiagnosis
+from pynguin.testcase.execution_result import ExecutionResult
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -286,3 +288,60 @@ def test_iteration_publishes_problem_cards(algorithm):
     assert result is generation
     algorithm._problem_cards.mark_published.assert_called_once_with([card])
     algorithm._problem_cards.record_admitted.assert_called_once_with([card], generation.chromosomes)
+
+
+def _executed(code: str, exceptions: dict[int, BaseException]) -> tcc.TestCaseChromosome:
+    (test_case,) = deserialize_code_to_testcases(
+        code, test_cluster=MagicMock(), create_assertions=True
+    ).test_cases
+    chromosome = tcc.TestCaseChromosome(test_case)
+    result = ExecutionResult()
+    for index, exception in exceptions.items():
+        result.report_new_thrown_exception(index, exception)
+    chromosome.set_last_execution_result(result)
+    chromosome.changed = False
+    return chromosome
+
+
+def test_drop_failing_raw_assertion_keeps_its_calls():
+    chromosome = _executed(
+        "def test_f():\n    x = 1\n    assert int(x) + abs(x) == 5\n    print(x)\n",
+        {1: AssertionError()},
+    )
+
+    assert llmonly_module._drop_failing_raw_assertion(chromosome)
+
+    code = chromosome.test_case.to_code()
+    assert "assert" not in code
+    assert "int(x)" in code or "int(var_0)" in code
+    assert chromosome.test_case.size() == 4
+    assert chromosome.changed
+
+
+@pytest.mark.parametrize(
+    "exceptions",
+    [{}, {1: ValueError()}, {0: AssertionError()}],
+    ids=["no exception", "other exception", "not a raw assert"],
+)
+def test_drop_failing_raw_assertion_leaves_other_failures(exceptions):
+    chromosome = _executed("def test_f():\n    x = 1\n    assert x + 1 == 5\n", exceptions)
+    code = chromosome.test_case.to_code()
+
+    assert not llmonly_module._drop_failing_raw_assertion(chromosome)
+    assert chromosome.test_case.to_code() == code
+
+
+def test_filter_working_test_cases_salvages_raw_assertions(algorithm):
+    chromosome = MagicMock()
+    with (
+        patch.object(
+            llmonly_module.LLMOSAAlgorithm,
+            "_filter_working_test_cases",
+            side_effect=[[], [chromosome]],
+        ) as base_filter,
+        patch.object(llmonly_module, "_drop_failing_raw_assertion", return_value=True) as drop,
+    ):
+        assert algorithm._filter_working_test_cases([chromosome]) == [chromosome]
+
+    assert base_filter.call_count == 2
+    drop.assert_called_once_with(chromosome)

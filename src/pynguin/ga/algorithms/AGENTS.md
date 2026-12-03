@@ -231,7 +231,10 @@ its deserialisation, conversation repair, execution and target selection.
   `llm_only_example_tests` archive tests that reach the targets) until the budget is used up,
   all goals are covered, no uncovered callable is left, or 3 calls in a row returned nothing.
 - Each round is one search iteration (coverage timeline); `LLMOnlyIterations` counts rounds.
-- LLM `assert` statements are kept as assertions. `generator.finalize_generation_result` skips
+- LLM `assert` statements are kept as assertions. An `assert` the deserialiser keeps raw (not
+  lifted) that raises `AssertionError` during execution is replaced by its calls and the test
+  is executed again (`_drop_failing_raw_assertion`), so one wrong expectation does not discard
+  the test. `generator.finalize_generation_result` skips
   assertion generation and minimisation for `LLM` and only removes the assertions that do not
   hold (`NonHoldingAssertionRemover`).
 

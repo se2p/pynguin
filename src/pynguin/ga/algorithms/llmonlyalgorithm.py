@@ -13,7 +13,10 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
+import libcst as cst
+
 import pynguin.configuration as config
+import pynguin.testcase.testcase as tc
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, describe_failing_tests
 from pynguin.large_language_model.llmagent import (
@@ -22,6 +25,7 @@ from pynguin.large_language_model.llmagent import (
     get_visibility_instructions,
     target_name,
 )
+from pynguin.large_language_model.parsing.deserializer import outermost_calls
 from pynguin.large_language_model.prompts.llmonlyiterationprompt import LLMOnlyIterationPrompt
 from pynguin.large_language_model.targets import goals_of_targets, source_range
 from pynguin.large_language_model.tracing import CallPurpose
@@ -53,6 +57,48 @@ def _metric_name(function: object) -> str:
     """
     name = type(function).__name__.removeprefix("TestSuite").removesuffix("Function")
     return re.sub(r"(?<!^)(?=[A-Z])", " ", name).lower()
+
+
+def _drop_failing_raw_assertion(chromosome: tcc.TestCaseChromosome) -> bool:
+    """Replaces the raw LLM ``assert`` that failed in the last execution by its calls.
+
+    An ``assert`` the deserialiser could not lift into an assertion is kept as a
+    statement, so a wrong one raises an ``AssertionError`` and would discard the whole
+    test.  Like a lifted assertion that does not hold, it is removed instead; the calls
+    in it stay, so the test still reaches what it reached before.
+
+    Args:
+        chromosome: An executed chromosome.
+
+    Returns:
+        Whether the chromosome failed on a raw ``assert`` and was changed.
+    """
+    result = chromosome.get_last_execution_result()
+    if result is None or result.timeout:
+        return False
+    exceptions = result.exceptions
+    if not isinstance(exceptions, dict) or not exceptions:
+        return False
+    index = min(exceptions)
+    if not isinstance(exceptions[index], AssertionError):
+        return False
+    test_case = chromosome.test_case
+    if index >= test_case.size():
+        return False
+    statement = test_case.get_statement(index)
+    if not statement.is_raw_assertion:
+        return False
+    node = statement.node
+    assert isinstance(node, cst.SimpleStatementLine)
+    assert_node = node.body[0]
+    assert isinstance(assert_node, cst.Assert)
+    test_case.remove_statement(index)
+    for offset, call in enumerate(outermost_calls(assert_node.test)):
+        test_case.insert_statement(
+            index + offset, tc.Statement(node=cst.SimpleStatementLine(body=[cst.Expr(call)]))
+        )
+    chromosome.changed = True
+    return True
 
 
 class LLMOnlyAlgorithm(LLMOSAAlgorithm):
@@ -137,6 +183,31 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
             generation = self._query_iteration(targets_map, diagnostics)
             failed_calls = 0 if generation.response is not None else failed_calls + 1
             self._integrate(generation)
+
+    def _filter_working_test_cases(
+        self, chromosomes: list[tcc.TestCaseChromosome]
+    ) -> list[tcc.TestCaseChromosome]:
+        """Executes the chromosomes and keeps the working ones.
+
+        A chromosome that fails only on a raw LLM ``assert`` loses that ``assert`` and
+        is executed again, until it works or fails for another reason.
+
+        Args:
+            chromosomes: Candidate test case chromosomes to execute and filter.
+
+        Returns:
+            The chromosomes that ran without exceptions or timeouts.
+        """
+        working = super()._filter_working_test_cases(chromosomes)
+        working_ids = {id(chromosome) for chromosome in working}
+        salvaged = [
+            chromosome
+            for chromosome in chromosomes
+            if id(chromosome) not in working_ids and _drop_failing_raw_assertion(chromosome)
+        ]
+        if salvaged:
+            working += self._filter_working_test_cases(salvaged)
+        return working
 
     def _goals_left(self) -> bool:
         return self._number_of_goals - len(self._archive.covered_goals) > 0
