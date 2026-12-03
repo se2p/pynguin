@@ -401,6 +401,15 @@ class TestFactory:
     def object_pool(self, pool: LLMObjectPool | None) -> None:
         self._object_pool = pool
 
+    @property
+    def constant_provider(self) -> ConstantProvider:
+        """Provides the constant provider used to generate primitive literals.
+
+        Returns:
+            The constant provider.
+        """
+        return self._constant_provider
+
     def add_constant_pool(self, pool: ConstantPool, probability: float) -> None:
         """Put a constant pool in front of the current constant provider.
 

@@ -16,7 +16,7 @@ import pynguin.configuration as config
 from pynguin.analyses.typesystem import ANY, Instance, TypeInfo, TypeSystem
 from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
 from pynguin.large_language_model.parsing.template_validator import ValidationResult
-from pynguin.testcase.testcase import TestCase
+from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericConstructor,
     GenericFunction,
@@ -1069,3 +1069,92 @@ def test_nonbatch_parameter_request_identifies_constructor_owner(
     )
     request = assembler.template_manager.get_or_generate_template.call_args
     assert request.kwargs["target_method"] == f"{target.owner.full_name}.__init__"
+
+
+def _primitive_code(assembler: TestCaseAssembler, type_name: str) -> str:
+    test_case = TestCase()
+    assembler._inject_primitive(test_case, type_name)
+    return cst.Module(body=[test_case.statements()[0].node]).code.strip()
+
+
+@pytest.mark.parametrize(
+    ("type_name", "expected"),
+    [("int", "0"), ("float", "0.0"), ("str", '""'), ("bool", "True")],
+)
+def test_default_placeholder_init_uses_fixed_values(
+    assembler: TestCaseAssembler, type_name: str, expected: str
+) -> None:
+    """DEFAULT placeholders keep the fixed baseline values."""
+    assert assembler.placeholder_init is config.LogosPlaceholderInit.DEFAULT
+    assert _primitive_code(assembler, type_name) == f"var_0 = {expected}"
+
+
+@pytest.mark.parametrize(
+    ("type_name", "raw"), [("int", int), ("float", float), ("str", str), ("bool", bool)]
+)
+def test_random_placeholder_init_samples_with_constant_provider(
+    type_name: str, raw: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RANDOM placeholders draw their value from Pynguin's literal generator."""
+    provider = MagicMock()
+    generate = MagicMock(return_value=cst.Integer("42"))
+    monkeypatch.setattr(
+        "pynguin.large_language_model.assembly.test_case_assembler.literalgen.generate_literal",
+        generate,
+    )
+    assembler = TestCaseAssembler(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        placeholder_init=config.LogosPlaceholderInit.RANDOM,
+        constant_provider=provider,
+    )
+    assert _primitive_code(assembler, type_name) == "var_0 = 42"
+    generate.assert_called_once_with(raw, provider)
+
+
+@pytest.mark.parametrize(("type_name", "expected"), [("bytes", 'b""'), ("None", "None")])
+def test_random_placeholder_init_keeps_other_primitives_fixed(
+    type_name: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only int, float, str and bool placeholders are sampled."""
+    generate = MagicMock()
+    monkeypatch.setattr(
+        "pynguin.large_language_model.assembly.test_case_assembler.literalgen.generate_literal",
+        generate,
+    )
+    assembler = TestCaseAssembler(
+        MagicMock(), MagicMock(), MagicMock(), placeholder_init=config.LogosPlaceholderInit.RANDOM
+    )
+    assert _primitive_code(assembler, type_name) == f"var_0 = {expected}"
+    generate.assert_not_called()
+
+
+def test_random_placeholder_init_without_provider_produces_valid_literals() -> None:
+    """Without a constant provider, RANDOM values are purely random literals."""
+    assembler = TestCaseAssembler(
+        MagicMock(), MagicMock(), MagicMock(), placeholder_init=config.LogosPlaceholderInit.RANDOM
+    )
+    namespace: dict = {}
+    exec(_primitive_code(assembler, "int"), namespace)  # noqa: S102 -- generated int literal
+    assert isinstance(namespace["var_0"], int)
+
+
+def test_assembled_test_cases_are_marked_llm_derived(
+    assembler: TestCaseAssembler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every statement of an assembled seed is tagged as untracked LLM output."""
+    test_case = TestCase()
+    assembler._inject_primitive(test_case, "int")
+    assembler._inject_primitive(test_case, "str")
+    monkeypatch.setattr(assembler, "_qualified_target_name", lambda _target: "target")
+    monkeypatch.setattr(assembler, "_get_setup_parameters", lambda _target: {})
+    monkeypatch.setattr(assembler, "_get_signature_parameters", lambda _target: {})
+    monkeypatch.setattr(assembler, "_get_missing_cache_parameters", lambda *_args: [])
+    monkeypatch.setattr(assembler, "_generate_batch_templates", lambda *_args: {})
+    monkeypatch.setattr(assembler, "_build_cartesian_product", lambda *_args: [test_case])
+    cases = assembler.assemble_test_cases(MagicMock(), "source", "module.py")
+    assert cases == [test_case]
+    assert all(
+        statement.llm_lineage == UNTRACKED_LLM_LINEAGE for statement in test_case.statements()
+    )

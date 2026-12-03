@@ -20,10 +20,12 @@ from libcst.metadata import GlobalScope, MetadataWrapper, ScopeProvider
 from libcst.metadata.scope_provider import Assignment
 
 import pynguin.configuration as config
+from pynguin.analyses.constants import EmptyConstantProvider
 from pynguin.analyses.typesystem import Instance, NoneType, TupleType, is_primitive_type
 from pynguin.large_language_model.generation.type_knowledge_cache import TypeKnowledgeCache
 from pynguin.large_language_model.parsing.template_parser import STFTemplateParser
 from pynguin.large_language_model.parsing.template_validator import STFTemplateValidator
+from pynguin.testcase import literalgen
 from pynguin.testcase.testcase import Statement, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
@@ -36,6 +38,7 @@ from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 from pynguin.utils.statistics.stats import add_to_runtime_variable
 
 if TYPE_CHECKING:
+    from pynguin.analyses.constants import ConstantProvider
     from pynguin.analyses.module import TestCluster
     from pynguin.large_language_model.generation.template_generator import TemplateGenerator
     from pynguin.testcase.execution import AbstractTestCaseExecutor
@@ -54,6 +57,8 @@ _PRIMITIVE_DEFAULTS: dict[type, cst.BaseExpression] = {
 }
 _PRIMITIVE_NAMES = {raw.__name__.lower(): raw for raw in _PRIMITIVE_DEFAULTS}
 _PRIMITIVE_NAMES.update({"string": str, "boolean": bool, "none": type(None)})
+# The placeholder types whose value LogosPlaceholderInit.RANDOM samples.
+_RANDOM_PLACEHOLDER_TYPES = frozenset({int, float, str, bool})
 
 
 class _SetupNameRenamer(cst.CSTTransformer):
@@ -171,6 +176,8 @@ class TestCaseAssembler:
         test_cluster: TestCluster,
         template_manager: TemplateGenerator,
         executor: AbstractTestCaseExecutor,
+        placeholder_init: config.LogosPlaceholderInit = config.LogosPlaceholderInit.DEFAULT,
+        constant_provider: ConstantProvider | None = None,
     ) -> None:
         """Initializes the assembler.
 
@@ -178,7 +185,14 @@ class TestCaseAssembler:
             test_cluster: The test cluster representing the module under test.
             template_manager: The manager to fetch or generate LLM templates.
             executor: The test case executor for validation.
+            placeholder_init: How primitive placeholders are initialised.
+            constant_provider: The constant provider that RANDOM placeholder values
+                may be drawn from; without one, values are purely random.
         """
+        self.placeholder_init = placeholder_init
+        self.constant_provider: ConstantProvider = (
+            constant_provider if constant_provider is not None else EmptyConstantProvider()
+        )
         self.test_cluster = test_cluster
         self.template_manager = template_manager
         self.executor = executor
@@ -326,6 +340,9 @@ class TestCaseAssembler:
         _logger.info("Successfully created %d combination(s)!", len(final_test_cases))
 
         for i, tc in enumerate(final_test_cases):
+            # LOGOS seeds stem from LLM templates; the lineage tracker assigns them
+            # their lineage when they are injected.
+            tc.mark_llm_derived()
             _logger.info("\n---> FINISHED TEST CASE %d <---", i + 1)
             for stmt in tc.statements():
                 _logger.debug("    %s", stmt)
@@ -1010,6 +1027,11 @@ class TestCaseAssembler:
         if primitive is None:
             return None
         cst_node, raw_type = primitive
+        if (
+            self.placeholder_init is config.LogosPlaceholderInit.RANDOM
+            and raw_type in _RANDOM_PLACEHOLDER_TYPES
+        ):
+            cst_node = literalgen.generate_literal(raw_type, self.constant_provider)
 
         var_name = test_case.next_var_name()
         assign_node = cst.SimpleStatementLine(

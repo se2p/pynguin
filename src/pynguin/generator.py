@@ -496,6 +496,11 @@ def _verify_config() -> None:
                 "their selection uses species."
             )
         SpeciationOptions.from_configuration()
+    reinsertion = config.configuration.large_language_model.logos_reinsertion_probability
+    if not 0.0 <= reinsertion <= 1.0:
+        raise ConfigurationException(
+            f"logos_reinsertion_probability ({reinsertion}) must be in the range [0, 1]."
+        )
     _verify_llm_worker_config(migration_active=migration_active)
     _verify_async_isolation_config()
     _verify_async_producer_config()

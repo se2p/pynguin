@@ -1317,3 +1317,32 @@ def test_load_sut_fails_when_fallback_fails(shadowed_package, monkeypatch):
     with mock.patch.object(gen, "_import_sut", side_effect=ImportError("broken")) as import_mock:
         assert not gen._load_sut(MagicMock())
     assert import_mock.call_count == 2
+
+
+@pytest.mark.parametrize("probability", [-0.1, 1.5])
+def test_verify_config_rejects_reinsertion_probability_out_of_range(tmp_path, probability):
+    gen.set_configuration(
+        config.Configuration(
+            algorithm=config.Algorithm.LOGOS_DYNAMOSA,
+            test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+            module_name="dummy",
+            project_path=str(tmp_path),
+            large_language_model=config.LLMConfiguration(logos_reinsertion_probability=probability),
+        )
+    )
+    with pytest.raises(gen.ConfigurationException, match=r"logos_reinsertion_probability"):
+        gen._verify_config()
+
+
+@pytest.mark.parametrize("probability", [0.0, 1.0])
+def test_verify_config_accepts_reinsertion_probability_bounds(tmp_path, probability):
+    gen.set_configuration(
+        config.Configuration(
+            algorithm=config.Algorithm.LOGOS_DYNAMOSA,
+            test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+            module_name="dummy",
+            project_path=str(tmp_path),
+            large_language_model=config.LLMConfiguration(logos_reinsertion_probability=probability),
+        )
+    )
+    gen._verify_config()
