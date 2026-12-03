@@ -280,6 +280,17 @@ class ProblemCardType(str, enum.Enum):
     ENVIRONMENT_BARRIER = "ENVIRONMENT_BARRIER"
     """Calls of the callable fail with a file system or network error."""
 
+    REACHABILITY_BARRIER = "REACHABILITY_BARRIER"
+    """Tests build the setup the callable needs (its receiver or class-typed
+    arguments) but never reach a call of it."""
+
+    MOCK_DEPENDENCY = "MOCK_DEPENDENCY"
+    """A parameter needs an abstract class or protocol that no test could pass."""
+
+    STATE_DIVERSIFICATION = "STATE_DIVERSIFICATION"
+    """The tests that reach the callable use near-identical inputs and state, while
+    parts of it are still uncovered."""
+
 
 class CoverageMetric(str, enum.Enum):
     """The different available coverage metrics available for optimisation."""

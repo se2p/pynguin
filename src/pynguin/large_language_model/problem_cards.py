@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import inspect
+import itertools
+import sys
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -25,7 +28,9 @@ import libcst as cst
 
 from pynguin.analyses.typesystem import Instance, NoneType, UnionType
 from pynguin.configuration import ProblemCardType
+from pynguin.ga.algorithms.speciation import jaccard_distance
 from pynguin.ga.coveragegoals import BranchGoal
+from pynguin.utils.generic.genericaccessibleobject import GenericConstructor, GenericMethod
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
@@ -42,6 +47,16 @@ if TYPE_CHECKING:
 
 # How many characters of an exception message or statement a card quotes.
 _MAX_QUOTE = 80
+
+# How many characters of a test's setup a reachability card quotes.
+_MAX_SETUP_QUOTE = 4 * _MAX_QUOTE
+
+# Tests whose setup-and-call profiles are at most this Jaccard distance apart count
+# as near-identical for a state diversification card.
+_MAX_PROFILE_DISTANCE = 0.25
+
+# How many tests that reach a callable a state diversification card compares.
+_MAX_COMPARED_TESTS = 32
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,6 +152,50 @@ def _calls_of_target(
                 calls.append((test_case, result, position))
                 break
     return calls
+
+
+def _reaching_calls(
+    context: ProblemCardContext,
+) -> list[tuple[TestCase, ExecutionResult, int]]:
+    """The calls of the target that are reached, i.e., no earlier statement raised.
+
+    Args:
+        context: The context.
+
+    Returns:
+        ``(test case, result, position of the first call)`` per such execution.
+    """
+    return [
+        (test_case, result, position)
+        for test_case, result, position in _calls_of_target(context)
+        if min(result.exceptions, default=position) >= position
+    ]
+
+
+def _is_subclass(candidate: type, base: type) -> bool:
+    # issubclass raises TypeError for protocols that are not runtime-checkable.
+    if base in getattr(candidate, "__mro__", ()):
+        return True
+    try:
+        return issubclass(candidate, base)
+    except TypeError:
+        return False
+
+
+def _is_standard_library(raw: type, target: GenericCallableAccessibleObject) -> bool:
+    # Builtin and standard-library types have well-known concrete implementations,
+    # unless the subject under test is itself part of the standard library.
+    package = raw.__module__.split(".", 1)[0]
+    target_package = getattr(target.callable, "__module__", "").split(".", 1)[0]
+    return package in sys.stdlib_module_names and package != target_package
+
+
+def _target_name(target: GenericCallableAccessibleObject) -> str:
+    if isinstance(target, GenericConstructor) and target.owner is not None:
+        return target.owner.name
+    if isinstance(target, GenericMethod) and target.method_name:
+        return target.method_name
+    return getattr(target.callable, "__name__", str(target))
 
 
 def extract_unreached_callable(context: ProblemCardContext) -> list[ProblemCard]:
@@ -347,21 +406,26 @@ def _call_of(statement: Statement) -> cst.Call | None:
     return value if isinstance(value, cst.Call) else None
 
 
-def extract_type_never_attempted(context: ProblemCardContext) -> list[ProblemCard]:
-    """Cards for union-typed parameters with member types that no test passed.
-
-    Only parameters for which at least one argument type is known are considered.
+def _observed_argument_types(
+    context: ProblemCardContext,
+    calls: Iterable[tuple[TestCase, ExecutionResult, int]],
+    unknown: set[str] | None = None,
+) -> dict[str, set[type]]:
+    """The types of the arguments that the given calls of the target passed.
 
     Args:
         context: The context.
+        calls: ``(test case, result, position of the call)`` per call.
+        unknown: If given, receives the names of the parameters that got an
+            argument of unknown type, e.g. a mock or an object the LLM built.
 
     Returns:
-        One card per such parameter.
+        The observed argument types per parameter name; arguments of unknown type
+        are left out.
     """
-    parameters = context.target.inferred_signature.original_parameters
-    names = list(parameters)
+    names = list(context.target.inferred_signature.original_parameters)
     observed: dict[str, set[type]] = collections.defaultdict(set)
-    for test_case, _, position in _calls_of_target(context):
+    for test_case, _, position in calls:
         statements = test_case.statements()
         bound_types = {
             statement.bound_variable: statement.bound_type
@@ -377,10 +441,29 @@ def extract_type_never_attempted(context: ProblemCardContext) -> list[ProblemCar
             name = argument.keyword.value if argument.keyword is not None else None
             if name is None and index < len(names):
                 name = names[index]
+            if name is None:
+                continue
             argument_type = _argument_type(argument.value, bound_types)
-            if name is not None and argument_type is not None:
+            if argument_type is not None:
                 observed[name].add(argument_type)
+            elif unknown is not None:
+                unknown.add(name)
+    return observed
 
+
+def extract_type_never_attempted(context: ProblemCardContext) -> list[ProblemCard]:
+    """Cards for union-typed parameters with member types that no test passed.
+
+    Only parameters for which at least one argument type is known are considered.
+
+    Args:
+        context: The context.
+
+    Returns:
+        One card per such parameter.
+    """
+    parameters = context.target.inferred_signature.original_parameters
+    observed = _observed_argument_types(context, _calls_of_target(context))
     cards = []
     for name, parameter_type in parameters.items():
         if not isinstance(parameter_type, UnionType) or not observed.get(name):
@@ -438,6 +521,206 @@ def extract_environment_barrier(context: ProblemCardContext) -> list[ProblemCard
     ]
 
 
+def _setup_types(target: GenericCallableAccessibleObject) -> list[type]:
+    """The classes a test has to construct before it can call the target.
+
+    These are the receiver's class of an instance method and the classes of the
+    required parameters; builtin and standard-library types are left out, since
+    they need no setup worth reusing.
+
+    Args:
+        target: The callable.
+
+    Returns:
+        The classes, without duplicates.
+    """
+    needed: list[type] = []
+    if (
+        isinstance(target, GenericMethod)
+        and isinstance(target.owner.raw_type, type)
+        and not target.is_static()
+        and not target.is_classmethod()
+    ):
+        needed.append(target.owner.raw_type)
+    signature = target.inferred_signature.signature.parameters
+    for name, parameter_type in target.inferred_signature.original_parameters.items():
+        parameter = signature.get(name)
+        if parameter is None or parameter.default is not inspect.Parameter.empty:
+            continue
+        if parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
+            continue
+        raw = _raw_type(parameter_type)
+        if raw is not None and not _is_standard_library(raw, target) and raw not in needed:
+            needed.append(raw)
+    return needed
+
+
+def _setup_prefix(
+    test_case: TestCase, result: ExecutionResult, needed: Sequence[type]
+) -> list[Statement] | None:
+    """The shortest prefix of a test that constructs all needed classes without raising.
+
+    Args:
+        test_case: The test case.
+        result: Its last execution result.
+        needed: The classes to construct.
+
+    Returns:
+        The prefix, or ``None`` if the test does not construct all of them before
+        its first exception.
+    """
+    statements = test_case.statements()
+    missing = list(needed)
+    first_exception = min(result.exceptions, default=len(statements))
+    for position, statement in enumerate(statements[:first_exception]):
+        bound = statement.bound_type
+        if isinstance(bound, type):
+            missing = [raw for raw in missing if not _is_subclass(bound, raw)]
+        if not missing:
+            return statements[: position + 1]
+    return None
+
+
+def _normalized_code(statement: Statement) -> str:
+    return " ".join(cst.Module(body=[]).code_for_node(statement.node).split())
+
+
+def _code_of(statements: Iterable[Statement], limit: int) -> str:
+    code = "; ".join(_normalized_code(statement) for statement in statements)
+    return code if len(code) <= limit else code[: limit - 3] + "..."
+
+
+def extract_reachability_barrier(context: ProblemCardContext) -> list[ProblemCard]:
+    """A card if tests build the setup of the callable but never reach a call of it.
+
+    The setup is the receiver of an instance method and the class-typed required
+    arguments; callables that only take builtin values have no setup to reuse.
+
+    Args:
+        context: The context.
+
+    Returns:
+        At most one card, quoting the shortest such setup.
+    """
+    needed = _setup_types(context.target)
+    if not needed or _reaching_calls(context):
+        return []
+    best: list[Statement] | None = None
+    for test_case, result in context.executions:
+        prefix = _setup_prefix(test_case, result, needed)
+        if prefix is not None and (best is None or len(prefix) < len(best)):
+            best = prefix
+    if best is None:
+        return []
+    return [
+        ProblemCard(
+            ProblemCardType.REACHABILITY_BARRIER,
+            context.target,
+            None,
+            f"tests build its setup but never call it, e.g. `{_code_of(best, _MAX_SETUP_QUOTE)}`"
+            f" -- reuse this setup and append a call of `{_target_name(context.target)}`",
+        )
+    ]
+
+
+def _is_abstract(raw: type) -> bool:
+    return inspect.isabstract(raw) or bool(getattr(raw, "_is_protocol", False))
+
+
+def extract_mock_dependency(context: ProblemCardContext) -> list[ProblemCard]:
+    """Cards for parameters of an abstract or protocol type that no test passed.
+
+    Only calls that are reached count; a mock bound to the type counts as passed.
+    A parameter that got an argument of unknown type, such as a mock or a test-local
+    implementation the LLM wrote, may have got the type, so it gets no card.
+    Abstract standard-library types, such as ``Iterable``, are left out, since
+    builtin values implement them.
+
+    Args:
+        context: The context.
+
+    Returns:
+        One card per such parameter and type.
+    """
+    unknown: set[str] = set()
+    observed = _observed_argument_types(context, _reaching_calls(context), unknown)
+    cards = []
+    for name, parameter_type in context.target.inferred_signature.original_parameters.items():
+        if name in unknown:
+            continue
+        members = (
+            parameter_type.items if isinstance(parameter_type, UnionType) else (parameter_type,)
+        )
+        for member in members:
+            raw = _raw_type(member)
+            if (
+                raw is None
+                or not _is_abstract(raw)
+                or _is_standard_library(raw, context.target)
+                or any(_is_subclass(seen, raw) for seen in observed.get(name, ()))
+            ):
+                continue
+            cards.append(
+                ProblemCard(
+                    ProblemCardType.MOCK_DEPENDENCY,
+                    context.target,
+                    (name, raw.__module__, raw.__qualname__),
+                    f"parameter `{name}` needs a `{raw.__qualname__}`, an abstract class "
+                    "or protocol that no test could pass -- supply a minimal implementation "
+                    f"or a `unittest.mock` object for `{raw.__qualname__}`",
+                )
+            )
+    return cards
+
+
+def _has_uncovered_code(context: ProblemCardContext) -> bool:
+    return any(
+        _in_range(context, annotation.line_no)
+        and annotation.total.covered < annotation.total.existing
+        for annotation in context.line_annotations
+    )
+
+
+def extract_state_diversification(context: ProblemCardContext) -> list[ProblemCard]:
+    """A card if the tests that reach the callable are near-identical.
+
+    A test's profile is the set of its statements up to the call, as code; the card
+    applies if parts of the callable are uncovered and at least two tests reach it
+    with pairwise Jaccard distances of at most ``_MAX_PROFILE_DISTANCE``.
+
+    Args:
+        context: The context.
+
+    Returns:
+        At most one card.
+    """
+    if not _has_uncovered_code(context):
+        return []
+    calls = _reaching_calls(context)[:_MAX_COMPARED_TESTS]
+    if len(calls) < 2:
+        return []
+    profiles = [
+        frozenset(map(_normalized_code, test_case.statements()[: position + 1]))
+        for test_case, _, position in calls
+    ]
+    if any(
+        jaccard_distance(first, second) > _MAX_PROFILE_DISTANCE
+        for first, second in itertools.combinations(profiles, 2)
+    ):
+        return []
+    test_case, _, position = calls[0]
+    example = _statement_code(test_case.get_statement(position))
+    return [
+        ProblemCard(
+            ProblemCardType.STATE_DIVERSIFICATION,
+            context.target,
+            None,
+            f"the {len(calls)} tests that call it use near-identical inputs and state, "
+            f"e.g. `{example}` -- vary one input, receiver state or dependency shape",
+        )
+    ]
+
+
 # The built-in extractor of each card type.
 EXTRACTORS: dict[ProblemCardType, ProblemCardExtractor] = {
     ProblemCardType.UNREACHED_CALLABLE: extract_unreached_callable,
@@ -446,6 +729,9 @@ EXTRACTORS: dict[ProblemCardType, ProblemCardExtractor] = {
     ProblemCardType.CDG_BOTTLENECK: extract_cdg_bottleneck,
     ProblemCardType.TYPE_NEVER_ATTEMPTED: extract_type_never_attempted,
     ProblemCardType.ENVIRONMENT_BARRIER: extract_environment_barrier,
+    ProblemCardType.REACHABILITY_BARRIER: extract_reachability_barrier,
+    ProblemCardType.MOCK_DEPENDENCY: extract_mock_dependency,
+    ProblemCardType.STATE_DIVERSIFICATION: extract_state_diversification,
 }
 
 
