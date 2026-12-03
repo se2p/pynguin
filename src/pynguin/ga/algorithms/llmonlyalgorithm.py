@@ -94,8 +94,13 @@ def _drop_failing_raw_assertion(chromosome: tcc.TestCaseChromosome) -> bool:
     assert isinstance(assert_node, cst.Assert)
     test_case.remove_statement(index)
     for offset, call in enumerate(outermost_calls(assert_node.test)):
+        # The calls stem from the LLM response, like the assert they come from.
         test_case.insert_statement(
-            index + offset, tc.Statement(node=cst.SimpleStatementLine(body=[cst.Expr(call)]))
+            index + offset,
+            tc.Statement(
+                node=cst.SimpleStatementLine(body=[cst.Expr(call)]),
+                llm_lineage=statement.llm_lineage,
+            ),
         )
     chromosome.changed = True
     return True

@@ -308,6 +308,7 @@ def test_drop_failing_raw_assertion_keeps_its_calls():
         "def test_f():\n    x = 1\n    assert int(x) + abs(x) == 5\n    print(x)\n",
         {1: AssertionError()},
     )
+    chromosome.test_case.mark_llm_derived()
 
     assert llmonly_module._drop_failing_raw_assertion(chromosome)
 
@@ -316,6 +317,8 @@ def test_drop_failing_raw_assertion_keeps_its_calls():
     assert "int(x)" in code or "int(var_0)" in code
     assert chromosome.test_case.size() == 4
     assert chromosome.changed
+    # The calls kept from the assert still count as LLM-derived statements.
+    assert all(statement.llm_lineage is not None for statement in chromosome.test_case.statements())
 
 
 @pytest.mark.parametrize(
