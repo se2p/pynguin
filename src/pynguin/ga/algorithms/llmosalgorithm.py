@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     import pynguin.ga.chromosomefactory as cf
     import pynguin.ga.computations as ff
     import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.ga.stoppingcondition import StoppingCondition
     from pynguin.testcase.execution_result import ExecutionResult
     from pynguin.testcase.testcase import TestCase
 
@@ -126,6 +127,27 @@ def _describe_failures(failing: list[tcc.TestCaseChromosome]) -> str:
         "that already worked."
     )
     return "\n\n".join(parts)
+
+
+def enough_budget_for_llm(stopping_conditions: Iterable[StoppingCondition]) -> bool:
+    """Whether enough search time remains to fire a stall-triggered LLM query.
+
+    Args:
+        stopping_conditions: The stopping conditions of the search.
+
+    Returns:
+        ``True`` if the late-budget guard is disabled, no maximum search time is
+        configured, or the remaining time is at least
+        ``min_remaining_budget_for_llm`` seconds; ``False`` otherwise.
+    """
+    min_budget = config.configuration.large_language_model.min_remaining_budget_for_llm
+    if min_budget <= 0:
+        return True
+    for stopping_condition in stopping_conditions:
+        if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
+            remaining = stopping_condition.limit() - stopping_condition.current_value()
+            return remaining >= min_budget
+    return True
 
 
 class _StallTracker:
@@ -1104,14 +1126,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             configured, or the remaining time is at least
             ``min_remaining_budget_for_llm`` seconds; ``False`` otherwise.
         """
-        min_budget = config.configuration.large_language_model.min_remaining_budget_for_llm
-        if min_budget <= 0:
-            return True
-        for stopping_condition in getattr(self, "_stopping_conditions", ()):
-            if isinstance(stopping_condition, MaxSearchTimeStoppingCondition):
-                remaining = stopping_condition.limit() - stopping_condition.current_value()
-                return remaining >= min_budget
-        return True
+        return enough_budget_for_llm(getattr(self, "_stopping_conditions", ()))
 
     def _select_uncovered_targets(
         self,

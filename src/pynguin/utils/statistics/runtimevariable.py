@@ -638,5 +638,14 @@ class RuntimeVariable(str, enum.Enum):
     LogosIntegrationFailures = "LogosIntegrationFailures"
     LogosIntegrationTargetExceptions = "LogosIntegrationTargetExceptions"
 
+    # Number of coverage plateaus on which LOGOS generated seeds for uncovered callables
+    LogosPlateauInterventions = "LogosPlateauInterventions"
+
+    # Number of seeds LOGOS injected on coverage plateaus
+    LogosPlateauSeeds = "LogosPlateauSeeds"
+
+    # Number of cached LOGOS seeds re-inserted, mutated, during breeding
+    LogosReinsertedSeeds = "LogosReinsertedSeeds"
+
     def __repr__(self):
         return f"{self.name}"

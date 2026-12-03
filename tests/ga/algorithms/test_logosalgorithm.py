@@ -14,6 +14,7 @@ import pytest
 
 import pynguin.configuration as config
 import pynguin.ga.algorithms.dynamosaalgorithm as dyna
+import pynguin.ga.algorithms.logosalgorithm as logos
 import pynguin.ga.computations as ff
 import pynguin.ga.coveragegoals as bg
 from pynguin.analyses.module import generate_test_cluster
@@ -22,10 +23,11 @@ from pynguin.ga.algorithms.logosalgorithm import LogosDynaMOSAAlgorithm
 from pynguin.ga.testcasechromosome import TestCaseChromosome
 from pynguin.instrumentation.machinery import install_import_hook
 from pynguin.testcase.execution import TestCaseExecutor
-from pynguin.testcase.testcase import Statement, TestCase
+from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, Statement, TestCase
 from pynguin.testcase.testfactory import TestFactory
 from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 from pynguin.utils.orderedset import OrderedSet
+from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -157,12 +159,14 @@ def test_initial_population_stages_use_previous_results() -> None:
     with (
         patch.object(algorithm, "_generate_logos_seeds") as generate,
         patch.object(algorithm, "_enforce_llm_ratio") as enforce,
+        patch.object(algorithm, "_inject_lineages") as inject,
         patch.object(algorithm, "_fill_with_random_chromosomes") as fill,
         patch.object(algorithm, "_precalculate_initial_fitness") as warmup,
     ):
         result = algorithm._get_random_population()
     generate.assert_called_once_with()
     enforce.assert_called_once_with(generate.return_value)
+    inject.assert_called_once_with(enforce.return_value)
     fill.assert_called_once_with(enforce.return_value)
     warmup.assert_called_once_with(fill.return_value)
     assert result is fill.return_value
@@ -330,3 +334,347 @@ def test_logos_seed_unlocks_goals_and_survives_real_local_search(
         assert solution.get_last_execution_result() is not None
         assert solution.get_is_covered(goal)
     assert algorithm._archive.solutions
+
+
+def _tagged_seed() -> TestCaseChromosome:
+    """Create a seed whose statements are tagged as untracked LLM output."""
+    seed = _seed()
+    seed.test_case.mark_llm_derived()
+    return seed
+
+
+def test_plateau_mode_starts_from_random_population() -> None:
+    """PLATEAU seeding neither queries the LLM nor injects lineages for generation 0."""
+    config.configuration.large_language_model.logos_seeding_mode = config.LogosSeedingMode.PLATEAU
+    algorithm = LogosDynaMOSAAlgorithm()
+    with (
+        patch.object(algorithm, "_generate_logos_seeds") as generate,
+        patch.object(algorithm, "_fill_with_random_chromosomes") as fill,
+        patch.object(algorithm, "_precalculate_initial_fitness"),
+    ):
+        result = algorithm._get_random_population()
+    generate.assert_not_called()
+    fill.assert_called_once_with([])
+    assert result is fill.return_value
+    assert algorithm._lineage.statistics([])[RuntimeVariable.LLMInjectedTests] == 0
+
+
+@pytest.mark.parametrize("mode", [config.LogosSeedingMode.INITIAL, config.LogosSeedingMode.BOTH])
+def test_initial_seeds_start_lineages(mode: config.LogosSeedingMode) -> None:
+    """Every initial seed, ratio clones included, starts a lineage and tags its statements."""
+    config.configuration.large_language_model.logos_seeding_mode = mode
+    config.configuration.search_algorithm.population = 4
+    config.configuration.large_language_model.llm_test_case_percentage = 0.5
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm.test_factory = MagicMock()
+    algorithm.test_factory.mutate_value.return_value = True
+    seed = _tagged_seed()
+    with (
+        patch.object(algorithm, "_generate_logos_seeds", return_value=[seed]),
+        patch.object(algorithm, "_fill_with_random_chromosomes", side_effect=lambda pop: pop),
+        patch.object(algorithm, "_precalculate_initial_fitness"),
+    ):
+        population = algorithm._get_random_population()
+    assert len(population) == 2
+    assert {chromosome.lineage for chromosome in population} == {0, 1}
+    for chromosome in population:
+        assert all(
+            statement.llm_lineage == chromosome.lineage
+            for statement in chromosome.test_case.statements()
+        )
+    assert algorithm._lineage.statistics([])[RuntimeVariable.LLMInjectedTests] == 2
+
+
+def test_wrapped_seeds_are_cached_untagged() -> None:
+    """The re-insertion pool holds independent copies that still lack a lineage."""
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm.test_factory = MagicMock()
+    population: list[TestCaseChromosome] = []
+    algorithm._wrap_test_cases([_tagged_seed().test_case], population)
+    algorithm._inject_lineages(population)
+    assert len(algorithm._seed_pool) == 1
+    cached = algorithm._seed_pool[0]
+    assert cached.test_case is not population[0].test_case
+    assert cached.lineage is None
+    assert all(
+        statement.llm_lineage == UNTRACKED_LLM_LINEAGE
+        for statement in cached.test_case.statements()
+    )
+
+
+def test_reinserted_seed_is_a_mutated_new_lineage() -> None:
+    """A re-inserted seed is a changed clone with its own lineage and is counted."""
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm.test_factory = MagicMock()
+    algorithm.test_factory.mutate_value.return_value = True
+    cached = _tagged_seed()
+    cached.changed = False
+    algorithm._seed_pool.append(cached)
+    with patch("pynguin.ga.algorithms.logosalgorithm.stat.add_to_runtime_variable") as add:
+        first = algorithm._reinsert_seed()
+        second = algorithm._reinsert_seed()
+    assert first is not cached
+    assert first.test_case is not cached.test_case
+    assert first.changed
+    assert (first.lineage, second.lineage) == (0, 1)
+    assert all(statement.llm_lineage == 0 for statement in first.test_case.statements())
+    assert all(
+        statement.llm_lineage == UNTRACKED_LLM_LINEAGE
+        for statement in cached.test_case.statements()
+    )
+    assert algorithm.test_factory.mutate_value.call_count >= 2
+    add.assert_called_with(RuntimeVariable.LogosReinsertedSeeds, 1)
+
+
+@pytest.mark.parametrize(
+    ("probability", "pool", "wrapped"),
+    [(0.0, True, False), (0.5, False, False), (0.5, True, True), (1.0, True, True)],
+)
+def test_breeding_wraps_factory_only_when_reinsertion_is_possible(
+    probability: float, *, pool: bool, wrapped: bool
+) -> None:
+    """Breeding keeps the plain factory unless seeds can be re-inserted."""
+    config.configuration.large_language_model.logos_reinsertion_probability = probability
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm.chromosome_factory = MagicMock()
+    if pool:
+        algorithm._seed_pool.append(_tagged_seed())
+    with patch.object(dyna.DynaMOSAAlgorithm, "_breed_next_generation") as breed:
+        result = algorithm._breed_next_generation()
+    assert result is breed.return_value
+    (factory,) = breed.call_args.args
+    if wrapped:
+        assert isinstance(factory, logos._ReinsertionChromosomeFactory)
+        assert factory._delegate is algorithm.chromosome_factory
+        assert factory._probability == probability
+    else:
+        assert factory is None
+
+
+@pytest.mark.parametrize(("draw", "reinserted"), [(0.2, True), (0.7, False)])
+def test_reinsertion_factory_replaces_fresh_tests_with_probability(
+    draw: float, *, reinserted: bool
+) -> None:
+    """A fresh random test is replaced by a cached seed with the configured probability."""
+    delegate, algorithm = MagicMock(), MagicMock()
+    factory = logos._ReinsertionChromosomeFactory(delegate, algorithm, 0.5)
+    with patch("pynguin.ga.algorithms.logosalgorithm.randomness.next_float", return_value=draw):
+        result = factory.get_chromosome()
+    if reinserted:
+        assert result is algorithm._reinsert_seed.return_value
+        delegate.get_chromosome.assert_not_called()
+    else:
+        assert result is delegate.get_chromosome.return_value
+        algorithm._reinsert_seed.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "plateau"),
+    [
+        (config.LogosSeedingMode.INITIAL, False),
+        (config.LogosSeedingMode.PLATEAU, True),
+        (config.LogosSeedingMode.BOTH, True),
+    ],
+)
+def test_evolve_observes_lineages_and_checks_plateau(
+    mode: config.LogosSeedingMode, *, plateau: bool
+) -> None:
+    """Every generation records admission; plateau seeding runs only when configured."""
+    config.configuration.large_language_model.logos_seeding_mode = mode
+    algorithm = LogosDynaMOSAAlgorithm()
+    with (
+        patch.object(dyna.DynaMOSAAlgorithm, "evolve") as evolve,
+        patch.object(algorithm._lineage, "observe") as observe,
+        patch.object(algorithm, "_seed_on_plateau") as seed_on_plateau,
+    ):
+        algorithm.evolve()
+    evolve.assert_called_once_with()
+    observe.assert_called_once_with(algorithm._population)
+    assert algorithm._logos_generation == 1
+    assert seed_on_plateau.called is plateau
+
+
+def _plateau_algorithm(*, stalled: bool = True) -> LogosDynaMOSAAlgorithm:
+    """An algorithm whose stall tracker reports the given plateau state."""
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm._archive = MagicMock()
+    algorithm._archive.covered_goals = OrderedSet()
+    algorithm._goals_manager = MagicMock()
+    algorithm._stall_tracker = MagicMock()
+    algorithm._stall_tracker.check_stall.return_value = stalled
+    return algorithm
+
+
+def test_first_plateau_check_only_starts_tracking() -> None:
+    """The stall tracker starts with the coverage after the first generation."""
+    algorithm = _plateau_algorithm()
+    algorithm._stall_tracker = None
+    with patch.object(algorithm, "_generate_logos_seeds") as generate:
+        algorithm._seed_on_plateau()
+    assert algorithm._stall_tracker is not None
+    generate.assert_not_called()
+
+
+def test_plateau_seeds_uncovered_callables() -> None:
+    """On a plateau, seeds for the uncovered callables join the population as lineages."""
+    config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    algorithm = _plateau_algorithm()
+    target = MagicMock(spec=GenericCallableAccessibleObject)
+    seed = _tagged_seed()
+    with (
+        patch.object(algorithm, "_uncovered_callables", return_value=[target]),
+        patch.object(algorithm, "_generate_logos_seeds", return_value=[seed]) as generate,
+        patch("pynguin.ga.algorithms.logosalgorithm.stat.add_to_runtime_variable") as add,
+    ):
+        algorithm._seed_on_plateau()
+    generate.assert_called_once_with([target])
+    assert algorithm._population == [seed]
+    assert seed.lineage == 0
+    algorithm._goals_manager.update.assert_called_once_with(algorithm._population)
+    algorithm._stall_tracker.reset.assert_called_once_with()
+    algorithm._stall_tracker.back_off.assert_not_called()
+    assert algorithm._plateau_interventions == 1
+    add.assert_any_call(RuntimeVariable.LogosPlateauInterventions, 1)
+    add.assert_any_call(RuntimeVariable.LogosPlateauSeeds, 1)
+
+
+def test_plateau_without_seeds_backs_off() -> None:
+    """An intervention that yields no seed lengthens the next plateau."""
+    config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    algorithm = _plateau_algorithm()
+    with (
+        patch.object(algorithm, "_uncovered_callables", return_value=[MagicMock()]),
+        patch.object(algorithm, "_generate_logos_seeds", return_value=[]),
+    ):
+        algorithm._seed_on_plateau()
+    assert algorithm._population == []
+    algorithm._goals_manager.update.assert_not_called()
+    algorithm._stall_tracker.back_off.assert_called_once_with()
+    algorithm._stall_tracker.reset.assert_called_once_with()
+
+
+def test_plateau_without_uncovered_callables_only_resets() -> None:
+    """Nothing is generated when no callable has an uncovered goal."""
+    config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    algorithm = _plateau_algorithm()
+    with (
+        patch.object(algorithm, "_uncovered_callables", return_value=[]),
+        patch.object(algorithm, "_generate_logos_seeds") as generate,
+    ):
+        algorithm._seed_on_plateau()
+    generate.assert_not_called()
+    algorithm._stall_tracker.reset.assert_called_once_with()
+    assert algorithm._plateau_interventions == 0
+
+
+@pytest.mark.parametrize(
+    ("stalled", "max_interventions", "enough_budget"),
+    [(False, -1, True), (True, 0, True), (True, 2, False)],
+)
+def test_plateau_seeding_respects_stall_cap_and_budget(
+    *, stalled: bool, max_interventions: int, enough_budget: bool
+) -> None:
+    """No LLM call without a plateau, beyond the intervention cap, or late in the budget."""
+    config.configuration.large_language_model.max_llm_interventions = max_interventions
+    algorithm = _plateau_algorithm(stalled=stalled)
+    with (
+        patch(
+            "pynguin.ga.algorithms.logosalgorithm.enough_budget_for_llm",
+            return_value=enough_budget,
+        ),
+        patch.object(algorithm, "_uncovered_callables", return_value=[MagicMock()]),
+        patch.object(algorithm, "_generate_logos_seeds") as generate,
+    ):
+        algorithm._seed_on_plateau()
+    generate.assert_not_called()
+    assert algorithm._plateau_interventions == 0
+
+
+def test_plateau_intervention_cap_counts_interventions() -> None:
+    """The cap stops plateau seeding after the configured number of interventions."""
+    config.configuration.large_language_model.max_llm_interventions = 1
+    config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    algorithm = _plateau_algorithm()
+    with (
+        patch.object(algorithm, "_uncovered_callables", return_value=[MagicMock()]),
+        patch.object(algorithm, "_generate_logos_seeds", return_value=[]) as generate,
+    ):
+        algorithm._seed_on_plateau()
+        algorithm._seed_on_plateau()
+    generate.assert_called_once()
+
+
+def test_assembler_is_created_once_with_placeholder_settings() -> None:
+    """All seeding rounds share one assembler and thereby one type knowledge cache."""
+    config.configuration.large_language_model.logos_placeholder_init = (
+        config.LogosPlaceholderInit.RANDOM
+    )
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm.executor = MagicMock()
+    algorithm.test_cluster = MagicMock()
+    algorithm.test_factory = MagicMock()
+    module = "pynguin.ga.algorithms.logosalgorithm"
+    with (
+        patch(f"{module}.TemplateGenerator") as generator,
+        patch(f"{module}.TestCaseAssembler") as assembler,
+    ):
+        first = algorithm._get_assembler()
+        second = algorithm._get_assembler()
+    assert first is second is assembler.return_value
+    generator.assert_called_once()
+    assembler.assert_called_once_with(
+        test_cluster=algorithm.test_cluster,
+        template_manager=generator.return_value,
+        executor=algorithm.executor,
+        placeholder_init=config.LogosPlaceholderInit.RANDOM,
+        constant_provider=algorithm.test_factory.constant_provider,
+    )
+
+
+def test_seed_generation_for_given_targets_only() -> None:
+    """Plateau seeding asks only for the given callables."""
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm.test_cluster = MagicMock()
+    algorithm.test_factory = MagicMock()
+    other, target = (MagicMock(spec=GenericCallableAccessibleObject) for _ in range(2))
+    target.callable.__name__ = "consume"
+    algorithm.test_cluster.accessible_objects_under_test = [other, target]
+    config.configuration.project_path = "/project"
+    config.configuration.module_name = "subject"
+    assembler = MagicMock()
+    assembler.assemble_test_cases.return_value = [_tagged_seed().test_case]
+    with (
+        patch.object(algorithm, "_get_assembler", return_value=assembler),
+        patch("pynguin.ga.algorithms.logosalgorithm.get_module_source_code", return_value=""),
+    ):
+        seeds = algorithm._generate_logos_seeds([target])
+    assembler.assemble_test_cases.assert_called_once_with(
+        target_callable=target, module_code="", module_path="/project/subject.py"
+    )
+    assert len(seeds) == 1
+    assert len(algorithm._seed_pool) == 1
+
+
+def test_search_end_reports_lineage_and_derived_statement_statistics() -> None:
+    """LOGOS reports the LLM lineage and statement-share variables like LLMOSA."""
+    algorithm = LogosDynaMOSAAlgorithm()
+    algorithm._archive = MagicMock()
+    seed = _tagged_seed()
+    algorithm._inject_lineages([seed])
+    algorithm._population = [seed]
+    algorithm._archive.solutions = [seed]
+    tracked: dict[RuntimeVariable, float] = {}
+    with (
+        patch(
+            "pynguin.ga.algorithms.logosalgorithm.stat.track_output_variable",
+            side_effect=tracked.__setitem__,
+        ),
+        patch.object(dyna.DynaMOSAAlgorithm, "after_search_finish") as finish,
+    ):
+        algorithm.after_search_finish()
+    finish.assert_called_once_with()
+    assert tracked[RuntimeVariable.LLMInjectedTests] == 1
+    assert tracked[RuntimeVariable.LLMInjectedSurvived] == 1
+    assert tracked[RuntimeVariable.LLMDerivedStatements] == 1
+    assert tracked[RuntimeVariable.LLMDerivedStatementShare] == 1.0
+    assert tracked[RuntimeVariable.LLMDerivedSuiteStatementShare] == 1.0

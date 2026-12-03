@@ -115,6 +115,9 @@ temperature = 0.0
 sampling_seed = false
 cache_dir = "~/.cache/pynguin/llm"
 logos_n_templates = 3
+logos_placeholder_init = "DEFAULT"
+logos_seeding_mode = "INITIAL"
+logos_reinsertion_probability = 0.0
 max_concurrency = 5
 llm_mode = "sync"
 async_producer = false
@@ -383,7 +386,10 @@ def expected_txt(tmp_path):
  "context_representation=<ContextRepresentation.SOURCE: 'SOURCE'>, "
  'max_retries=8, request_timeout=30.0, max_request_time=300.0, '
  'enable_thinking=False, temperature=0.0, sampling_seed=False, '
- "cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, max_concurrency=5, "
+ "cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, "
+ "logos_placeholder_init=<LogosPlaceholderInit.DEFAULT: 'DEFAULT'>, "
+ "logos_seeding_mode=<LogosSeedingMode.INITIAL: 'INITIAL'>, "
+ 'logos_reinsertion_probability=0.0, max_concurrency=5, '
  "llm_mode=<LLMMode.SYNC: 'sync'>, async_producer=False, "
  "async_producer_delay=0.0, trace_dir='', repair_attempts=0, "
  'enrich_constant_pool=False, llm_constants_per_type=20, '
@@ -579,6 +585,12 @@ SYNC
 0.5
 --large_language_model.logos_n_templates
 3
+--large_language_model.logos_placeholder_init
+DEFAULT
+--large_language_model.logos_reinsertion_probability
+0.0
+--large_language_model.logos_seeding_mode
+INITIAL
 --large_language_model.max_concurrency
 5
 --large_language_model.max_context_chars

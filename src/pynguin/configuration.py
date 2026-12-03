@@ -166,6 +166,31 @@ class LLMMode(str, enum.Enum):
     """Asynchronous execution: non-blocking queries dispatched in the background."""
 
 
+class LogosPlaceholderInit(str, enum.Enum):
+    """How LOGOS initialises primitive placeholder parameters of its templates."""
+
+    DEFAULT = "DEFAULT"
+    """Fixed baseline values: ``0``, ``0.0``, ``""`` and ``True``."""
+
+    RANDOM = "RANDOM"
+    """Values sampled by Pynguin's random generator and constant pool."""
+
+
+class LogosSeedingMode(str, enum.Enum):
+    """When LOGOS generates its LLM seeds."""
+
+    INITIAL = "INITIAL"
+    """Seed the initial population only."""
+
+    PLATEAU = "PLATEAU"
+    """Start from a random population and seed the callables that are still
+    uncovered whenever the coverage reaches a plateau."""
+
+    BOTH = "BOTH"
+    """Seed the initial population and, on a coverage plateau, the callables that
+    are still uncovered."""
+
+
 class MinimizationDirection(str, enum.Enum):
     """Directions for test case minimization.
 
@@ -1361,6 +1386,23 @@ class LLMConfiguration:
     logos_n_templates: int = 3
     """The number of diverse STF templates the LLM should generate per unknown
     parameter when using the LOGOS_DYNAMOSA algorithm."""
+
+    logos_placeholder_init: LogosPlaceholderInit = LogosPlaceholderInit.DEFAULT
+    """LOGOS_DYNAMOSA only. How primitive (int, float, str, bool) parameters of a
+    target call are initialised: with fixed baseline values or with values sampled by
+    Pynguin's random generator and constant pool."""
+
+    logos_seeding_mode: LogosSeedingMode = LogosSeedingMode.INITIAL
+    """LOGOS_DYNAMOSA only. Whether LOGOS seeds the initial population, triggers seeding
+    for the still uncovered callables on a coverage plateau, or both.  Plateau
+    detection uses ``stall_detection_window_seconds`` and ``max_plateau_len``; the
+    number of plateau interventions is capped by ``max_llm_interventions`` and an
+    intervention needs ``min_remaining_budget_for_llm`` seconds of search time left."""
+
+    logos_reinsertion_probability: float = 0.0
+    """LOGOS_DYNAMOSA only. Probability in [0, 1] that a fresh random test inserted
+    during breeding is replaced by a clone of a cached LOGOS seed with mutated primitive
+    values.  Re-insertion needs no LLM call."""
 
     max_concurrency: int = 5
     """The maximum number of concurrent LLM requests when using async mode."""
