@@ -37,7 +37,7 @@ The LLM integration provides AI-assisted test generation capabilities:
 
 - **Module context** (`context.py`): What search-time prompts show of the module under test
   - `large_language_model.context_representation`: `SOURCE` (default), `SIGNATURES`
-    (signatures and first docstring lines) or `STUB` (a `.pyi` next to the module, a typeshed
+    (signatures, value-free class attributes and first docstring lines) or `STUB` (a `.pyi` next to the module, a typeshed
     stub, or one generated from the source). Falls back to runtime signatures if the source
     cannot be read.
   - Used by seeding, uncovered-targets/stall/producer and pool-enrichment prompts through

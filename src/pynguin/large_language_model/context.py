@@ -103,32 +103,60 @@ def _ellipsis() -> ast.stmt:
     return ast.Expr(ast.Constant(Ellipsis))
 
 
-def _value_free(node: ast.stmt, *, stub: bool) -> ast.stmt | None:
+def _child_blocks(node: ast.AST) -> Iterator[list[ast.stmt]]:
+    """Yields the statement blocks nested in a compound statement.
+
+    Args:
+        node: A compound statement (``if``, ``try``, ``with``, ``match``, a loop), or
+            an exception handler or match case of one.
+
+    Yields:
+        The statement lists of its blocks, including those of its exception
+        handlers and match cases.
+    """
+    for field in ("body", "orelse", "finalbody"):
+        children = getattr(node, field, None)
+        if isinstance(children, list):
+            yield children
+    for field in ("handlers", "cases"):
+        for clause in getattr(node, field, None) or ():
+            yield from _child_blocks(clause)
+
+
+def _value_free(node: ast.stmt, *, plain: bool) -> ast.stmt | None:
     """Turns a (class or module level) assignment into a declaration without value.
 
     Args:
         node: The statement.
-        stub: Whether to also keep assignments without annotation.
+        plain: Whether to also keep assignments without annotation.
 
     Returns:
         ``name: annotation`` for an annotated assignment, ``name = ...`` for an
-        assignment to plain names in a stub, None for any other statement.
+        assignment to plain names if ``plain`` is set, None for any other statement.
     """
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
         return ast.AnnAssign(target=node.target, annotation=node.annotation, simple=1)
-    if stub and isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in node.targets):
+    if (
+        plain
+        and isinstance(node, ast.Assign)
+        and all(isinstance(t, ast.Name) for t in node.targets)
+    ):
         return ast.Assign(targets=node.targets, value=ast.Constant(Ellipsis), lineno=0)
     return None
 
 
-def _skeleton(nodes: list[ast.stmt], *, stub: bool) -> list[ast.stmt]:
+def _skeleton(nodes: list[ast.stmt], *, stub: bool, in_class: bool = False) -> list[ast.stmt]:
     """Keeps the signatures of the classes and functions among some statements.
+
+    Declarations nested in compound statements (e.g. a function defined in an
+    ``if`` or ``try`` block) are kept in place of the compound statement.
 
     Args:
         nodes: The statements of a module or class body.
         stub: Whether to build a stub (imports and value-free declarations, no
-            docstrings) instead of signatures (annotated declarations and first
-            docstring lines).
+            docstrings) instead of signatures (annotated declarations, value-free
+            class attributes such as enum members, and first docstring lines).
+        in_class: Whether the statements belong to a class body.
 
     Returns:
         The kept statements.
@@ -141,13 +169,16 @@ def _skeleton(nodes: list[ast.stmt], *, stub: bool) -> list[ast.stmt]:
             kept.append(node)
         elif isinstance(node, ast.ClassDef):
             docstring = [] if stub else _docstring_statement(node)
-            body = _skeleton(node.body, stub=stub)
+            body = _skeleton(node.body, stub=stub, in_class=True)
             node.body = [*docstring, *body] or [_ellipsis()]
             kept.append(node)
         elif stub and isinstance(node, ast.Import | ast.ImportFrom):
             kept.append(node)
-        elif (declaration := _value_free(node, stub=stub)) is not None:
+        elif (declaration := _value_free(node, plain=stub or in_class)) is not None:
             kept.append(declaration)
+        else:
+            for block in _child_blocks(node):
+                kept.extend(_skeleton(block, stub=stub, in_class=in_class))
     return kept
 
 
@@ -280,10 +311,8 @@ def _outermost_functions(
         elif isinstance(node, ast.ClassDef):
             yield from _outermost_functions(node.body, f"{prefix}{node.name}.")
         else:
-            for field in ("body", "orelse", "finalbody", "handlers"):
-                children = getattr(node, field, None)
-                if isinstance(children, list):
-                    yield from _outermost_functions(children, prefix)
+            for block in _child_blocks(node):
+                yield from _outermost_functions(block, prefix)
 
 
 def collapse_bodies(source: str, collapse: Callable[[str], bool]) -> str:

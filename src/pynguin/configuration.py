@@ -252,8 +252,9 @@ class ContextRepresentation(str, enum.Enum):
     """The module's full source code (default)."""
 
     SIGNATURES = "SIGNATURES"
-    """Module, class and function signatures with type hints and the first line of
-    their docstrings, without function bodies."""
+    """Module, class and function signatures with type hints, class attributes (e.g.
+    enum members) without values, and the first line of docstrings, without function
+    bodies."""
 
     STUB = "STUB"
     """A ``.pyi``-style stub: a stub file next to the module or from typeshed when

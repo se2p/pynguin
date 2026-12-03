@@ -78,6 +78,60 @@ def test_signatures_view(shapes_source):
     assert set(_function_bodies(view).values()) == {"..."}
 
 
+_NESTED_DECLARATIONS = """\
+import enum
+import sys
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+if sys.version_info >= (3, 11):
+    def fast(x: int) -> int:
+        return x
+else:
+    def slow(x: int) -> int:
+        return x
+
+try:
+    from json import loads
+except ImportError:
+    class Fallback:
+        def parse(self, text: str) -> object:
+            return text
+finally:
+    DONE = True
+"""
+
+
+@pytest.mark.parametrize("view", [signatures_view, generated_stub])
+def test_skeleton_keeps_nested_declarations_and_class_attributes(view):
+    skeleton = view(_NESTED_DECLARATIONS)
+
+    assert "    RED = ...\n    GREEN = ...\n" in skeleton
+    assert "def fast(x: int) -> int:" in skeleton
+    assert "def slow(x: int) -> int:" in skeleton
+    assert "class Fallback:" in skeleton
+    assert "def parse(self, text: str) -> object:" in skeleton
+    assert "return" not in skeleton
+    assert "sys.version_info" not in skeleton
+    ast.parse(skeleton)
+
+
+def test_signatures_view_leaves_out_module_values_and_imports():
+    view = signatures_view(_NESTED_DECLARATIONS)
+
+    assert "DONE" not in view
+    assert "import" not in view
+
+
+def test_generated_stub_keeps_nested_imports_and_values():
+    stub = generated_stub(_NESTED_DECLARATIONS)
+
+    assert "from json import loads\n" in stub
+    assert "DONE = ...\n" in stub
+
+
 def test_generated_stub(shapes_source):
     stub = generated_stub(shapes_source)
 
