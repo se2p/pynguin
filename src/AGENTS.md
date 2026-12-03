@@ -231,6 +231,6 @@ Contains the complete source code implementation of Pynguin, an automated unit t
 
 5. **Test Execution:** Tests execute in isolated environments with filesystem isolation (`utils/fs_isolation.py`) and import machinery control.
 
-6. **LLM Integration:** Optional feature, requires API keys. Algorithm.LLM bypasses normal test generation and queries LLM directly.
+6. **LLM Integration:** Optional feature, requires API keys. Algorithm.LLM is the LLM-only baseline (`ga/algorithms/llmonlyalgorithm.py`): no search, but its tests are repaired, executed and measured like the others.
 
 7. **Master-Worker:** For parallel execution across multiple processes/machines. See `master_worker/` for client/server implementation.

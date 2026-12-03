@@ -75,7 +75,6 @@ from pynguin.ga.algorithms.speciation import SpeciationOptions
 from pynguin.instrumentation.machinery import InstrumentationFinder, install_import_hook
 from pynguin.instrumentation.tracer import SubjectProperties
 from pynguin.islands.population_allocation import minimum_island_population_size
-from pynguin.large_language_model.client import OpenAIClient, extract_python_code
 from pynguin.testcase import export
 from pynguin.testcase.execution import (
     RemoteAssertionExecutionObserver,
@@ -152,8 +151,6 @@ def run_pynguin() -> ReturnCode:
     check_configured_module_allowed(config.configuration)
     try:
         _LOGGER.info("Start Pynguin Test Generation…")
-        if config.configuration.algorithm == config.Algorithm.LLM:
-            return _run_llm()
         return _run()
     finally:
         _LOGGER.info("Stop Pynguin Test Generation…")
@@ -1325,32 +1322,50 @@ def _track_pre_refinement_metrics(
     stat.track_output_variable(RuntimeVariable.Coverage, post_ass_coverage)
 
 
-def finalize_generation_result(  # noqa: C901, PLR0917
+def _remove_non_holding_llm_assertions(
+    executor: TestCaseExecutor, generation_result: tsc.TestSuiteChromosome
+) -> None:
+    """Removes the LLM-authored assertions that do not hold on the module under test.
+
+    Args:
+        executor: Executor used to run test cases.
+        generation_result: The test suite whose assertions are checked.
+    """
+    _LOGGER.info("Removing LLM assertions that do not hold")
+    before = _count_assertions(generation_result)
+    generation_result.accept(
+        ag.NonHoldingAssertionRemover(
+            executor, filtering_executor=ag.create_filtering_executor(executor)
+        )
+    )
+    after = _count_assertions(generation_result)
+    _LOGGER.info("Removed %d of %d LLM assertions", before - after, before)
+    stat.track_output_variable(RuntimeVariable.Assertions, after)
+
+
+def _count_assertions(generation_result: tsc.TestSuiteChromosome) -> int:
+    return sum(
+        len(chromosome.test_case.get_assertions())
+        for chromosome in generation_result.test_case_chromosomes
+    )
+
+
+def _generate_and_minimize(
     algorithm: GenerationAlgorithm,
     executor: TestCaseExecutor,
     test_cluster: ModuleTestCluster,
     constant_provider: ConstantProvider,
     generation_result: tsc.TestSuiteChromosome,
-    coverage_metrics: list[config.CoverageMetric],
-) -> ReturnCode:
-    """Finalize a generated test suite and write the resulting artifacts.
-
-    This includes assertion generation, minimization, final metric tracking,
-    export, LLM refinement, and coverage-report generation.
+) -> None:
+    """Generates the assertions of a test suite, then minimises its assertions and tests.
 
     Args:
         algorithm: Generation algorithm used for coverage-related setup.
         executor: Executor used to run test cases.
         test_cluster: Test cluster for the current run.
         constant_provider: Provider for generated constants.
-        generation_result: Generated or aggregated test suite to finalize.
-        coverage_metrics: Coverage metrics configured for the run.
-
-    Returns:
-        The result of exporting the finalized test suite.
+        generation_result: The test suite to finalise.
     """
-    _track_search_metrics(algorithm, generation_result, coverage_metrics)
-
     # Generate assertions FIRST
     _generate_assertions(executor, generation_result, test_cluster)
 
@@ -1371,6 +1386,44 @@ def finalize_generation_result(  # noqa: C901, PLR0917
         _minimize(generation_result, algorithm)
     except Exception as ex:
         _LOGGER.exception("Minimization failed: %s", ex)
+
+
+def finalize_generation_result(  # noqa: C901, PLR0917
+    algorithm: GenerationAlgorithm,
+    executor: TestCaseExecutor,
+    test_cluster: ModuleTestCluster,
+    constant_provider: ConstantProvider,
+    generation_result: tsc.TestSuiteChromosome,
+    coverage_metrics: list[config.CoverageMetric],
+) -> ReturnCode:
+    """Finalize a generated test suite and write the resulting artifacts.
+
+    This includes assertion generation, minimization, final metric tracking,
+    export, LLM refinement, and coverage-report generation.  For the ``LLM``
+    algorithm, assertion generation and minimization are replaced by removing the
+    LLM-authored assertions that do not hold.
+
+    Args:
+        algorithm: Generation algorithm used for coverage-related setup.
+        executor: Executor used to run test cases.
+        test_cluster: Test cluster for the current run.
+        constant_provider: Provider for generated constants.
+        generation_result: Generated or aggregated test suite to finalize.
+        coverage_metrics: Coverage metrics configured for the run.
+
+    Returns:
+        The result of exporting the finalized test suite.
+    """
+    _track_search_metrics(algorithm, generation_result, coverage_metrics)
+
+    if config.configuration.algorithm == config.Algorithm.LLM:
+        # The LLM-only baseline keeps its tests as the LLM wrote them: no generated
+        # assertions and no minimisation, only the LLM assertions that do not hold go.
+        _remove_non_holding_llm_assertions(executor, generation_result)
+    else:
+        _generate_and_minimize(
+            algorithm, executor, test_cluster, constant_provider, generation_result
+        )
 
     # Track before _track_final_metrics re-instruments and reloads the SUT: process-global
     # state from the first import (e.g. registered codecs) survives the reload, so the
@@ -1452,40 +1505,6 @@ def finalize_generation_result(  # noqa: C901, PLR0917
     if generation_result.size() == 0:
         # not able to generate one test case
         return ReturnCode.NO_TESTS_GENERATED
-    return ReturnCode.OK
-
-
-def _run_llm() -> ReturnCode:
-    def load_sut_code() -> str:
-        project_path = Path(config.configuration.project_path)
-        module_name = config.configuration.module_name.replace(".", "/") + ".py"
-        sut_file = project_path / module_name
-        return sut_file.read_text()
-
-    # Imported lazily so that ``import pynguin.generator`` does not require the
-    # optional ``openai`` extra (and its ``pyyaml`` dependency) to be installed.
-    from pynguin.large_language_model.prompts.prompt import Prompt  # noqa: PLC0415
-
-    class GeneratorGeneratePrompt(Prompt):
-        _resource_name = "generator_generate"
-
-        def _template_vars(self):
-            return ["sut_code"]
-
-    prompt = GeneratorGeneratePrompt()
-    request = prompt.render(sut_code=load_sut_code())
-
-    client = OpenAIClient()
-    response = client.send(request)
-    if not response:
-        return ReturnCode.NO_TESTS_GENERATED
-
-    code = extract_python_code(response)
-    module_name = config.configuration.module_name.replace(".", "_")
-    target_file = (
-        Path(config.configuration.test_case_output.output_path).resolve() / f"test_{module_name}.py"
-    )
-    target_file.write_text(code)
     return ReturnCode.OK
 
 
@@ -1724,11 +1743,7 @@ def _generate_assertions(executor, generation_result, test_cluster):
         generation_result.accept(generator)
 
         # Track total number of assertions after generation
-        total_assertions = sum(
-            len(test_case_chrom.test_case.get_assertions())
-            for test_case_chrom in generation_result.test_case_chromosomes
-        )
-        stat.track_output_variable(RuntimeVariable.Assertions, total_assertions)
+        stat.track_output_variable(RuntimeVariable.Assertions, _count_assertions(generation_result))
 
 
 def _track_search_metrics(
@@ -1803,7 +1818,10 @@ def _collect_miscellaneous_statistics(test_cluster: ModuleTestCluster) -> None:
     stat.track_output_variable(
         RuntimeVariable.ProjectName, config.configuration.statistics_output.project_name
     )
-    for runtime_variable, value in stat.variables_generator:
+    # Not the module-level ``stat.variables_generator``: that generator is created once
+    # at import and stays exhausted after its first use, so a second run in the same
+    # process would lose its tracked variables.
+    for runtime_variable, value in stat.statistics_tracker.variables_generator:
         stat.set_output_variable_for_runtime_variable(runtime_variable, value)
 
 

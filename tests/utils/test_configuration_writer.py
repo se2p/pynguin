@@ -93,6 +93,8 @@ hybrid_initial_population = false
 llm_test_case_percentage = 0.5
 enable_response_caching = false
 call_llm_for_uncovered_targets = false
+llm_only_mode = "ONE_SHOT"
+llm_only_example_tests = 3
 tests_per_query = 0
 problem_cards = [ "UNREACHED_CALLABLE", "BRANCH_POLARITY_GAP",]
 max_problem_cards_per_target = 3
@@ -373,6 +375,7 @@ def expected_txt(tmp_path):
  "large_language_model=LLMConfiguration(api_key='', model_name='gpt-4o-mini', "
  "llm_url='', hybrid_initial_population=False, llm_test_case_percentage=0.5, "
  'enable_response_caching=False, call_llm_for_uncovered_targets=False, '
+ "llm_only_mode=<LLMOnlyMode.ONE_SHOT: 'ONE_SHOT'>, llm_only_example_tests=3, "
  'tests_per_query=0, problem_cards=[<ProblemCardType.UNREACHED_CALLABLE: '
  "'UNREACHED_CALLABLE'>, <ProblemCardType.BRANCH_POLARITY_GAP: "
  "'BRANCH_POLARITY_GAP'>], max_problem_cards_per_target=3, "
@@ -573,6 +576,10 @@ SYNC
 0.5
 --large_language_model.llm_object_pool_sequences_per_type
 3
+--large_language_model.llm_only_example_tests
+3
+--large_language_model.llm_only_mode
+ONE_SHOT
 --large_language_model.llm_queries_per_stall
 1
 --large_language_model.llm_test_case_percentage
@@ -1125,6 +1132,7 @@ def expected_parameter_list() -> list[str]:
         "--llm_test_case_percentage 0.5",
         "--enable_response_caching False",
         "--call_llm_for_uncovered_targets False",
+        "--llm_only_example_tests 3",
         "--tests_per_query 0",
         "--coverage_threshold 1",
         "--call_llm_on_stall_detection False",

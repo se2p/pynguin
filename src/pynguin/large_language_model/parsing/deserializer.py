@@ -354,6 +354,21 @@ class _OutermostCallCollector(cst.CSTVisitor):
         return False
 
 
+def outermost_calls(node: cst.CSTNode) -> list[cst.Call]:
+    """Returns the outermost calls of a node, in evaluation order.
+
+    Calls nested in another call's arguments stay part of that call; calls inside
+    lambdas and comprehensions are skipped.
+
+    Args:
+        node: The node to search, e.g. the test of an ``assert``.
+
+    Returns:
+        The outermost calls, left to right.
+    """
+    return _OutermostCallCollector.collect(node)
+
+
 def _params_names(params: cst.Parameters) -> list[str]:
     """Return the parameter names introduced by a ``Parameters`` node."""
     groups = (params.params, params.kwonly_params, getattr(params, "posonly_params", ()))
