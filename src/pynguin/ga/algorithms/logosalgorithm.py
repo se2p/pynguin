@@ -36,7 +36,7 @@ from pynguin.utils.generic.genericaccessibleobject import (
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     import pynguin.ga.computations as ff
     from pynguin.instrumentation.tracer import SubjectProperties
@@ -52,23 +52,23 @@ class _ReinsertionChromosomeFactory(cf.ChromosomeFactory[TestCaseChromosome]):
     def __init__(
         self,
         delegate: cf.ChromosomeFactory,
-        algorithm: LogosDynaMOSAAlgorithm,
+        reinsert: Callable[[], TestCaseChromosome],
         probability: float,
     ) -> None:
         """Creates a factory that re-inserts LOGOS seeds.
 
         Args:
             delegate: The factory for fresh random tests.
-            algorithm: The algorithm that owns the cached seeds.
+            reinsert: Creates a re-inserted copy of a cached seed.
             probability: The probability of re-inserting a seed instead of a fresh test.
         """
         self._delegate = delegate
-        self._algorithm = algorithm
+        self._reinsert = reinsert
         self._probability = probability
 
     def get_chromosome(self) -> TestCaseChromosome:
         if randomness.next_float() < self._probability:
-            return self._algorithm._reinsert_seed()  # noqa: SLF001
+            return self._reinsert()
         return self._delegate.get_chromosome()
 
 
@@ -261,7 +261,9 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         probability = config.configuration.large_language_model.logos_reinsertion_probability
         if probability > 0.0 and self._seed_pool:
             factory = _ReinsertionChromosomeFactory(
-                factory if factory is not None else self._chromosome_factory, self, probability
+                factory if factory is not None else self._chromosome_factory,
+                self._reinsert_seed,
+                probability,
             )
         return super()._breed_next_generation(factory)
 
@@ -291,7 +293,8 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
     def _seed_on_plateau(self) -> None:
         """Generates seeds for the uncovered callables if the coverage reached a plateau.
 
-        Respects ``max_llm_interventions`` and ``min_remaining_budget_for_llm``.
+        Respects ``max_llm_interventions`` and ``min_remaining_budget_for_llm``.  An
+        intervention whose seeds cover no new goal backs off.
         """
         covered = len(self._archive.covered_goals)
         if self._stall_tracker is None:
@@ -322,7 +325,9 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             self._population.extend(seeds)
             self._goals_manager.update(self._population)
             stat.add_to_runtime_variable(RuntimeVariable.LogosPlateauSeeds, len(seeds))
-        else:
+        # Cached templates and fixed placeholder values reproduce earlier seeds, so an
+        # intervention whose seeds cover nothing new did not help either.
+        if len(self._archive.covered_goals) <= covered:
             self._stall_tracker.back_off()
         self._stall_tracker.reset()
 

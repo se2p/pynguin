@@ -456,16 +456,16 @@ def test_reinsertion_factory_replaces_fresh_tests_with_probability(
     draw: float, *, reinserted: bool
 ) -> None:
     """A fresh random test is replaced by a cached seed with the configured probability."""
-    delegate, algorithm = MagicMock(), MagicMock()
-    factory = logos._ReinsertionChromosomeFactory(delegate, algorithm, 0.5)
+    delegate, reinsert = MagicMock(), MagicMock()
+    factory = logos._ReinsertionChromosomeFactory(delegate, reinsert, 0.5)
     with patch("pynguin.ga.algorithms.logosalgorithm.randomness.next_float", return_value=draw):
         result = factory.get_chromosome()
     if reinserted:
-        assert result is algorithm._reinsert_seed.return_value
+        assert result is reinsert.return_value
         delegate.get_chromosome.assert_not_called()
     else:
         assert result is delegate.get_chromosome.return_value
-        algorithm._reinsert_seed.assert_not_called()
+        reinsert.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -521,6 +521,9 @@ def test_plateau_seeds_uncovered_callables() -> None:
     algorithm = _plateau_algorithm()
     target = MagicMock(spec=GenericCallableAccessibleObject)
     seed = _tagged_seed()
+    algorithm._goals_manager.update.side_effect = lambda _: algorithm._archive.covered_goals.add(
+        MagicMock()
+    )
     with (
         patch.object(algorithm, "_uncovered_callables", return_value=[target]),
         patch.object(algorithm, "_generate_logos_seeds", return_value=[seed]) as generate,
@@ -549,6 +552,22 @@ def test_plateau_without_seeds_backs_off() -> None:
         algorithm._seed_on_plateau()
     assert algorithm._population == []
     algorithm._goals_manager.update.assert_not_called()
+    algorithm._stall_tracker.back_off.assert_called_once_with()
+    algorithm._stall_tracker.reset.assert_called_once_with()
+
+
+def test_plateau_seeds_without_coverage_gain_back_off() -> None:
+    """Seeds that cover no new goal, e.g. repeated cached seeds, lengthen the next plateau."""
+    config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    algorithm = _plateau_algorithm()
+    seed = _tagged_seed()
+    with (
+        patch.object(algorithm, "_uncovered_callables", return_value=[MagicMock()]),
+        patch.object(algorithm, "_generate_logos_seeds", return_value=[seed]),
+    ):
+        algorithm._seed_on_plateau()
+    assert algorithm._population == [seed]
+    algorithm._goals_manager.update.assert_called_once_with(algorithm._population)
     algorithm._stall_tracker.back_off.assert_called_once_with()
     algorithm._stall_tracker.reset.assert_called_once_with()
 
