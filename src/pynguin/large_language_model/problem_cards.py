@@ -407,13 +407,17 @@ def _call_of(statement: Statement) -> cst.Call | None:
 
 
 def _observed_argument_types(
-    context: ProblemCardContext, calls: Iterable[tuple[TestCase, ExecutionResult, int]]
+    context: ProblemCardContext,
+    calls: Iterable[tuple[TestCase, ExecutionResult, int]],
+    unknown: set[str] | None = None,
 ) -> dict[str, set[type]]:
     """The types of the arguments that the given calls of the target passed.
 
     Args:
         context: The context.
         calls: ``(test case, result, position of the call)`` per call.
+        unknown: If given, receives the names of the parameters that got an
+            argument of unknown type, e.g. a mock or an object the LLM built.
 
     Returns:
         The observed argument types per parameter name; arguments of unknown type
@@ -437,9 +441,13 @@ def _observed_argument_types(
             name = argument.keyword.value if argument.keyword is not None else None
             if name is None and index < len(names):
                 name = names[index]
+            if name is None:
+                continue
             argument_type = _argument_type(argument.value, bound_types)
-            if name is not None and argument_type is not None:
+            if argument_type is not None:
                 observed[name].add(argument_type)
+            elif unknown is not None:
+                unknown.add(name)
     return observed
 
 
@@ -573,11 +581,12 @@ def _setup_prefix(
     return None
 
 
+def _normalized_code(statement: Statement) -> str:
+    return " ".join(cst.Module(body=[]).code_for_node(statement.node).split())
+
+
 def _code_of(statements: Iterable[Statement], limit: int) -> str:
-    code = "; ".join(
-        " ".join(cst.Module(body=[]).code_for_node(statement.node).split())
-        for statement in statements
-    )
+    code = "; ".join(_normalized_code(statement) for statement in statements)
     return code if len(code) <= limit else code[: limit - 3] + "..."
 
 
@@ -622,6 +631,8 @@ def extract_mock_dependency(context: ProblemCardContext) -> list[ProblemCard]:
     """Cards for parameters of an abstract or protocol type that no test passed.
 
     Only calls that are reached count; a mock bound to the type counts as passed.
+    A parameter that got an argument of unknown type, such as a mock or a test-local
+    implementation the LLM wrote, may have got the type, so it gets no card.
     Abstract standard-library types, such as ``Iterable``, are left out, since
     builtin values implement them.
 
@@ -631,9 +642,12 @@ def extract_mock_dependency(context: ProblemCardContext) -> list[ProblemCard]:
     Returns:
         One card per such parameter and type.
     """
-    observed = _observed_argument_types(context, _reaching_calls(context))
+    unknown: set[str] = set()
+    observed = _observed_argument_types(context, _reaching_calls(context), unknown)
     cards = []
     for name, parameter_type in context.target.inferred_signature.original_parameters.items():
+        if name in unknown:
+            continue
         members = (
             parameter_type.items if isinstance(parameter_type, UnionType) else (parameter_type,)
         )
@@ -686,10 +700,7 @@ def extract_state_diversification(context: ProblemCardContext) -> list[ProblemCa
     if len(calls) < 2:
         return []
     profiles = [
-        frozenset(
-            " ".join(cst.Module(body=[]).code_for_node(statement.node).split())
-            for statement in test_case.statements()[: position + 1]
-        )
+        frozenset(map(_normalized_code, test_case.statements()[: position + 1]))
         for test_case, _, position in calls
     ]
     if any(

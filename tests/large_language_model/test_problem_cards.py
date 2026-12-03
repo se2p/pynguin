@@ -509,6 +509,22 @@ def test_no_mock_dependency_when_tests_pass_implementations(module):
     assert extract_mock_dependency(_context(_function(module.sign), module.sign)) == []
 
 
+def test_no_mock_dependency_for_arguments_of_unknown_type(module):
+    target = _function(module.copy)
+    executions = [
+        _execution(
+            _statement("reader_0 = FileReader()", bound_type=module.FileReader),
+            _statement("sink_0 = MagicMock(spec=Sink)"),
+            _statement("int_0 = copy(reader_0, sink_0)", accessible=target),
+        ),
+        _execution(
+            _statement("int_0 = copy(MagicMock(spec=Reader), None)", accessible=target),
+        ),
+    ]
+
+    assert extract_mock_dependency(_context(target, module.copy, executions=executions)) == []
+
+
 def _sign_calls(target, *values: int) -> list[tuple[TestCase, ExecutionResult]]:
     return [
         _execution(
