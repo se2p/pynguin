@@ -21,7 +21,7 @@ import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, describe_failing_tests
 from pynguin.large_language_model.llmagent import (
     get_importable_module_path,
-    get_module_source_code,
+    get_module_context,
     get_visibility_instructions,
     target_name,
 )
@@ -247,9 +247,10 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
         targets = list(targets_map)
+        names = [target_name(gao) for gao in targets]
         prompt = LLMOnlyIterationPrompt(
             targets,
-            get_module_source_code(),
+            get_module_context(names),
             get_importable_module_path(),
             coverage_summary=self._coverage_summary(),
             failures=self._failure_summary(),
@@ -262,7 +263,7 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
             prompt,
             self._llm_context(),
             purpose=CallPurpose.UNCOVERED_TARGETS.value,
-            targets=[target_name(gao) for gao in targets],
+            targets=names,
             may_repair=self.resources_left,
         )
         self._problem_cards.record_admitted(cards, generation.chromosomes)

@@ -68,7 +68,7 @@ def algorithm():
         mock_key.return_value.get_secret_value.return_value = "test-api-key"
         algorithm = LLMOnlyAlgorithm()
     with (
-        patch.object(llmonly_module, "get_module_source_code", return_value="def f(): pass"),
+        patch.object(llmonly_module, "get_module_context", return_value="def f(): pass"),
         patch.object(llmonly_module, "get_importable_module_path", return_value="m.py"),
         patch.object(llmonly_module, "get_visibility_instructions", return_value=""),
     ):
