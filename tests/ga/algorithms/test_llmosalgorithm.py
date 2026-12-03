@@ -1451,7 +1451,7 @@ def test_back_off_only_if_no_llm_test_case_stayed_and_coverage_did_not_grow(
     assert llmosa_algorithm._back_off_check is None
 
 
-def _generation_per_query(*_):
+def _generation_per_query(*_, **__):
     return LLMGeneration(chromosomes=[MagicMock(spec=tcc.TestCaseChromosome)], response="r")
 
 

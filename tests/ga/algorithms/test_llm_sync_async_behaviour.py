@@ -104,8 +104,9 @@ def _algorithm(strategy, answer):
     algorithm._population = [_chromosome()]
     algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
     algorithm._targeted_goals = MagicMock(return_value=frozenset())
+    algorithm._build_targets_prompt = MagicMock()
     algorithm._query_llm_for_targets = MagicMock(
-        side_effect=lambda *_: LLMGeneration(chromosomes=list(answer))
+        side_effect=lambda *_, **__: LLMGeneration(chromosomes=list(answer))
     )
     algorithm.resources_left = MagicMock(return_value=True)
     return algorithm

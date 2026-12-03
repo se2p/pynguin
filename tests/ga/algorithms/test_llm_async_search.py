@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +25,15 @@ from pynguin.large_language_model.query_strategy import (
     SyncLLMQueryStrategy,
 )
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+
+_BUILD_TARGETS_PROMPT = LLMOSAAlgorithm._build_targets_prompt
+
+
+@pytest.fixture(autouse=True)
+def _mock_targets_prompt():
+    # The tests replace the query, so its prompt is not built from a module under test.
+    with patch.object(LLMOSAAlgorithm, "_build_targets_prompt", MagicMock()):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -399,3 +409,43 @@ def test_async_producer_keeps_querying_without_a_stall(monkeypatch, algorithm_cl
     # Each result is integrated and followed by the next query.
     assert algorithm._population[:2] == [chromosomes[1], chromosomes[0]]
     assert algorithm._query_llm_for_targets.call_count >= 2
+
+
+@pytest.mark.parametrize("algorithm_type", [LLMOSAAlgorithm, LLDynaMOSAAlgorithm])
+def test_async_stall_query_builds_its_prompt_on_the_search_thread(monkeypatch, algorithm_type):
+    monkeypatch.setattr(config.configuration.large_language_model, "llm_mode", LLMMode.ASYNC)
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "min_remaining_budget_for_llm", -1
+    )
+    monkeypatch.setattr(config.configuration.large_language_model, "max_llm_interventions", -1)
+    monkeypatch.setattr(config.configuration.large_language_model, "llm_queries_per_stall", 2)
+
+    monkeypatch.setattr(LLMOSAAlgorithm, "_build_targets_prompt", _BUILD_TARGETS_PROMPT)
+    algorithm = algorithm_type()
+    search_thread = threading.get_ident()
+    prompt = MagicMock()
+    prompt_threads: list[int] = []
+
+    def build_prompt(*_args):
+        prompt_threads.append(threading.get_ident())
+        return prompt
+
+    algorithm.model = MagicMock()
+    algorithm.model.build_uncovered_targets_prompt.side_effect = build_prompt
+    algorithm.model.llm_test_case_handler.generate_chromosomes.return_value = LLMGeneration(
+        chromosomes=[]
+    )
+    algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    algorithm.resources_left = MagicMock(return_value=True)
+    algorithm._llm_context = MagicMock()
+
+    algorithm._maybe_intervene_on_stall()
+    algorithm._llm_query_strategy.shutdown()
+
+    assert algorithm._llm_query_strategy.unread_exception() is None
+    assert prompt_threads == [search_thread]
+    sent_prompts = [
+        call.args[0]
+        for call in algorithm.model.llm_test_case_handler.generate_chromosomes.call_args_list
+    ]
+    assert sent_prompts == [prompt, prompt]

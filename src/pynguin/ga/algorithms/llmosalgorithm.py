@@ -31,6 +31,9 @@ if TYPE_CHECKING:
     import pynguin.ga.chromosomefactory as cf
     import pynguin.ga.computations as ff
     import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.large_language_model.prompts.uncoveredtargetsprompt import (
+        UncoveredTargetsPrompt,
+    )
     from pynguin.testcase.execution_result import ExecutionResult
     from pynguin.testcase.testcase import TestCase
 
@@ -266,6 +269,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map,
                 diagnostics,
                 CallPurpose.UNCOVERED_TARGETS,
+                prompt=self._build_targets_prompt(targets_map, diagnostics),
             ),
             targets_map,
         )
@@ -531,7 +535,11 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         generation = self._dispatch_llm_query(
             CallPurpose.PRODUCER,
             functools.partial(
-                self._query_llm_for_targets, targets_map, diagnostics, CallPurpose.PRODUCER
+                self._query_llm_for_targets,
+                targets_map,
+                diagnostics,
+                CallPurpose.PRODUCER,
+                prompt=self._build_targets_prompt(targets_map, diagnostics),
             ),
             targets_map,
         )
@@ -1111,6 +1119,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map,
                 diagnostics,
                 llm_config.llm_queries_per_stall,
+                prompt=self._build_targets_prompt(targets_map, diagnostics),
             ),
             targets_map,
         )
@@ -1126,6 +1135,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         targets_map: dict[GenericCallableAccessibleObject, float],
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         queries: int,
+        *,
+        prompt: UncoveredTargetsPrompt | None = None,
     ) -> LLMGeneration:
         """Sends the same stall query several times, as CodaMOSA's M queries per stall.
 
@@ -1139,6 +1150,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             targets_map: Mapping of callables to their coverage ratio.
             diagnostics: Mapping of callables to their uncovered goals and hints.
             queries: How many queries to send, at least one.
+            prompt: The prompt of the queries, if it was already built.
 
         Returns:
             The test case chromosomes of all queries, with the conversation of the
@@ -1152,7 +1164,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             if query > 0 and not (self.resources_left() and self._enough_budget_for_llm()):
                 break
             count(RuntimeVariable.LLMStallQueriesSubmitted)
-            generation = self._query_llm_for_targets(targets_map, diagnostics, CallPurpose.STALL)
+            generation = self._query_llm_for_targets(
+                targets_map, diagnostics, CallPurpose.STALL, prompt=prompt
+            )
             chromosomes += generation.chromosomes
         return dataclasses.replace(generation, chromosomes=chromosomes)
 
@@ -1276,6 +1290,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         targets_map: dict[GenericCallableAccessibleObject, float],
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         purpose: CallPurpose = CallPurpose.UNCOVERED_TARGETS,
+        *,
+        prompt: UncoveredTargetsPrompt | None = None,
     ) -> LLMGeneration:
         """Queries the LLM for uncovered targets and parses results into chromosomes.
 
@@ -1286,6 +1302,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             targets_map: Mapping of callables to their coverage ratio.
             diagnostics: Mapping of callables to their uncovered goals and hints.
             purpose: Why the query is made, for the trace and the stall counters.
+            prompt: The prompt, if it was already built; otherwise it is built here.
 
         Returns:
             The generated chromosomes, with their conversation.
@@ -1295,8 +1312,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
 
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
+        if prompt is None:
+            prompt = self._build_targets_prompt(targets_map, diagnostics)
         generation = self.model.llm_test_case_handler.generate_chromosomes(
-            self.model.build_uncovered_targets_prompt(targets_map, diagnostics),
+            prompt,
             self._llm_context(),
             purpose=purpose.value,
             targets=[target_name(gao) for gao in targets_map],
@@ -1310,6 +1329,27 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             count(RuntimeVariable.LLMStallResponsesReceived)
         self._problem_cards.record_admitted(cards, generation.chromosomes)
         return generation
+
+    def _build_targets_prompt(
+        self,
+        targets_map: dict[GenericCallableAccessibleObject, float],
+        diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
+    ) -> UncoveredTargetsPrompt:
+        """Builds the prompt for the targets on the calling thread.
+
+        The dispatched queries get the prompt built on the search thread, as in SYNC
+        mode: building it imports the module under test, inspects it and reads files,
+        which on the query thread would run while a test executes and can fail through
+        the test's side effects, e.g., exhausted file descriptors or an aborted tracer.
+
+        Args:
+            targets_map: Mapping of callables to their coverage ratio.
+            diagnostics: Mapping of callables to their uncovered goals and hints.
+
+        Returns:
+            The prompt.
+        """
+        return self.model.build_uncovered_targets_prompt(targets_map, diagnostics)
 
     def _report_problem_card_stats(self) -> None:
         """Counts the surviving LLM test cases and tracks the problem card statistics."""
