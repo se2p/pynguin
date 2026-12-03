@@ -24,6 +24,9 @@ from pynguin.large_language_model.llmtestcasehandler import (
     LLMTestCaseHandler,
     reset_statement_ratio,
 )
+from pynguin.large_language_model.prompts.assertiongenerationprompt import (
+    AssertionGenerationPrompt,
+)
 from pynguin.large_language_model.prompts.conversationrepairprompt import (
     ConversationRepairPrompt,
 )
@@ -34,6 +37,7 @@ from pynguin.large_language_model.tracing import (
     CallOutcome,
     CallUsage,
     LLMCallRecord,
+    reset_context_chars,
     track_outcome,
     write_record,
 )
@@ -108,6 +112,7 @@ def trace_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(config.configuration.large_language_model, "enable_response_caching", False)
     monkeypatch.setattr(config.configuration.large_language_model, "model_name", "test-model")
     reset_statement_ratio()
+    reset_context_chars()
     return directory
 
 
@@ -190,6 +195,42 @@ def test_query_writes_successful_call_with_usage(agent, trace_dir):
     assert record["latency_seconds"] >= 0
     assert record["deserialization"] is None
     assert _value(RuntimeVariable.LLMCallsSucceeded) == 1
+
+
+class _ModulePrompt(_UserPrompt):
+    def __init__(self, text: str, module_code: str) -> None:
+        self.module_code = module_code
+        super().__init__(text)
+
+
+def test_query_records_context_chars(agent, trace_dir):
+    agent.sdk.chat.completions.create.return_value = _response(_GOOD)
+
+    agent.query(_ModulePrompt("a", "x" * 10))
+    agent.query(_ModulePrompt("b", "x" * 30))
+    agent.query(_UserPrompt("repair"))
+
+    records = _records(trace_dir)
+    assert [record["context_chars"] for record in records] == [10, 30, None]
+    assert _value(RuntimeVariable.LLMContextChars) == 20
+
+
+def test_reset_context_chars_restarts_the_mean(agent, trace_dir):  # noqa: ARG001
+    agent.sdk.chat.completions.create.return_value = _response(_GOOD)
+    agent.query(_ModulePrompt("a", "x" * 10))
+
+    reset_context_chars()
+    agent.query(_ModulePrompt("b", "x" * 30))
+
+    assert _value(RuntimeVariable.LLMContextChars) == 30
+
+
+def test_assertion_prompt_context_chars_are_recorded(agent, trace_dir):
+    agent.sdk.chat.completions.create.return_value = _response(_GOOD)
+
+    agent.query(AssertionGenerationPrompt("def test_x(): pass", "y" * 7))
+
+    assert _records(trace_dir)[0]["context_chars"] == 7
 
 
 def test_query_defaults_purpose_to_prompt_name(agent, trace_dir):

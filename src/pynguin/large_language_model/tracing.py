@@ -116,6 +116,9 @@ class LLMCallRecord:
     """0 for an original call, ``n`` for the ``n``-th repair of it."""
     parent_call_id: str | None = None
     """The call whose response a repair call asks the LLM to fix."""
+    context_chars: int | None = None
+    """The size, in characters, of the module context in the prompt; None if the
+    prompt includes no module context (e.g. a repair call)."""
 
     def to_json(self) -> str:
         """Serialises the record as a single JSON line.
@@ -140,6 +143,31 @@ def track_outcome(outcome: CallOutcome) -> None:
     variable = _OUTCOME_STATISTICS.get(outcome)
     if variable is not None:
         count(variable)
+
+
+_context_totals = {"chars": 0, "calls": 0}
+
+
+def track_context_chars(chars: int) -> None:
+    """Adds a call's module context size to the run-wide mean ``LLMContextChars``.
+
+    Args:
+        chars: The size of the call's module context, in characters.
+    """
+    with _LOCK:
+        _context_totals["chars"] += chars
+        _context_totals["calls"] += 1
+        stat.set_output_variable_for_runtime_variable(
+            RuntimeVariable.LLMContextChars,
+            _context_totals["chars"] / _context_totals["calls"],
+        )
+
+
+def reset_context_chars() -> None:
+    """Resets the run-wide totals behind ``LLMContextChars``."""
+    with _LOCK:
+        _context_totals["chars"] = 0
+        _context_totals["calls"] = 0
 
 
 def count(variable: RuntimeVariable, value: float = 1) -> None:

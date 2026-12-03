@@ -303,7 +303,8 @@ def test_clear_cache(monkeypatch):
 
 def test_call_llm_for_uncovered_targets_async_builds_the_uncovered_targets_prompt(monkeypatch):
     monkeypatch.setattr(
-        "pynguin.large_language_model.llmagent.get_module_source_code", lambda: "def f():\n    pass"
+        "pynguin.large_language_model.llmagent.get_module_context",
+        lambda _targets=(): "def f():\n    pass",
     )
     monkeypatch.setattr(
         "pynguin.large_language_model.llmagent.get_module_path", lambda: Path("/path/to/module.py")

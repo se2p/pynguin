@@ -340,6 +340,10 @@ class RuntimeVariable(str, enum.Enum):
     # Number of seconds LLM queries took
     LLMQueryTime = "LLMQueryTime"
 
+    # Mean size, in characters, of the module context in the prompts of the logical
+    # LLM calls made through the LLM agent (calls without module context excluded)
+    LLMContextChars = "LLMContextChars"
+
     # Logical LLM calls that returned a response from the endpoint (cache hits excluded)
     LLMCallsSucceeded = "LLMCallsSucceeded"
 

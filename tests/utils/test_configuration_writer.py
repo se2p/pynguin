@@ -105,6 +105,7 @@ llm_queries_per_stall = 1
 max_llm_interventions = -1
 min_remaining_budget_for_llm = 45
 max_context_chars = 64000
+context_representation = "SOURCE"
 max_retries = 8
 request_timeout = 30.0
 max_request_time = 300.0
@@ -377,12 +378,14 @@ def expected_txt(tmp_path):
  'problem_card_cooldown=0, coverage_threshold=1, '
  'call_llm_on_stall_detection=False, stall_detection_window_seconds=30, '
  'max_plateau_len=25, llm_queries_per_stall=1, max_llm_interventions=-1, '
- 'min_remaining_budget_for_llm=45, max_context_chars=64000, max_retries=8, '
- 'request_timeout=30.0, max_request_time=300.0, enable_thinking=False, '
- "temperature=0.0, sampling_seed=False, cache_dir='~/.cache/pynguin/llm', "
- "logos_n_templates=3, max_concurrency=5, llm_mode=<LLMMode.SYNC: 'sync'>, "
- "async_producer=False, async_producer_delay=0.0, trace_dir='', "
- 'repair_attempts=0, enrich_constant_pool=False, llm_constants_per_type=20, '
+ 'min_remaining_budget_for_llm=45, max_context_chars=64000, '
+ "context_representation=<ContextRepresentation.SOURCE: 'SOURCE'>, "
+ 'max_retries=8, request_timeout=30.0, max_request_time=300.0, '
+ 'enable_thinking=False, temperature=0.0, sampling_seed=False, '
+ "cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, max_concurrency=5, "
+ "llm_mode=<LLMMode.SYNC: 'sync'>, async_producer=False, "
+ "async_producer_delay=0.0, trace_dir='', repair_attempts=0, "
+ 'enrich_constant_pool=False, llm_constants_per_type=20, '
  'llm_constant_reuse_probability=0.5, enrich_object_pool=False, '
  'llm_object_pool_max_types=10, llm_object_pool_sequences_per_type=3, '
  'llm_object_pool_reuse_probability=0.5), '
@@ -543,6 +546,8 @@ False
 False
 --large_language_model.call_llm_on_stall_detection
 False
+--large_language_model.context_representation
+SOURCE
 --large_language_model.coverage_threshold
 1
 --large_language_model.enable_response_caching

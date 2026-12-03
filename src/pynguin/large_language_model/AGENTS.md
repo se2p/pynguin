@@ -35,6 +35,16 @@ The LLM integration provides AI-assisted test generation capabilities:
   - Orchestrates API queries for test generation, uncovered targets, and assertion extraction.
   - Extracts Python code from responses, increments stats, and records debug logs.
 
+- **Module context** (`context.py`): What search-time prompts show of the module under test
+  - `large_language_model.context_representation`: `SOURCE` (default), `SIGNATURES`
+    (signatures, value-free class attributes and first docstring lines) or `STUB` (a `.pyi` next to the module, a typeshed
+    stub, or one generated from the source). Falls back to runtime signatures if the source
+    cannot be read.
+  - Used by seeding, uncovered-targets/stall/producer and pool-enrichment prompts through
+    `llmagent.get_module_context()`; other prompts use `get_module_source_code()`.
+  - A context over `max_context_chars` is reduced in stages: strip comments, replace
+    non-target then all function bodies by `...`, truncate.
+
 - **LLMTestCaseHandler** (`llmtestcasehandler.py`): Test case processing
   - Extracts test cases from LLM output.
   - Converts LLM-generated code to TestCase chromosomes.
@@ -43,11 +53,13 @@ The LLM integration provides AI-assisted test generation capabilities:
 
 - **Call tracing** (`tracing.py`): Structured per-call records
   - `LLMCallRecord`: purpose, targets, prompt, response, latency, tokens, retries, outcome,
-    deserialisation counts, repair attempt index and parent call id of one logical call.
+    deserialisation counts, repair attempt index, parent call id and module context size
+    (`context_chars`) of one logical call.
   - Covers calls made through `LLMAgent`. Direct LLM client users are not traced: type inference,
     the `LLM` algorithm (`generator._run_llm`) and refinement (`refinement/llm_client.py`).
   - Written as JSON lines to `<trace_dir>/llm_calls.jsonl` when `large_language_model.trace_dir` is set.
-  - Feeds the `LLMCallsSucceeded` / `LLMCallsFailed` / `LLMCallsTimedOut` runtime variables.
+  - Feeds the `LLMCallsSucceeded` / `LLMCallsFailed` / `LLMCallsTimedOut` runtime variables and
+    the mean module context size `LLMContextChars`.
   - Search-time calls go through `LLMTestCaseHandler.generate_chromosomes`, which parses the
     response, records the deserialisation result and, with `repair_attempts > 0`, asks for a
     repair in the same conversation (`ConversationRepairPrompt`).

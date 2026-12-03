@@ -29,6 +29,11 @@ from pynguin.large_language_model.client import (
     _run_coroutine_sync,
     extract_python_code,
 )
+from pynguin.large_language_model.context import (
+    TRUNCATION_MARKER,
+    build_module_context,
+    read_module_source,
+)
 from pynguin.large_language_model.llmtestcasehandler import LLMTestCaseHandler
 from pynguin.large_language_model.prompts.assertiongenerationprompt import (
     AssertionGenerationPrompt,
@@ -47,6 +52,7 @@ from pynguin.large_language_model.tracing import (
     CallPurpose,
     CallUsage,
     LLMCallRecord,
+    track_context_chars,
     track_outcome,
     write_record,
 )
@@ -57,7 +63,7 @@ from pynguin.utils.openai_key_resolver import get_model_name, require_api_key  #
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from types import ModuleType
 
     from pynguin.large_language_model.prompts.prompt import Prompt
@@ -163,16 +169,16 @@ def _truncate_to_context_budget(source: str) -> str:
             len(source),
             max_chars,
         )
-        return source[:max_chars] + "\n# ... [truncated: source exceeds max_context_chars] ...\n"
+        return source[:max_chars] + TRUNCATION_MARKER
     return source
 
 
 def get_visibility_instructions() -> str:
     """Describes, in prose, which members of the module under test the LLM may call.
 
-    The LLM is always prompted with the module's full, unfiltered source (see
-    ``get_module_source_code``) -- it needs the whole picture to write correct
-    tests. But the search-based side of Pynguin only ever targets elements
+    The LLM is always prompted with the module's full, unfiltered context (see
+    ``get_module_source_code`` and ``get_module_context``) -- it needs the whole
+    picture to write correct tests. But the search-based side of Pynguin only ever targets elements
     ``element_visibility`` (default ``PUBLIC``) allows, so a call the LLM
     invents to an excluded element can never be resolved against the test
     cluster and is wasted budget. This instruction, included in the relevant
@@ -207,7 +213,8 @@ def get_module_source_code() -> str:
     """Reads and returns the source code of the module.
 
     The source is truncated to the configured LLM context-character budget
-    (``large_language_model.max_context_chars``).
+    (``large_language_model.max_context_chars``).  The search-time prompts use
+    :func:`get_module_context` instead.
 
     Returns:
         The source code of the module.
@@ -216,18 +223,31 @@ def get_module_source_code() -> str:
         FileNotFoundError: If the module file is not found.
     """
     module = import_module(config.configuration.module_name)
+    return _truncate_to_context_budget(read_module_source(module))
 
-    # Prefer reading directly from the source file on disk. Inspecting via
-    # `inspect.getsource()` triggers `inspect.unwrap()`, which checks
-    # `hasattr(module, '__wrapped__')`. If the module defines module-level
-    # `__getattr__` (PEP 562), that attribute lookup executes instrumented code
-    # while the tracer is inactive, causing TracingAbortedException.
-    with contextlib.suppress(Exception):
-        source_file = inspect.getsourcefile(module) or getattr(module, "__file__", None)
-        if source_file and Path(source_file).exists():
-            return _truncate_to_context_budget(Path(source_file).read_text(encoding="utf-8"))
 
-    return _truncate_to_context_budget(inspect.getsource(module))
+def get_module_context(targets: Collection[str] = ()) -> str:
+    """Builds the context describing the module under test for a search-time prompt.
+
+    The module is represented as configured by
+    ``large_language_model.context_representation`` and reduced in stages to fit
+    ``large_language_model.max_context_chars`` (see
+    :mod:`pynguin.large_language_model.context`).
+
+    Args:
+        targets: The qualified names of the callables the query targets; their
+            bodies are kept longest when the context has to be reduced.
+
+    Returns:
+        The context.
+    """
+    llm_config = config.configuration.large_language_model
+    return build_module_context(
+        import_module(config.configuration.module_name),
+        llm_config.context_representation,
+        llm_config.max_context_chars,
+        targets,
+    )
 
 
 def get_part_of_source_code(name: str) -> str:
@@ -321,7 +341,7 @@ def _uncovered_targets_prompt(
     """
     return UncoveredTargetsPrompt(
         list(gao_coverage_map.keys()),
-        get_module_source_code(),
+        get_module_context(_target_names(gao_coverage_map)),
         get_importable_module_path(),
         diagnostics=diagnostics,
         visibility_instructions=get_visibility_instructions(),
@@ -370,13 +390,34 @@ def _new_record(
     if purpose is None:
         resource_name = getattr(type(prompt), "_resource_name", None)
         purpose = resource_name if isinstance(resource_name, str) else CallPurpose.OTHER.value
+    context_chars = _context_chars(prompt)
+    if context_chars is not None:
+        track_context_chars(context_chars)
     return LLMCallRecord(
         purpose=purpose,
         prompt=[dict(message) for message in request.messages],
         targets=list(targets),
         parent_call_id=parent_call_id,
         repair_attempt=repair_attempt,
+        context_chars=context_chars,
     )
+
+
+def _context_chars(prompt: Prompt) -> int | None:
+    """Measures the module context a prompt includes.
+
+    Args:
+        prompt: The prompt.
+
+    Returns:
+        The size of the prompt's module context in characters, or None if the
+        prompt includes none.
+    """
+    for attribute in ("module_code", "_module_source_code"):
+        context = getattr(prompt, attribute, None)
+        if isinstance(context, str):
+            return len(context)
+    return None
 
 
 def _note_error(usage: CallUsage, error: BaseException) -> None:
@@ -822,7 +863,7 @@ class LLMAgent:  # noqa: PLR0904
         Returns:
             The prompt.
         """
-        module_code = get_module_source_code()
+        module_code = get_module_context()
         module_path = get_module_path()
 
         dependencies = ""
@@ -857,7 +898,7 @@ class LLMAgent:  # noqa: PLR0904
             The raw LLM response, or None if the query failed.
         """
         prompt = ConstantPoolPrompt(
-            get_module_source_code(),
+            get_module_context(),
             get_importable_module_path(get_module_path()),
             config.configuration.large_language_model.llm_constants_per_type,
         )
@@ -873,7 +914,7 @@ class LLMAgent:  # noqa: PLR0904
             The raw LLM response, or None if the query failed.
         """
         prompt = ObjectPoolPrompt(
-            get_module_source_code(),
+            get_module_context(),
             get_importable_module_path(get_module_path()),
             type_names,
             config.configuration.large_language_model.llm_object_pool_sequences_per_type,
