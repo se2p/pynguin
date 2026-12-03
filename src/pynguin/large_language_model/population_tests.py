@@ -51,8 +51,9 @@ class PopulationTest:
         test_id: A short hash of the test's code, for the LLM call trace.
         code: The statements of the test, without assertions.
         calls_target: Whether the test calls the target callable.
-        covered_goals: The goals of the target that the test covers, as
-            ``(line, outcome)`` pairs; the outcome is ``None`` for a line goal.
+        covered_goals: The goal locations of the target where the test covers every
+            goal, as ``(line, outcome)`` pairs; the outcome is ``None`` for a line
+            goal.
         nearest_goal: The uncovered goal of the target that the test comes closest
             to covering, in the same form, or ``None`` if there is none.
     """
@@ -207,8 +208,12 @@ def _render(
     locations: Mapping[ff.FitnessFunction, tuple[int, bool | None]],
 ) -> PopulationTest:
     code = _test_code(candidate.chromosome)
+    # Several goals can share a location (e.g. the predicates of a multi-line
+    # condition); the test covers a location only if it covers all of them, so a
+    # label never claims a location the prompt also lists as uncovered.
+    missed = {locations[goal] for goal in goals if not candidate.chromosome.get_is_covered(goal)}
     covered = sorted(
-        {locations[goal] for goal in goals if candidate.chromosome.get_is_covered(goal)},
+        {locations[goal] for goal in goals} - missed,
         key=lambda location: (location[0], location[1] is not None, location[1] is True),
     )
     return PopulationTest(

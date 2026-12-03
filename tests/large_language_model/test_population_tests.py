@@ -132,6 +132,32 @@ def test_select_ranks_callers_then_fitness_then_size(subject_properties):
     assert not near_test.calls_target
 
 
+def test_label_leaves_out_locations_with_an_uncovered_goal(subject_properties):
+    # A second predicate on line 4, as in a multi-line ``and`` condition.
+    predicate = MagicMock()
+    predicate.line_no = 4
+    subject_properties.existing_predicates[1] = predicate
+    other_false_4 = _branch_goal(1, value=False)
+    test = _chromosome(
+        "t", calls=(TARGET,), fitness={LINE_3: 0, TRUE_4: 0, FALSE_4: 0, other_false_4: 0.5}
+    )
+
+    selected = select_population_tests(
+        RANGES,
+        [test],
+        [*GOALS, other_false_4],
+        {LINE_5, LINE_31, other_false_4},
+        subject_properties,
+        set(),
+        limit=1,
+        max_chars=0,
+    )
+
+    shown = selected[TARGET][0]
+    assert shown.covered_goals == ((3, None), (4, True))
+    assert shown.nearest_goal == (4, False)
+
+
 def test_select_skips_tests_that_do_not_reach_the_target(subject_properties):
     elsewhere = _chromosome("elsewhere", fitness={FALSE_4: 0.5})
 
