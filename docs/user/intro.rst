@@ -230,6 +230,11 @@ Theses on Pynguin
 
 This is an (incomplete) list of theses done on Pynguin.
 
+* H. Lippl: **LLM-Based Generator Sequence Templates for Search-Based Unit Test Generation**.
+  Bachelor's Thesis. University of Passau, 2026.
+
+  Added LLM-based templates for object construction.
+
 * K. Domi: **Analysing Pynguin Failures Using LLMs**. Master's Thesis. University of
   Passau, 2026.
 
