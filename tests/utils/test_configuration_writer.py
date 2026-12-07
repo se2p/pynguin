@@ -120,6 +120,8 @@ logos_n_templates = 3
 logos_placeholder_init = "DEFAULT"
 logos_seeding_mode = "INITIAL"
 logos_reinsertion_probability = 0.0
+logos_escalation_enabled = false
+logos_escalation_max_callables = 1
 max_concurrency = 5
 llm_mode = "sync"
 async_producer = false
@@ -392,10 +394,10 @@ def expected_txt(tmp_path):
  "cache_dir='~/.cache/pynguin/llm', logos_n_templates=3, "
  "logos_placeholder_init=<LogosPlaceholderInit.DEFAULT: 'DEFAULT'>, "
  "logos_seeding_mode=<LogosSeedingMode.INITIAL: 'INITIAL'>, "
- 'logos_reinsertion_probability=0.0, max_concurrency=5, '
- "llm_mode=<LLMMode.SYNC: 'sync'>, async_producer=False, "
- "async_producer_delay=0.0, trace_dir='', repair_attempts=0, "
- 'enrich_constant_pool=False, llm_constants_per_type=20, '
+ 'logos_reinsertion_probability=0.0, logos_escalation_enabled=False, '
+ 'logos_escalation_max_callables=1, max_concurrency=5, llm_mode=<LLMMode.SYNC: '
+ "'sync'>, async_producer=False, async_producer_delay=0.0, trace_dir='', "
+ 'repair_attempts=0, enrich_constant_pool=False, llm_constants_per_type=20, '
  'llm_constant_reuse_probability=0.5, enrich_object_pool=False, '
  'llm_object_pool_max_types=10, llm_object_pool_sequences_per_type=3, '
  'llm_object_pool_reuse_probability=0.5), '
@@ -590,6 +592,10 @@ ONE_SHOT
 1
 --large_language_model.llm_test_case_percentage
 0.5
+--large_language_model.logos_escalation_enabled
+False
+--large_language_model.logos_escalation_max_callables
+1
 --large_language_model.logos_n_templates
 3
 --large_language_model.logos_placeholder_init

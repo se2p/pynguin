@@ -242,6 +242,40 @@ class TestCaseAssembler:
             }
         return parameters
 
+    def can_assemble(self, target_callable: GenericCallableAccessibleObject) -> bool:
+        """Whether the assembled test cases can call the callable.
+
+        A module-level function is called by its name, so the name must be a valid
+        identifier.
+
+        Args:
+            target_callable: The callable.
+
+        Returns:
+            False for a function without an importable name, True otherwise.
+        """
+        return (
+            not isinstance(target_callable, GenericFunction)
+            or self._importable_function_name(target_callable) is not None
+        )
+
+    def needs_object_setup(self, target_callable: GenericCallableAccessibleObject) -> bool:
+        """Whether calling the callable needs an object that LOGOS builds from a template.
+
+        That is the case for an instance-method receiver and for every parameter that
+        is not a primitive with a known initial value.
+
+        Args:
+            target_callable: The callable.
+
+        Returns:
+            True if at least one setup parameter needs a template.
+        """
+        return any(
+            not self._is_injectable_primitive(param_type)
+            for param_type in self._get_setup_parameters(target_callable).values()
+        )
+
     def _receiver_context(
         self, param_name: str, target_callable: GenericCallableAccessibleObject
     ) -> dict[str, str] | None:
@@ -285,10 +319,7 @@ class TestCaseAssembler:
         Returns:
             A list of constructed and validated TestCase objects.
         """
-        if (
-            isinstance(target_callable, GenericFunction)
-            and self._importable_function_name(target_callable) is None
-        ):
+        if isinstance(target_callable, GenericFunction) and not self.can_assemble(target_callable):
             _logger.warning(
                 "Skipping LOGOS template generation for non-importable function name %r.",
                 target_callable.function_name,

@@ -39,11 +39,80 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     import pynguin.ga.computations as ff
+    from pynguin.analyses.constants import ConstantProvider
+    from pynguin.analyses.module import TestCluster
     from pynguin.instrumentation.tracer import SubjectProperties
+    from pynguin.testcase.execution import AbstractTestCaseExecutor
+    from pynguin.testcase.testcase import TestCase
+    from pynguin.testcase.testfactory import TestFactory
 
 _logger = logging.getLogger(__name__)
 
 _CLONED_SEED_VALUE_MUTATION_PROBABILITY = 0.8
+
+
+def logos_module_path() -> str:
+    """The path of the module under test that LOGOS prompts name.
+
+    Returns:
+        The path of the module's file below the project path.
+    """
+    module_name = config.configuration.module_name
+    return str(Path(config.configuration.project_path) / f"{module_name.replace('.', '/')}.py")
+
+
+def create_logos_assembler(
+    test_cluster: TestCluster,
+    executor: AbstractTestCaseExecutor,
+    subject_properties: SubjectProperties,
+    constant_provider: ConstantProvider,
+) -> TestCaseAssembler:
+    """Creates a LOGOS assembler with its own template generator and type cache.
+
+    Args:
+        test_cluster: The test cluster of the module under test.
+        executor: The executor that validates the assembled test cases.
+        subject_properties: The properties of the subject under test; its tracer is
+            paused during LLM calls.
+        constant_provider: The constant pool for RANDOM placeholder values.
+
+    Returns:
+        The assembler.
+    """
+    return TestCaseAssembler(
+        test_cluster=test_cluster,
+        template_manager=TemplateGenerator(tracer=subject_properties.instrumentation_tracer),
+        executor=executor,
+        placeholder_init=config.configuration.large_language_model.logos_placeholder_init,
+        constant_provider=constant_provider,
+    )
+
+
+def wrap_logos_test_cases(
+    test_cases: Iterable[TestCase | None],
+    test_factory: TestFactory,
+    fitness_functions: Iterable[ff.TestCaseFitnessFunction],
+) -> list[TestCaseChromosome]:
+    """Wraps assembled LOGOS test cases into chromosomes; empty ones are skipped.
+
+    Args:
+        test_cases: The assembled test cases.
+        test_factory: The test factory of the chromosomes.
+        fitness_functions: The fitness functions to add to every chromosome.
+
+    Returns:
+        The chromosomes.
+    """
+    functions = list(fitness_functions)
+    chromosomes: list[TestCaseChromosome] = []
+    for test_case in test_cases:
+        if test_case is None or test_case.size() == 0:
+            continue
+        chromosome = TestCaseChromosome(test_case=test_case, test_factory=test_factory)
+        for fitness_function in functions:
+            chromosome.add_fitness_function(fitness_function)
+        chromosomes.append(chromosome)
+    return chromosomes
 
 
 class _ReinsertionChromosomeFactory(cf.ChromosomeFactory[TestCaseChromosome]):
@@ -127,15 +196,11 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             The assembler.
         """
         if self._assembler is None:
-            template_manager = TemplateGenerator(
-                tracer=self.subject_properties.instrumentation_tracer,
-            )
-            self._assembler = TestCaseAssembler(
-                test_cluster=self._test_cluster,
-                template_manager=template_manager,
-                executor=self._executor,
-                placeholder_init=config.configuration.large_language_model.logos_placeholder_init,
-                constant_provider=self.test_factory.constant_provider,
+            self._assembler = create_logos_assembler(
+                self._test_cluster,
+                self._executor,
+                self.subject_properties,
+                self.test_factory.constant_provider,
             )
         return self._assembler
 
@@ -157,9 +222,7 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         assembler = self._get_assembler()
 
         module_code = get_module_source_code()
-        project_path = config.configuration.project_path
-        module_name = config.configuration.module_name
-        module_path = str(Path(project_path) / f"{module_name.replace('.', '/')}.py")
+        module_path = logos_module_path()
 
         candidates: Iterable[GenericAccessibleObject] = (
             self._test_cluster.accessible_objects_under_test if targets is None else targets
@@ -182,20 +245,17 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
 
     def _wrap_test_cases(self, test_cases: list, population: list[TestCaseChromosome]) -> None:
         """Wraps generated test cases into chromosomes and adds them to the population."""
-        added_count = 0
-        for test_case in test_cases:
-            if test_case is not None and test_case.size() > 0:
-                chromosome = TestCaseChromosome(test_case=test_case, test_factory=self.test_factory)
-                for fitness_function in self.test_case_fitness_functions:
-                    chromosome.add_fitness_function(fitness_function)
-                population.append(chromosome)
-                added_count += 1
-
-        if added_count > 0:
+        chromosomes = wrap_logos_test_cases(
+            test_cases, self.test_factory, self.test_case_fitness_functions
+        )
+        if chromosomes:
+            population.extend(chromosomes)
             # Clones keep the untracked LLM tag of the statements, so that every
             # re-inserted copy starts a lineage of its own.
-            self._seed_pool.extend(chromosome.clone() for chromosome in population[-added_count:])
-            _logger.info("Successfully injected %d LOGOS seed(s) into the population.", added_count)
+            self._seed_pool.extend(chromosome.clone() for chromosome in chromosomes)
+            _logger.info(
+                "Successfully injected %d LOGOS seed(s) into the population.", len(chromosomes)
+            )
 
     def _enforce_llm_ratio(self, population: list[TestCaseChromosome]) -> list[TestCaseChromosome]:
         """Adjusts the number of LLM seeds to match the desired ratio."""
@@ -346,18 +406,9 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             for gao in self._test_cluster.accessible_objects_under_test
             if isinstance(gao, GenericCallableAccessibleObject)
         ]
-        ranges = {gao: rng for gao in callables if (rng := source_range(gao)) is not None}
         covered = self._archive.covered_goals
         uncovered = [goal for goal in self._test_case_fitness_functions if goal not in covered]
-        targeted = set(goals_by_target(ranges, uncovered, self.subject_properties)[0])
-        for goal in uncovered:
-            line = _code_object_line(goal, self.subject_properties)
-            if line is None:
-                continue
-            containing = [gao for gao, (start, end) in ranges.items() if start <= line <= end]
-            if containing:
-                targeted.add(min(containing, key=lambda gao: ranges[gao][1] - ranges[gao][0]))
-        return [gao for gao in callables if gao in targeted]
+        return uncovered_callables(callables, uncovered, self.subject_properties)
 
     def after_search_finish(self) -> None:
         """Reports the lineage and LLM-derived statement statistics, then notifies observers."""
@@ -395,6 +446,39 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             for fitness_function in self.test_case_fitness_functions:
                 with contextlib.suppress(Exception):
                     chromosome.get_fitness_for(fitness_function)
+
+
+def uncovered_callables(
+    callables: Iterable[GenericCallableAccessibleObject],
+    uncovered_goals: Iterable[ff.FitnessFunction],
+    subject_properties: SubjectProperties,
+) -> list[GenericCallableAccessibleObject]:
+    """Determines the callables that contain one of the uncovered goals.
+
+    Line and branch goals belong to the innermost callable whose source contains
+    their line, a branch-less code object to the one containing its first line.
+    Callables without available source never contain a goal.
+
+    Args:
+        callables: The callables to choose from.
+        uncovered_goals: The goals that are not covered.
+        subject_properties: The properties of the subject under test.
+
+    Returns:
+        The callables that contain an uncovered goal, in the given order.
+    """
+    callables = list(callables)
+    goals = list(uncovered_goals)
+    ranges = {gao: rng for gao in callables if (rng := source_range(gao)) is not None}
+    targeted = set(goals_by_target(ranges, goals, subject_properties)[0])
+    for goal in goals:
+        line = _code_object_line(goal, subject_properties)
+        if line is None:
+            continue
+        containing = [gao for gao, (start, end) in ranges.items() if start <= line <= end]
+        if containing:
+            targeted.add(min(containing, key=lambda gao: ranges[gao][1] - ranges[gao][0]))
+    return [gao for gao in callables if gao in targeted]
 
 
 def _code_object_line(

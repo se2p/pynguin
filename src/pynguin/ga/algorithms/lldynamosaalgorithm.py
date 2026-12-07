@@ -15,7 +15,15 @@ from typing import TYPE_CHECKING
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker, _timed
+from pynguin.ga.algorithms.logosalgorithm import (
+    create_logos_assembler,
+    logos_module_path,
+    uncovered_callables,
+    wrap_logos_test_cases,
+)
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
+from pynguin.large_language_model.llmagent import get_module_context, target_name
+from pynguin.large_language_model.tracing import count
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
@@ -25,6 +33,7 @@ if TYPE_CHECKING:
     import pynguin.ga.computations as ff
     import pynguin.ga.testcasechromosome as tcc
     import pynguin.ga.testsuitechromosome as tsc
+    from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
     from pynguin.large_language_model.targets import TargetDiagnosis
 
 import pynguin.configuration as config
@@ -42,6 +51,14 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
     """
 
     _logger = logging.getLogger(__name__)
+
+    def __init__(self) -> None:  # noqa: D107
+        super().__init__()
+        # One LOGOS assembler per run, so that its type knowledge cache is shared by
+        # all escalations.
+        self._logos_assembler: TestCaseAssembler | None = None
+        # Callables whose LOGOS escalation covered no new goal: not escalated again.
+        self._logos_unhelpful: set[GenericCallableAccessibleObject] = set()
 
     def _target_initial_uncovered_goals(self) -> None:
         """Performs an LLM intervention to improve coverage before search iteration."""
@@ -79,6 +96,109 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         super()._integrate_llm_chromosomes(llm_chromosomes)
         if hasattr(self, "_goals_manager"):
             self._goals_manager.update(self._population)
+
+    def _after_stall_result(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
+        """Escalates the targets of a stall query that covered no new goal to LOGOS.
+
+        Only with ``logos_escalation_enabled``. Of the callables the stall query asked
+        for, those that still have uncovered goals, that LOGOS can call, that need an
+        object setup and whose earlier escalation did not fail are escalated, at most
+        ``logos_escalation_max_callables`` of them, while the search has resources and
+        the late-budget guard allows LLM calls. LOGOS builds the objects from LLM setup
+        templates; the assembled test cases join the population as LLM lineages.
+
+        Args:
+            covered_before: The number of covered goals before the stall result was
+                integrated.
+
+        Returns:
+            The test cases the escalations added to the population.
+        """
+        llm_config = config.configuration.large_language_model
+        if not llm_config.logos_escalation_enabled:
+            return []
+        if len(self._archive.covered_goals) > covered_before:
+            return []
+        # In ASYNC mode, the search may have covered targets while the query ran.
+        candidates = [
+            gao
+            for gao in uncovered_callables(
+                self._stall_targets,
+                self._uncovered_goals_of_run(),
+                self.executor.subject_properties,
+            )
+            if gao not in self._logos_unhelpful
+        ]
+        escalated = 0
+        seeds: list[tcc.TestCaseChromosome] = []
+        for target in candidates:
+            if escalated >= llm_config.logos_escalation_max_callables:
+                break
+            if not (self.resources_left() and self._enough_budget_for_llm()):
+                self._logger.info("Skipping LOGOS escalation: too little search budget left.")
+                break
+            if not self._is_escalation_candidate(target):
+                continue
+            escalated += 1
+            seeds += self._escalate_to_logos(target)
+        return seeds
+
+    def _is_escalation_candidate(self, target: GenericCallableAccessibleObject) -> bool:
+        """Whether LOGOS can call a callable and calling it needs an object setup.
+
+        Args:
+            target: The callable.
+
+        Returns:
+            Whether to escalate the callable.
+        """
+        assembler = self._get_logos_assembler()
+        return assembler.can_assemble(target) and assembler.needs_object_setup(target)
+
+    def _escalate_to_logos(
+        self, target: GenericCallableAccessibleObject
+    ) -> list[tcc.TestCaseChromosome]:
+        """Lets LOGOS assemble test cases for a callable and adds them to the population.
+
+        Args:
+            target: The callable.
+
+        Returns:
+            The test cases that joined the population.
+        """
+        name = target_name(target)
+        self._logger.info("Escalating stalled target %s to LOGOS.", name)
+        count(RuntimeVariable.LogosEscalations)
+        covered = len(self._archive.covered_goals)
+        test_cases = self._get_logos_assembler().assemble_test_cases(
+            target_callable=target,
+            module_code=get_module_context([name]),
+            module_path=logos_module_path(),
+        )
+        seeds = wrap_logos_test_cases(
+            test_cases, self._test_factory, self._test_case_fitness_functions
+        )
+        if seeds:
+            self._integrate_llm_chromosomes(seeds)
+            count(RuntimeVariable.LogosEscalationSeeds, len(seeds))
+        if len(self._archive.covered_goals) <= covered:
+            self._logos_unhelpful.add(target)
+        return seeds
+
+    def _get_logos_assembler(self) -> TestCaseAssembler:
+        """Provides the LOGOS assembler of this run, creating it on first use.
+
+        Returns:
+            The assembler.
+        """
+        if self._logos_assembler is None:
+            self._logos_assembler = create_logos_assembler(
+                self.test_cluster,
+                self.executor,
+                self.executor.subject_properties,
+                self._test_factory.constant_provider,
+            )
+        return self._logos_assembler
 
     def _update_goals_with(self, chromosomes: list[tcc.TestCaseChromosome]) -> None:
         """Updates the archive and unlocks goals with chromosomes that joined late.
@@ -135,6 +255,9 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         stat.set_output_variable_for_runtime_variable(RuntimeVariable.Goals, self._number_of_goals)
 
         self._reset_llm_statistics()
+        if config.configuration.large_language_model.logos_escalation_enabled:
+            count(RuntimeVariable.LogosEscalations, 0)
+            count(RuntimeVariable.LogosEscalationSeeds, 0)
         pre_search_time = _timed(self._enrich_pools_from_llm)
         if config.configuration.large_language_model.hybrid_initial_population:
             pre_search_time += _timed(self._seed_archive_from_llm)

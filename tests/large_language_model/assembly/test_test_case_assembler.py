@@ -223,6 +223,21 @@ def test_nonimportable_function_is_skipped_before_generation(assembler: TestCase
     assembler.template_manager.get_or_generate_template.assert_not_called()
 
 
+@pytest.mark.parametrize(("name", "expected"), [("<lambda>", False), ("target", True)])
+def test_can_assemble_requires_importable_function_name(
+    assembler: TestCaseAssembler, name: str, *, expected: bool
+) -> None:
+    """A function is callable from an assembled test case only by a valid name."""
+    target = MagicMock(spec=GenericFunction)
+    target.function_name = name
+    assert assembler.can_assemble(target) is expected
+
+
+def test_can_assemble_methods(receiver_assembler) -> None:
+    """Methods are called through their receiver, whatever their name."""
+    assert receiver_assembler.can_assemble(_receiver_method("instance"))
+
+
 class RequiredReceiver:
     def __init__(self, callback):
         """Require a callback so parameterless construction is invalid."""
@@ -1158,3 +1173,27 @@ def test_assembled_test_cases_are_marked_llm_derived(
     assert all(
         statement.llm_lineage == UNTRACKED_LLM_LINEAGE for statement in test_case.statements()
     )
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        ({}, False),
+        ({"count": Instance(TypeInfo(int)), "name": Instance(TypeInfo(str))}, False),
+        ({"count": Instance(TypeInfo(int)), "values": Instance(TypeInfo(list))}, True),
+        ({"value": ANY}, True),
+    ],
+)
+def test_needs_object_setup_for_functions(
+    assembler: TestCaseAssembler, parameters: dict, *, expected: bool
+) -> None:
+    """Only parameters without a primitive initial value need a LOGOS template."""
+    target = _function_argument_target(_ordinary_target)
+    target.inferred_signature.original_parameters = parameters
+    assert assembler.needs_object_setup(target) is expected
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("instance", True), ("static", False)])
+def test_needs_object_setup_for_receiver(receiver_assembler, kind: str, *, expected: bool) -> None:
+    """An instance-method receiver needs a template, a static method's owner does not."""
+    assert receiver_assembler.needs_object_setup(_receiver_method(kind)) is expected

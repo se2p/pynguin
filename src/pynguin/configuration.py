@@ -1361,7 +1361,8 @@ class LLMConfiguration:
 
     context_representation: ContextRepresentation = ContextRepresentation.SOURCE
     """How the module under test is represented in the search-time prompts (seeding,
-    uncovered targets, stall, producer and pool enrichment).  ``SOURCE`` sends the
+    uncovered targets, stall, producer, pool enrichment and LLDynaMOSA's LOGOS
+    escalation).  ``SOURCE`` sends the
     source code, ``SIGNATURES`` only the signatures and first docstring lines, and
     ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
     from the imported module are sent instead."""
@@ -1426,6 +1427,19 @@ class LLMConfiguration:
     """LOGOS_DYNAMOSA only. Probability in [0, 1] that a fresh random test inserted
     during breeding is replaced by a clone of a cached LOGOS seed with mutated primitive
     values.  Re-insertion needs no LLM call."""
+
+    logos_escalation_enabled: bool = False
+    """LLDYNAMOSA only. Whether a stall intervention whose test cases cover no new goal
+    is escalated to LOGOS: for the targeted callables that take a non-primitive
+    argument or receiver, LOGOS builds the objects from LLM setup templates and the
+    assembled test cases join the population.  Reuses ``logos_n_templates`` and
+    ``logos_placeholder_init``.  A callable whose escalation covered no new goal is
+    not escalated again."""
+
+    logos_escalation_max_callables: int = 1
+    """LLDYNAMOSA only. The maximum number of callables escalated to LOGOS per stall
+    intervention, see ``logos_escalation_enabled``.  Escalation runs on the search
+    thread, so this bounds the time one intervention can take."""
 
     max_concurrency: int = 5
     """The maximum number of concurrent LLM requests when using async mode."""

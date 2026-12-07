@@ -496,14 +496,29 @@ def _verify_config() -> None:
                 "their selection uses species."
             )
         SpeciationOptions.from_configuration()
-    reinsertion = config.configuration.large_language_model.logos_reinsertion_probability
+    _verify_logos_config()
+    _verify_llm_worker_config(migration_active=migration_active)
+    _verify_async_isolation_config()
+    _verify_async_producer_config()
+
+
+def _verify_logos_config() -> None:
+    """Verify the LOGOS re-insertion and escalation options.
+
+    Raises:
+        ConfigurationException: If an option is out of range.
+    """
+    llm_config = config.configuration.large_language_model
+    reinsertion = llm_config.logos_reinsertion_probability
     if not 0.0 <= reinsertion <= 1.0:
         raise ConfigurationException(
             f"logos_reinsertion_probability ({reinsertion}) must be in the range [0, 1]."
         )
-    _verify_llm_worker_config(migration_active=migration_active)
-    _verify_async_isolation_config()
-    _verify_async_producer_config()
+    if llm_config.logos_escalation_enabled and llm_config.logos_escalation_max_callables < 1:
+        raise ConfigurationException(
+            f"logos_escalation_max_callables ({llm_config.logos_escalation_max_callables}) "
+            "must be at least 1 when logos_escalation_enabled is set."
+        )
 
 
 def _verify_async_isolation_config() -> None:
