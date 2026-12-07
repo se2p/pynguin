@@ -223,6 +223,21 @@ def test_nonimportable_function_is_skipped_before_generation(assembler: TestCase
     assembler.template_manager.get_or_generate_template.assert_not_called()
 
 
+@pytest.mark.parametrize(("name", "expected"), [("<lambda>", False), ("target", True)])
+def test_can_assemble_requires_importable_function_name(
+    assembler: TestCaseAssembler, name: str, *, expected: bool
+) -> None:
+    """A function is callable from an assembled test case only by a valid name."""
+    target = MagicMock(spec=GenericFunction)
+    target.function_name = name
+    assert assembler.can_assemble(target) is expected
+
+
+def test_can_assemble_methods(receiver_assembler) -> None:
+    """Methods are called through their receiver, whatever their name."""
+    assert receiver_assembler.can_assemble(_receiver_method("instance"))
+
+
 class RequiredReceiver:
     def __init__(self, callback):
         """Require a callback so parameterless construction is invalid."""

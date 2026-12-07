@@ -1361,7 +1361,8 @@ class LLMConfiguration:
 
     context_representation: ContextRepresentation = ContextRepresentation.SOURCE
     """How the module under test is represented in the search-time prompts (seeding,
-    uncovered targets, stall, producer and pool enrichment).  ``SOURCE`` sends the
+    uncovered targets, stall, producer, pool enrichment and LLDynaMOSA's LOGOS
+    escalation).  ``SOURCE`` sends the
     source code, ``SIGNATURES`` only the signatures and first docstring lines, and
     ``STUB`` a ``.pyi``-style stub.  If the source cannot be read, signatures taken
     from the imported module are sent instead."""

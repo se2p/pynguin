@@ -543,7 +543,9 @@ def escalation(lldynamosa_algorithm):
     first = MagicMock(spec=GenericCallableAccessibleObject)
     second = MagicMock(spec=GenericCallableAccessibleObject)
     algorithm._stall_targets = [first, second]
+    algorithm._targeted_goals = MagicMock(return_value=frozenset({object()}))
     assembler = MagicMock()
+    assembler.can_assemble.return_value = True
     assembler.needs_object_setup.return_value = True
     assembler.assemble_test_cases.side_effect = lambda **_: [_logos_test_case()]
     algorithm._goals_manager.update.side_effect = lambda chromosomes: (
@@ -552,6 +554,7 @@ def escalation(lldynamosa_algorithm):
     with (
         patch("pynguin.ga.algorithms.lldynamosaalgorithm.config") as mock_config,
         patch("pynguin.ga.algorithms.llmosalgorithm.config", mock_config),
+        patch("pynguin.ga.algorithms.logosalgorithm.config", mock_config),
         patch(
             "pynguin.ga.algorithms.lldynamosaalgorithm.create_logos_assembler",
             return_value=assembler,
@@ -612,6 +615,35 @@ def test_logos_escalation_skips_primitive_only_targets(escalation):
     assert [
         call.kwargs["target_callable"] for call in assembler.assemble_test_cases.call_args_list
     ] == [second]
+
+
+def test_logos_escalation_skips_targets_without_uncovered_goals(escalation):
+    # In ASYNC mode the search may cover a target while its stall query runs.
+    algorithm, _, assembler, _, first, second = escalation
+    algorithm._targeted_goals.side_effect = lambda targets: (
+        frozenset({object()}) if targets == [second] else frozenset()
+    )
+
+    algorithm._after_stall_result(0)
+
+    assert [
+        call.kwargs["target_callable"] for call in assembler.assemble_test_cases.call_args_list
+    ] == [second]
+    assert first not in algorithm._logos_unhelpful
+    assert _stat_value(RuntimeVariable.LogosEscalations) == 1
+
+
+def test_logos_escalation_skips_targets_logos_cannot_assemble(escalation):
+    # A target LOGOS cannot call must not use up the only escalation slot.
+    algorithm, _, assembler, _, _, second = escalation
+    assembler.can_assemble.side_effect = lambda gao: gao is second
+
+    algorithm._after_stall_result(0)
+
+    assert [
+        call.kwargs["target_callable"] for call in assembler.assemble_test_cases.call_args_list
+    ] == [second]
+    assert _stat_value(RuntimeVariable.LogosEscalations) == 1
 
 
 @pytest.mark.parametrize(("max_callables", "expected"), [(1, 1), (2, 2), (5, 2)])

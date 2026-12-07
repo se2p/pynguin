@@ -51,6 +51,16 @@ _logger = logging.getLogger(__name__)
 _CLONED_SEED_VALUE_MUTATION_PROBABILITY = 0.8
 
 
+def logos_module_path() -> str:
+    """The path of the module under test that LOGOS prompts name.
+
+    Returns:
+        The path of the module's file below the project path.
+    """
+    module_name = config.configuration.module_name
+    return str(Path(config.configuration.project_path) / f"{module_name.replace('.', '/')}.py")
+
+
 def create_logos_assembler(
     test_cluster: TestCluster,
     executor: AbstractTestCaseExecutor,
@@ -212,9 +222,7 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
         assembler = self._get_assembler()
 
         module_code = get_module_source_code()
-        project_path = config.configuration.project_path
-        module_name = config.configuration.module_name
-        module_path = str(Path(project_path) / f"{module_name.replace('.', '/')}.py")
+        module_path = logos_module_path()
 
         candidates: Iterable[GenericAccessibleObject] = (
             self._test_cluster.accessible_objects_under_test if targets is None else targets

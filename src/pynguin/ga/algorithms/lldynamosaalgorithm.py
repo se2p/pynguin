@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import inspect
 import logging
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pynguin.utils.statistics.stats as stat
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm, _GoalsManager
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker, _timed
-from pynguin.ga.algorithms.logosalgorithm import create_logos_assembler, wrap_logos_test_cases
+from pynguin.ga.algorithms.logosalgorithm import (
+    create_logos_assembler,
+    logos_module_path,
+    wrap_logos_test_cases,
+)
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
 from pynguin.large_language_model.llmagent import get_module_context, target_name
 from pynguin.large_language_model.tracing import count
@@ -97,11 +100,11 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         """Escalates the targets of a stall query that covered no new goal to LOGOS.
 
         Only with ``logos_escalation_enabled``. Of the callables the stall query asked
-        for, those that need an object setup and whose earlier escalation did not fail
-        are escalated, at most ``logos_escalation_max_callables`` of them, while the
-        search has resources and the late-budget guard allows LLM calls. LOGOS builds
-        the objects from LLM setup templates; the assembled test cases join the
-        population as LLM lineages.
+        for, those that still have uncovered goals, that LOGOS can call, that need an
+        object setup and whose earlier escalation did not fail are escalated, at most
+        ``logos_escalation_max_callables`` of them, while the search has resources and
+        the late-budget guard allows LLM calls. LOGOS builds the objects from LLM setup
+        templates; the assembled test cases join the population as LLM lineages.
 
         Args:
             covered_before: The number of covered goals before the stall result was
@@ -124,11 +127,29 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             if not (self.resources_left() and self._enough_budget_for_llm()):
                 self._logger.info("Skipping LOGOS escalation: too little search budget left.")
                 break
-            if not self._get_logos_assembler().needs_object_setup(target):
+            if not self._is_escalation_candidate(target):
                 continue
             escalated += 1
             seeds += self._escalate_to_logos(target)
         return seeds
+
+    def _is_escalation_candidate(self, target: GenericCallableAccessibleObject) -> bool:
+        """Whether LOGOS escalation can help with a callable now.
+
+        The callable must still have uncovered goals: in ASYNC mode, the search may
+        have covered them while the stall query ran. LOGOS must be able to call it,
+        and calling it must need an object setup.
+
+        Args:
+            target: The callable.
+
+        Returns:
+            Whether to escalate the callable.
+        """
+        if not self._targeted_goals([target]):
+            return False
+        assembler = self._get_logos_assembler()
+        return assembler.can_assemble(target) and assembler.needs_object_setup(target)
 
     def _escalate_to_logos(
         self, target: GenericCallableAccessibleObject
@@ -145,13 +166,10 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         self._logger.info("Escalating stalled target %s to LOGOS.", name)
         count(RuntimeVariable.LogosEscalations)
         covered = len(self._archive.covered_goals)
-        module_name = config.configuration.module_name
         test_cases = self._get_logos_assembler().assemble_test_cases(
             target_callable=target,
             module_code=get_module_context([name]),
-            module_path=str(
-                Path(config.configuration.project_path) / f"{module_name.replace('.', '/')}.py"
-            ),
+            module_path=logos_module_path(),
         )
         seeds = wrap_logos_test_cases(
             test_cases, self._test_factory, self._test_case_fitness_functions

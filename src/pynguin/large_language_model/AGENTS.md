@@ -40,8 +40,9 @@ The LLM integration provides AI-assisted test generation capabilities:
     (signatures, value-free class attributes and first docstring lines) or `STUB` (a `.pyi` next to the module, a typeshed
     stub, or one generated from the source). Falls back to runtime signatures if the source
     cannot be read.
-  - Used by seeding, uncovered-targets/stall/producer and pool-enrichment prompts through
-    `llmagent.get_module_context()`; other prompts use `get_module_source_code()`.
+  - Used by seeding, uncovered-targets/stall/producer, pool-enrichment and LLDynaMOSA's
+    LOGOS escalation prompts through `llmagent.get_module_context()`; other prompts,
+    including LOGOS-DynaMOSA's, use `get_module_source_code()`.
   - A context over `max_context_chars` is reduced in stages: strip comments, replace
     non-target then all function bodies by `...`, truncate.
 
