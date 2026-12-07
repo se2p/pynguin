@@ -406,18 +406,9 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             for gao in self._test_cluster.accessible_objects_under_test
             if isinstance(gao, GenericCallableAccessibleObject)
         ]
-        ranges = {gao: rng for gao in callables if (rng := source_range(gao)) is not None}
         covered = self._archive.covered_goals
         uncovered = [goal for goal in self._test_case_fitness_functions if goal not in covered]
-        targeted = set(goals_by_target(ranges, uncovered, self.subject_properties)[0])
-        for goal in uncovered:
-            line = _code_object_line(goal, self.subject_properties)
-            if line is None:
-                continue
-            containing = [gao for gao, (start, end) in ranges.items() if start <= line <= end]
-            if containing:
-                targeted.add(min(containing, key=lambda gao: ranges[gao][1] - ranges[gao][0]))
-        return [gao for gao in callables if gao in targeted]
+        return uncovered_callables(callables, uncovered, self.subject_properties)
 
     def after_search_finish(self) -> None:
         """Reports the lineage and LLM-derived statement statistics, then notifies observers."""
@@ -455,6 +446,39 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             for fitness_function in self.test_case_fitness_functions:
                 with contextlib.suppress(Exception):
                     chromosome.get_fitness_for(fitness_function)
+
+
+def uncovered_callables(
+    callables: Iterable[GenericCallableAccessibleObject],
+    uncovered_goals: Iterable[ff.FitnessFunction],
+    subject_properties: SubjectProperties,
+) -> list[GenericCallableAccessibleObject]:
+    """Determines the callables that contain one of the uncovered goals.
+
+    Line and branch goals belong to the innermost callable whose source contains
+    their line, a branch-less code object to the one containing its first line.
+    Callables without available source never contain a goal.
+
+    Args:
+        callables: The callables to choose from.
+        uncovered_goals: The goals that are not covered.
+        subject_properties: The properties of the subject under test.
+
+    Returns:
+        The callables that contain an uncovered goal, in the given order.
+    """
+    callables = list(callables)
+    goals = list(uncovered_goals)
+    ranges = {gao: rng for gao in callables if (rng := source_range(gao)) is not None}
+    targeted = set(goals_by_target(ranges, goals, subject_properties)[0])
+    for goal in goals:
+        line = _code_object_line(goal, subject_properties)
+        if line is None:
+            continue
+        containing = [gao for gao, (start, end) in ranges.items() if start <= line <= end]
+        if containing:
+            targeted.add(min(containing, key=lambda gao: ranges[gao][1] - ranges[gao][0]))
+    return [gao for gao in callables if gao in targeted]
 
 
 def _code_object_line(

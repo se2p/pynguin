@@ -543,7 +543,6 @@ def escalation(lldynamosa_algorithm):
     first = MagicMock(spec=GenericCallableAccessibleObject)
     second = MagicMock(spec=GenericCallableAccessibleObject)
     algorithm._stall_targets = [first, second]
-    algorithm._targeted_goals = MagicMock(return_value=frozenset({object()}))
     assembler = MagicMock()
     assembler.can_assemble.return_value = True
     assembler.needs_object_setup.return_value = True
@@ -560,6 +559,10 @@ def escalation(lldynamosa_algorithm):
             return_value=assembler,
         ) as create,
         patch(
+            "pynguin.ga.algorithms.lldynamosaalgorithm.uncovered_callables",
+            side_effect=lambda callables, *_: list(callables),
+        ) as uncovered,
+        patch(
             "pynguin.ga.algorithms.lldynamosaalgorithm.get_module_context",
             side_effect=lambda targets: f"context of {targets}",
         ),
@@ -569,6 +572,7 @@ def escalation(lldynamosa_algorithm):
         ),
     ):
         _escalation_config(mock_config)
+        algorithm.uncovered_callables_mock = uncovered
         yield algorithm, mock_config, assembler, create, first, second
 
 
@@ -620,9 +624,9 @@ def test_logos_escalation_skips_primitive_only_targets(escalation):
 def test_logos_escalation_skips_targets_without_uncovered_goals(escalation):
     # In ASYNC mode the search may cover a target while its stall query runs.
     algorithm, _, assembler, _, first, second = escalation
-    algorithm._targeted_goals.side_effect = lambda targets: (
-        frozenset({object()}) if targets == [second] else frozenset()
-    )
+    algorithm.uncovered_callables_mock.side_effect = lambda callables, *_: [
+        gao for gao in callables if gao is second
+    ]
 
     algorithm._after_stall_result(0)
 
@@ -631,6 +635,18 @@ def test_logos_escalation_skips_targets_without_uncovered_goals(escalation):
     ] == [second]
     assert first not in algorithm._logos_unhelpful
     assert _stat_value(RuntimeVariable.LogosEscalations) == 1
+
+
+def test_logos_escalation_candidates_come_from_all_uncovered_goals(escalation):
+    algorithm, _, _, _, first, second = escalation
+    goals = [MagicMock()]
+    algorithm._uncovered_goals_of_run = MagicMock(return_value=goals)
+
+    algorithm._after_stall_result(0)
+
+    algorithm.uncovered_callables_mock.assert_called_once_with(
+        [first, second], goals, algorithm.executor.subject_properties
+    )
 
 
 def test_logos_escalation_skips_targets_logos_cannot_assemble(escalation):

@@ -18,6 +18,7 @@ from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm, _StallTracker,
 from pynguin.ga.algorithms.logosalgorithm import (
     create_logos_assembler,
     logos_module_path,
+    uncovered_callables,
     wrap_logos_test_cases,
 )
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
@@ -118,7 +119,16 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
             return []
         if len(self._archive.covered_goals) > covered_before:
             return []
-        candidates = [gao for gao in self._stall_targets if gao not in self._logos_unhelpful]
+        # In ASYNC mode, the search may have covered targets while the query ran.
+        candidates = [
+            gao
+            for gao in uncovered_callables(
+                self._stall_targets,
+                self._uncovered_goals_of_run(),
+                self.executor.subject_properties,
+            )
+            if gao not in self._logos_unhelpful
+        ]
         escalated = 0
         seeds: list[tcc.TestCaseChromosome] = []
         for target in candidates:
@@ -134,11 +144,7 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         return seeds
 
     def _is_escalation_candidate(self, target: GenericCallableAccessibleObject) -> bool:
-        """Whether LOGOS escalation can help with a callable now.
-
-        The callable must still have uncovered goals: in ASYNC mode, the search may
-        have covered them while the stall query ran. LOGOS must be able to call it,
-        and calling it must need an object setup.
+        """Whether LOGOS can call a callable and calling it needs an object setup.
 
         Args:
             target: The callable.
@@ -146,8 +152,6 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         Returns:
             Whether to escalate the callable.
         """
-        if not self._targeted_goals([target]):
-            return False
         assembler = self._get_logos_assembler()
         return assembler.can_assemble(target) and assembler.needs_object_setup(target)
 
