@@ -1346,3 +1346,28 @@ def test_verify_config_accepts_reinsertion_probability_bounds(tmp_path, probabil
         )
     )
     gen._verify_config()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "max_callables", "valid"), [(True, 0, False), (True, 1, True), (False, 0, True)]
+)
+def test_verify_config_checks_logos_escalation_max_callables(
+    tmp_path, enabled, max_callables, valid
+):
+    gen.set_configuration(
+        config.Configuration(
+            algorithm=config.Algorithm.LLDYNAMOSA,
+            test_case_output=config.TestCaseOutputConfiguration(output_path=str(tmp_path)),
+            module_name="dummy",
+            project_path=str(tmp_path),
+            large_language_model=config.LLMConfiguration(
+                logos_escalation_enabled=enabled,
+                logos_escalation_max_callables=max_callables,
+            ),
+        )
+    )
+    if valid:
+        gen._verify_config()
+    else:
+        with pytest.raises(gen.ConfigurationException, match=r"logos_escalation_max_callables"):
+            gen._verify_config()

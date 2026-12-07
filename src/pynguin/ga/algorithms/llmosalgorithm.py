@@ -252,6 +252,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
+        # The callables the last stall query asked for, for the follow-up of its result.
+        self._stall_targets: list[GenericCallableAccessibleObject] = []
         # Lineages of injected LLM test cases, for blending, elitism and statistics.
         self._lineage = LineageTracker()
         self._generation = 0
@@ -476,6 +478,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 else:
                     llm_chromosomes = self._maybe_intervene_on_stall()
                     if llm_chromosomes is not None:
+                        llm_chromosomes = [
+                            *llm_chromosomes,
+                            *self._after_stall_result(current_covered),
+                        ]
                         self._back_off_check = (llm_chromosomes, current_covered)
                     if self._inflight_purpose is None:
                         # A query in the background resets the window when it arrives.
@@ -535,6 +541,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 # already see the goals these test cases cover.
                 self._update_goals_with(pending.chromosomes)
         if finished and purpose is CallPurpose.STALL:
+            integrated = [*integrated, *self._after_stall_result(covered_before)]
             # A dropped, empty or failed result has no test case that can stay: the
             # query did not help unless the coverage grows anyway, as in SYNC mode.
             self._back_off_check = (integrated, covered_before)
@@ -1178,6 +1185,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             return None
 
         self._stall_intervention_count += 1
+        self._stall_targets = list(targets_map)
         generation = self._dispatch_llm_query(
             CallPurpose.STALL,
             functools.partial(
@@ -1195,6 +1203,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._integrate_llm_chromosomes(generation.chromosomes)
             count(RuntimeVariable.LLMStallTestsPublished, len(generation.chromosomes))
         return generation.chromosomes
+
+    def _after_stall_result(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
+        """Follows up on the result of a stall query once it has been integrated.
+
+        Called on the search thread, in SYNC mode right after the query, in ASYNC mode
+        when its result arrives, also if the result was empty or dropped. The base
+        algorithm does nothing.
+
+        Args:
+            covered_before: The number of covered goals before the result was integrated.
+
+        Returns:
+            The test cases the follow-up added to the population.
+        """
+        del covered_before
+        return []
 
     def _query_llm_repeatedly(
         self,

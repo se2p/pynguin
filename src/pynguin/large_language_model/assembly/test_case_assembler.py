@@ -242,6 +242,23 @@ class TestCaseAssembler:
             }
         return parameters
 
+    def needs_object_setup(self, target_callable: GenericCallableAccessibleObject) -> bool:
+        """Whether calling the callable needs an object that LOGOS builds from a template.
+
+        That is the case for an instance-method receiver and for every parameter that
+        is not a primitive with a known initial value.
+
+        Args:
+            target_callable: The callable.
+
+        Returns:
+            True if at least one setup parameter needs a template.
+        """
+        return any(
+            not self._is_injectable_primitive(param_type)
+            for param_type in self._get_setup_parameters(target_callable).values()
+        )
+
     def _receiver_context(
         self, param_name: str, target_callable: GenericCallableAccessibleObject
     ) -> dict[str, str] | None:

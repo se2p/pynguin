@@ -39,11 +39,70 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     import pynguin.ga.computations as ff
+    from pynguin.analyses.constants import ConstantProvider
+    from pynguin.analyses.module import TestCluster
     from pynguin.instrumentation.tracer import SubjectProperties
+    from pynguin.testcase.execution import AbstractTestCaseExecutor
+    from pynguin.testcase.testcase import TestCase
+    from pynguin.testcase.testfactory import TestFactory
 
 _logger = logging.getLogger(__name__)
 
 _CLONED_SEED_VALUE_MUTATION_PROBABILITY = 0.8
+
+
+def create_logos_assembler(
+    test_cluster: TestCluster,
+    executor: AbstractTestCaseExecutor,
+    subject_properties: SubjectProperties,
+    constant_provider: ConstantProvider,
+) -> TestCaseAssembler:
+    """Creates a LOGOS assembler with its own template generator and type cache.
+
+    Args:
+        test_cluster: The test cluster of the module under test.
+        executor: The executor that validates the assembled test cases.
+        subject_properties: The properties of the subject under test; its tracer is
+            paused during LLM calls.
+        constant_provider: The constant pool for RANDOM placeholder values.
+
+    Returns:
+        The assembler.
+    """
+    return TestCaseAssembler(
+        test_cluster=test_cluster,
+        template_manager=TemplateGenerator(tracer=subject_properties.instrumentation_tracer),
+        executor=executor,
+        placeholder_init=config.configuration.large_language_model.logos_placeholder_init,
+        constant_provider=constant_provider,
+    )
+
+
+def wrap_logos_test_cases(
+    test_cases: Iterable[TestCase | None],
+    test_factory: TestFactory,
+    fitness_functions: Iterable[ff.TestCaseFitnessFunction],
+) -> list[TestCaseChromosome]:
+    """Wraps assembled LOGOS test cases into chromosomes; empty ones are skipped.
+
+    Args:
+        test_cases: The assembled test cases.
+        test_factory: The test factory of the chromosomes.
+        fitness_functions: The fitness functions to add to every chromosome.
+
+    Returns:
+        The chromosomes.
+    """
+    functions = list(fitness_functions)
+    chromosomes: list[TestCaseChromosome] = []
+    for test_case in test_cases:
+        if test_case is None or test_case.size() == 0:
+            continue
+        chromosome = TestCaseChromosome(test_case=test_case, test_factory=test_factory)
+        for fitness_function in functions:
+            chromosome.add_fitness_function(fitness_function)
+        chromosomes.append(chromosome)
+    return chromosomes
 
 
 class _ReinsertionChromosomeFactory(cf.ChromosomeFactory[TestCaseChromosome]):
@@ -127,15 +186,11 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
             The assembler.
         """
         if self._assembler is None:
-            template_manager = TemplateGenerator(
-                tracer=self.subject_properties.instrumentation_tracer,
-            )
-            self._assembler = TestCaseAssembler(
-                test_cluster=self._test_cluster,
-                template_manager=template_manager,
-                executor=self._executor,
-                placeholder_init=config.configuration.large_language_model.logos_placeholder_init,
-                constant_provider=self.test_factory.constant_provider,
+            self._assembler = create_logos_assembler(
+                self._test_cluster,
+                self._executor,
+                self.subject_properties,
+                self.test_factory.constant_provider,
             )
         return self._assembler
 
@@ -182,20 +237,17 @@ class LogosDynaMOSAAlgorithm(DynaMOSAAlgorithm):
 
     def _wrap_test_cases(self, test_cases: list, population: list[TestCaseChromosome]) -> None:
         """Wraps generated test cases into chromosomes and adds them to the population."""
-        added_count = 0
-        for test_case in test_cases:
-            if test_case is not None and test_case.size() > 0:
-                chromosome = TestCaseChromosome(test_case=test_case, test_factory=self.test_factory)
-                for fitness_function in self.test_case_fitness_functions:
-                    chromosome.add_fitness_function(fitness_function)
-                population.append(chromosome)
-                added_count += 1
-
-        if added_count > 0:
+        chromosomes = wrap_logos_test_cases(
+            test_cases, self.test_factory, self.test_case_fitness_functions
+        )
+        if chromosomes:
+            population.extend(chromosomes)
             # Clones keep the untracked LLM tag of the statements, so that every
             # re-inserted copy starts a lineage of its own.
-            self._seed_pool.extend(chromosome.clone() for chromosome in population[-added_count:])
-            _logger.info("Successfully injected %d LOGOS seed(s) into the population.", added_count)
+            self._seed_pool.extend(chromosome.clone() for chromosome in chromosomes)
+            _logger.info(
+                "Successfully injected %d LOGOS seed(s) into the population.", len(chromosomes)
+            )
 
     def _enforce_llm_ratio(self, population: list[TestCaseChromosome]) -> list[TestCaseChromosome]:
         """Adjusts the number of LLM seeds to match the desired ratio."""

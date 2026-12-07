@@ -1427,6 +1427,19 @@ class LLMConfiguration:
     during breeding is replaced by a clone of a cached LOGOS seed with mutated primitive
     values.  Re-insertion needs no LLM call."""
 
+    logos_escalation_enabled: bool = False
+    """LLDYNAMOSA only. Whether a stall intervention whose test cases cover no new goal
+    is escalated to LOGOS: for the targeted callables that take a non-primitive
+    argument or receiver, LOGOS builds the objects from LLM setup templates and the
+    assembled test cases join the population.  Reuses ``logos_n_templates`` and
+    ``logos_placeholder_init``.  A callable whose escalation covered no new goal is
+    not escalated again."""
+
+    logos_escalation_max_callables: int = 1
+    """LLDYNAMOSA only. The maximum number of callables escalated to LOGOS per stall
+    intervention, see ``logos_escalation_enabled``.  Escalation runs on the search
+    thread, so this bounds the time one intervention can take."""
+
     max_concurrency: int = 5
     """The maximum number of concurrent LLM requests when using async mode."""
 

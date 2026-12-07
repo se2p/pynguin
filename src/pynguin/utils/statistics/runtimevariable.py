@@ -689,5 +689,12 @@ class RuntimeVariable(str, enum.Enum):
     # Number of cached LOGOS seeds re-inserted, mutated, during breeding
     LogosReinsertedSeeds = "LogosReinsertedSeeds"
 
+    # Number of callables LLDynaMOSA escalated to LOGOS after a stall query that
+    # covered no new goal
+    LogosEscalations = "LogosEscalations"
+
+    # Number of LOGOS seeds the escalations injected into the population
+    LogosEscalationSeeds = "LogosEscalationSeeds"
+
     def __repr__(self):
         return f"{self.name}"

@@ -87,6 +87,8 @@ def test_initialization():
         assert isinstance(algorithm.model, LLMAgent)
         assert algorithm._stall_intervention_count == 0
         assert algorithm._population == []
+        assert algorithm._logos_assembler is None
+        assert algorithm._logos_unhelpful == set()
 
 
 # ----------------------------------------------------------------------
@@ -99,7 +101,6 @@ def test_initialization():
 @pytest.mark.parametrize(
     "method_name",
     [
-        "__init__",
         "_enough_budget_for_llm",
         "_diagnose_targets",
         "_get_random_population",
@@ -506,3 +507,211 @@ def test_uncovered_goals_for_targeting_lists_only_active_uncovered_goals(lldynam
     ])
 
     assert list(lldynamosa_algorithm._uncovered_goals_for_targeting()) == [active_uncovered]
+
+
+def _escalation_config(mock_config, *, enabled=True, max_callables=1):
+    llm_config = mock_config.configuration.large_language_model
+    llm_config.logos_escalation_enabled = enabled
+    llm_config.logos_escalation_max_callables = max_callables
+    mock_config.configuration.module_name = "subject"
+    mock_config.configuration.project_path = "/project"
+    search_config = mock_config.configuration.search_algorithm
+    search_config.llm_blend_goal_crossovers = 0
+    search_config.llm_blend_mutants = 0
+    search_config.llm_blend_tournament_crossovers = 0
+
+
+def _logos_test_case():
+    test_case = MagicMock()
+    test_case.size.return_value = 2
+    return test_case
+
+
+@pytest.fixture
+def escalation(lldynamosa_algorithm):
+    """LLDynaMOSA after a stall query for two callables; LOGOS is stubbed.
+
+    Every assembled test case covers one more goal when it joins the population.
+    """
+    algorithm = lldynamosa_algorithm
+    algorithm.resources_left = MagicMock(return_value=True)
+    algorithm._enough_budget_for_llm = MagicMock(return_value=True)
+    algorithm._archive.covered_goals = []
+    algorithm._test_case_fitness_functions = [
+        MagicMock(**{"is_maximisation_function.return_value": False})
+    ]
+    first = MagicMock(spec=GenericCallableAccessibleObject)
+    second = MagicMock(spec=GenericCallableAccessibleObject)
+    algorithm._stall_targets = [first, second]
+    assembler = MagicMock()
+    assembler.needs_object_setup.return_value = True
+    assembler.assemble_test_cases.side_effect = lambda **_: [_logos_test_case()]
+    algorithm._goals_manager.update.side_effect = lambda chromosomes: (
+        algorithm._archive.covered_goals.extend(object() for _ in chromosomes)
+    )
+    with (
+        patch("pynguin.ga.algorithms.lldynamosaalgorithm.config") as mock_config,
+        patch("pynguin.ga.algorithms.llmosalgorithm.config", mock_config),
+        patch(
+            "pynguin.ga.algorithms.lldynamosaalgorithm.create_logos_assembler",
+            return_value=assembler,
+        ) as create,
+        patch(
+            "pynguin.ga.algorithms.lldynamosaalgorithm.get_module_context",
+            side_effect=lambda targets: f"context of {targets}",
+        ),
+        patch(
+            "pynguin.ga.algorithms.lldynamosaalgorithm.target_name",
+            side_effect=lambda gao: "first" if gao is first else "second",
+        ),
+    ):
+        _escalation_config(mock_config)
+        yield algorithm, mock_config, assembler, create, first, second
+
+
+def test_logos_escalation_disabled_does_nothing(escalation):
+    algorithm, mock_config, _, create, _, _ = escalation
+    _escalation_config(mock_config, enabled=False)
+
+    assert algorithm._after_stall_result(0) == []
+    create.assert_not_called()
+    assert algorithm._population == []
+
+
+def test_logos_escalation_skipped_when_stall_query_covered_new_goals(escalation):
+    algorithm, _, _, create, _, _ = escalation
+    algorithm._archive.covered_goals = [object()]
+
+    assert algorithm._after_stall_result(0) == []
+    create.assert_not_called()
+
+
+def test_logos_escalation_integrates_seeds_for_stalled_target(escalation):
+    algorithm, _, assembler, _, first, _ = escalation
+
+    seeds = algorithm._after_stall_result(0)
+
+    assert len(seeds) == 1
+    assert algorithm._population == seeds
+    algorithm._goals_manager.update.assert_called_once_with(seeds)
+    assert algorithm._lineage.root_of(seeds[0]) is not None
+    call = assembler.assemble_test_cases.call_args
+    assert call.kwargs["target_callable"] is first
+    assert call.kwargs["module_code"] == "context of ['first']"
+    assert call.kwargs["module_path"].endswith("subject.py")
+    assert _stat_value(RuntimeVariable.LogosEscalations) == 1
+    assert _stat_value(RuntimeVariable.LogosEscalationSeeds) == 1
+
+
+def test_logos_escalation_skips_primitive_only_targets(escalation):
+    algorithm, _, assembler, _, _, second = escalation
+    assembler.needs_object_setup.side_effect = lambda gao: gao is second
+
+    algorithm._after_stall_result(0)
+
+    assert [
+        call.kwargs["target_callable"] for call in assembler.assemble_test_cases.call_args_list
+    ] == [second]
+
+
+@pytest.mark.parametrize(("max_callables", "expected"), [(1, 1), (2, 2), (5, 2)])
+def test_logos_escalation_is_bounded_per_intervention(escalation, max_callables, expected):
+    algorithm, mock_config, assembler, _, _, _ = escalation
+    _escalation_config(mock_config, max_callables=max_callables)
+
+    algorithm._after_stall_result(0)
+
+    assert assembler.assemble_test_cases.call_count == expected
+
+
+def test_logos_escalation_stops_without_budget(escalation):
+    algorithm, _, assembler, _, _, _ = escalation
+    algorithm._enough_budget_for_llm.return_value = False
+
+    assert algorithm._after_stall_result(0) == []
+    assembler.assemble_test_cases.assert_not_called()
+
+
+def test_logos_escalation_skips_callables_whose_escalation_did_not_help(escalation):
+    algorithm, mock_config, assembler, create, first, second = escalation
+    _escalation_config(mock_config, max_callables=2)
+    assembler.assemble_test_cases.side_effect = lambda target_callable, **_: (
+        [_logos_test_case()] if target_callable is second else []
+    )
+
+    algorithm._after_stall_result(0)
+    algorithm._after_stall_result(len(algorithm._archive.covered_goals))
+
+    targets = [
+        call.kwargs["target_callable"] for call in assembler.assemble_test_cases.call_args_list
+    ]
+    # `first` gave nothing and is not escalated again; `second` helped and may be.
+    assert targets == [first, second, second]
+    # One assembler, and so one type knowledge cache, for the whole run.
+    create.assert_called_once()
+
+
+def test_logos_escalation_counts_seeds_without_new_goal_as_unhelpful(escalation):
+    algorithm, _, assembler, _, first, _ = escalation
+    algorithm._goals_manager.update.side_effect = None
+
+    seeds = algorithm._after_stall_result(0)
+
+    assert len(seeds) == 1
+    assert first in algorithm._logos_unhelpful
+    assert assembler.assemble_test_cases.call_count == 1
+
+
+def test_sync_stall_adds_escalation_seeds_to_back_off_check(lldynamosa_algorithm):
+    algorithm = lldynamosa_algorithm
+    stall_tests = [MagicMock(spec=tcc.TestCaseChromosome)]
+    seeds = [MagicMock(spec=tcc.TestCaseChromosome)]
+    algorithm._archive.covered_goals = [object(), object()]
+    algorithm._maybe_intervene_on_stall = MagicMock(return_value=stall_tests)
+    algorithm._after_stall_result = MagicMock(return_value=seeds)
+    tracker = MagicMock(last_length_of_covered_goals=2)
+    tracker.check_stall.return_value = True
+    algorithm._llm_query_strategy = MagicMock()
+    algorithm._llm_query_strategy.is_in_progress.return_value = False
+    with patch("pynguin.ga.algorithms.llmosalgorithm.config") as mock_config:
+        mock_config.configuration.large_language_model.call_llm_on_stall_detection = True
+        algorithm._handle_stall(tracker)
+
+    algorithm._after_stall_result.assert_called_once_with(2)
+    assert algorithm._back_off_check == (stall_tests + seeds, 2)
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_async_stall_result_is_followed_up(lldynamosa_algorithm, delivered):
+    algorithm = lldynamosa_algorithm
+    seeds = [MagicMock(spec=tcc.TestCaseChromosome)]
+    algorithm._after_stall_result = MagicMock(return_value=seeds)
+    algorithm._archive.covered_goals = [object()]
+    algorithm._inflight_purpose = CallPurpose.STALL
+    strategy = MagicMock()
+    strategy.is_in_progress.return_value = False
+    strategy.poll.return_value = LLMGeneration(chromosomes=[]) if delivered else None
+    algorithm._llm_query_strategy = strategy
+
+    algorithm._collect_background_result(MagicMock())
+
+    algorithm._after_stall_result.assert_called_once_with(1)
+    assert algorithm._back_off_check == (seeds, 1)
+
+
+def test_llmosa_after_stall_result_does_nothing():
+    with patch.object(LLMAgent, "__init__", return_value=None):
+        algorithm = LLMOSAAlgorithm()
+    assert algorithm._after_stall_result(0) == []
+
+
+def test_maybe_intervene_on_stall_remembers_targets(lldynamosa_algorithm):
+    mock_gao = MagicMock(spec=GenericCallableAccessibleObject)
+    lldynamosa_algorithm._select_uncovered_targets = MagicMock(return_value=({mock_gao: 0.0}, {}))
+    lldynamosa_algorithm._query_llm_for_targets = MagicMock(
+        return_value=LLMGeneration(chromosomes=[])
+    )
+
+    lldynamosa_algorithm._maybe_intervene_on_stall()
+
+    assert lldynamosa_algorithm._stall_targets == [mock_gao]
