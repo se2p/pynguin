@@ -208,14 +208,16 @@ class _RootNameCollector(cst.CSTVisitor):
         return False
 
     def visit_Attribute(self, node: cst.Attribute) -> bool:  # noqa: N802
-        chain = _dotted_chain(node)
-        if chain is not None:
-            # The root of an attribute chain is always *read*, even in an
-            # assignment target: ``obj.attr = x`` requires ``obj`` to already
-            # exist. Only a bare ``Name`` target is a pure write.
-            self.names.add(chain[0])
-            return False
-        return True
+        # ``node.attr`` is a member name, never a variable read, so only the
+        # base expression is visited (e.g. ``tree.body[i]`` in
+        # ``tree.body[i].value``). The base is always *read*, even in an
+        # assignment target: ``obj.attr = x`` requires ``obj`` to already
+        # exist. Only a bare ``Name`` target is a pure write.
+        saved = self._in_target
+        self._in_target = 0
+        node.value.visit(self)
+        self._in_target = saved
+        return False
 
     def visit_Subscript(self, node: cst.Subscript) -> bool:  # noqa: N802
         if self._in_target > 0:
@@ -458,6 +460,12 @@ class _LocalRenamer(cst.CSTTransformer):
 
     def __init__(self, rename: dict[str, str]) -> None:
         self._rename = rename
+
+    def leave_Attribute(  # noqa: N802
+        self, original_node: cst.Attribute, updated_node: cst.Attribute
+    ) -> cst.Attribute:
+        # ``attr`` is a member name, not a variable: keep it as written.
+        return updated_node.with_changes(attr=original_node.attr)
 
     def leave_Name(  # noqa: N802
         self, original_node: cst.Name, updated_node: cst.Name
@@ -949,7 +957,12 @@ class _SutReferenceNormalizer(cst.CSTTransformer):
     def leave_Attribute(  # noqa: N802
         self, original_node: cst.Attribute, updated_node: cst.Attribute
     ) -> cst.BaseExpression:
-        return self._replacements.pop(id(original_node), updated_node)
+        replacement = self._replacements.pop(id(original_node), None)
+        if replacement is not None:
+            return replacement
+        # On a base that is not a dotted chain (e.g. ``xs[0].baz``), ``attr``
+        # is a member name, not a SUT reference: keep it as written.
+        return updated_node.with_changes(attr=original_node.attr)
 
     def visit_Name(self, node: cst.Name) -> bool:  # noqa: N802
         replacement = self._resolve([node.value])
