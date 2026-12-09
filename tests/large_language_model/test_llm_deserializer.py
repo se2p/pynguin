@@ -474,6 +474,20 @@ def test_foo():
     assert "xs[0].copy" in result.test_case.to_code()
 
 
+def test_rebinding_does_not_rename_attribute_names(test_cluster):
+    code = """
+def test_foo():
+    real = 1
+    real = 2
+    z = 3
+    y = z.real
+    w = [z][0].real
+"""
+    code_out = _deserialize_function(code, test_cluster).test_case.to_code()
+    assert "y = z.real" in code_out
+    assert "w = [z][0].real" in code_out
+
+
 def test_statement_with_lambda_argument_is_admitted(test_cluster):
     code = """
 def test_foo():
@@ -1448,6 +1462,15 @@ def test_normalize_sut_references_handles_relative_imports():
     assert "from . import unix" not in code
     assert "from tzlocal import unix" not in code
     assert "res = unix_.get_localzone()" in code
+
+
+def test_normalize_sut_references_keeps_attribute_names_on_complex_bases():
+    module = cst.parse_module(
+        "from foo.bar import baz\nx = baz(1)\ny = [x][0].baz\nz = baz(2).baz\n"
+    )
+    code = normalize_sut_references(module, "foo.bar", "bar_").code
+    assert "y = [x][0].baz\n" in code
+    assert "z = bar_.baz(2).baz\n" in code
 
 
 def test_integration_submodule_package_deserialization(monkeypatch):
