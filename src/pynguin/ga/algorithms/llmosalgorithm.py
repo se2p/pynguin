@@ -175,14 +175,37 @@ def enough_budget_for_llm(stopping_conditions: Iterable[StoppingCondition]) -> b
 
 
 @dataclasses.dataclass
-class _Repair:
-    """An answer to a stall or producer query whose failing test cases await repair.
+class _Answer:
+    """The answer to one stall or producer query, over all its calls and repairs.
 
-    An answer is one LLM call together with the repair calls made for it.
+    A multi-query stall sends one call per query, all with the same prompt; the answer
+    ends when the last of them is repaired, and only then counts for its targets.
     """
 
     origin: CallPurpose
-    """The purpose of the query the answer belongs to: STALL or PRODUCER."""
+    """The purpose of the query: STALL or PRODUCER."""
+    targets: list[str]
+    """The targets the query asked for."""
+    open_calls: int
+    """How many of its calls still await their last repair."""
+    worked: bool = False
+    """Whether a test case of the answer ran without exception or timeout."""
+    failing: list[tcc.TestCaseChromosome] = dataclasses.field(default_factory=list)
+    """The test cases that still failed after the last repair of each ended call."""
+    covered_before: int | None = None
+    """For a stall answer whose follow-up waits for its repairs: the number of goals
+    covered before the stall result was integrated."""
+
+
+@dataclasses.dataclass
+class _Repair:
+    """A call of a stall or producer answer whose failing test cases await repair.
+
+    A call is one LLM call together with the repair calls made for it.
+    """
+
+    answer: _Answer
+    """The answer the call belongs to."""
     generation: LLMGeneration
     """The last generation of the answer, whose conversation a repair continues."""
     failing: list[tcc.TestCaseChromosome]
@@ -192,7 +215,7 @@ class _Repair:
     goals: frozenset[ff.FitnessFunction]
     """The uncovered goals the query aimed at, to recognise a stale repair."""
     worked: bool
-    """Whether a test case of the answer ran without exception or timeout."""
+    """Whether a test case of the call ran without exception or timeout."""
 
 
 class _StallTracker:
@@ -293,6 +316,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # be repaired, oldest first, and the one whose repair is in flight.
         self._repairs: list[_Repair] = []
         self._inflight_repair: _Repair | None = None
+        # The answer of the stall query whose result was just integrated, until the
+        # stall's follow-up is decided.
+        self._stall_answer: _Answer | None = None
         # Why the answers for a target failed, for its next prompt and the back-off.
         self._target_failures = TargetFailureMemory(llm_config.llm_target_failure_limit)
         self._problem_cards = ProblemCardBuilder(
@@ -517,7 +543,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                     if llm_chromosomes is not None:
                         llm_chromosomes = [
                             *llm_chromosomes,
-                            *self._after_stall_result(current_covered),
+                            *self._after_stall_answer(current_covered),
                         ]
                         self._back_off_check = (llm_chromosomes, current_covered)
                     if self._inflight_purpose is None:
@@ -566,7 +592,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if pending is not None and pending.chromosomes:
             integrated = self._use_background_result(purpose, pending, targeted_goals)
         if finished and purpose is CallPurpose.STALL:
-            integrated = [*integrated, *self._after_stall_result(covered_before)]
+            integrated = [*integrated, *self._after_stall_answer(covered_before)]
             # A dropped, empty or failed result has no test case that can stay: the
             # query did not help unless the coverage grows anyway, as in SYNC mode.
             self._back_off_check = (integrated, covered_before)
@@ -692,15 +718,17 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             if origin is CallPurpose.STALL
             else RuntimeVariable.LLMProducerTestsFailing
         )
-        for call in generation.calls:
-            if not call.chromosomes:
-                continue
+        calls = [call for call in generation.calls if call.chromosomes]
+        answer = _Answer(origin=origin, targets=generation.targets, open_calls=len(calls))
+        if origin is CallPurpose.STALL:
+            self._stall_answer = answer
+        for call in calls:
             working = self._filter_working_test_cases(call.chromosomes)
             failing = _without(call.chromosomes, working)
             count(failing_variable, len(failing))
             self._follow_up(
                 _Repair(
-                    origin=origin,
+                    answer=answer,
                     generation=call,
                     failing=failing,
                     known={chromosome.test_case for chromosome in call.chromosomes},
@@ -727,15 +755,39 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._finish_answer(repair)
 
     def _finish_answer(self, repair: _Repair) -> None:
+        """Ends a call of an answer; the last call ends the answer.
+
+        Once all its calls ended, remembers for the answer's targets whether all its
+        test cases failed, and runs the follow-up of a stall answer that waited for its
+        repairs.
+
+        Args:
+            repair: The call, after its last repair.
+        """
+        answer = repair.answer
+        answer.worked = answer.worked or repair.worked
+        answer.failing.extend(repair.failing)
+        answer.open_calls -= 1
+        if answer.open_calls > 0:
+            return
+        self._record_answer(answer)
+        if answer.covered_before is not None:
+            seeds = self._after_stall_result(answer.covered_before)
+            if seeds and self._back_off_check is not None:
+                # The follow-up belongs to the stall query that is checked.
+                stall_chromosomes, covered_before = self._back_off_check
+                self._back_off_check = ([*stall_chromosomes, *seeds], covered_before)
+
+    def _record_answer(self, answer: _Answer) -> None:
         """Remembers for the answer's targets whether all its test cases failed.
 
         Args:
-            repair: The answer, after its last repair.
+            answer: The answer, after the last repair of each of its calls.
         """
-        failure = None if repair.worked else describe_common_failure(repair.failing)
-        if failure is None and not repair.worked:
+        failure = None if answer.worked else describe_common_failure(answer.failing)
+        if failure is None and not answer.worked:
             return  # Nothing was executed: the answer tells nothing about the targets.
-        backed_off = self._target_failures.record_answer(repair.generation.targets, failure)
+        backed_off = self._target_failures.record_answer(answer.targets, failure)
         for target in backed_off:
             self._logger.info(
                 "Backing off from target %s: the LLM tests for it keep failing (%s).",
@@ -763,7 +815,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             repair = self._repairs.pop(0)
             count(
                 RuntimeVariable.LLMStallRepairCalls
-                if repair.origin is CallPurpose.STALL
+                if repair.answer.origin is CallPurpose.STALL
                 else RuntimeVariable.LLMProducerRepairCalls
             )
             generation = self._dispatch_llm_query(
@@ -774,7 +826,6 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             )
             if generation is None:
                 self._inflight_repair = repair
-                self._inflight_goals = repair.goals
                 return
             self._use_repaired(repair, generation)
 
@@ -844,11 +895,11 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._update_goals_with(working)
             count(
                 RuntimeVariable.LLMStallTestsRepaired
-                if repair.origin is CallPurpose.STALL
+                if repair.answer.origin is CallPurpose.STALL
                 else RuntimeVariable.LLMProducerTestsRepaired,
                 len(working),
             )
-            if repair.origin is CallPurpose.STALL and self._back_off_check is not None:
+            if repair.answer.origin is CallPurpose.STALL and self._back_off_check is not None:
                 # The repaired test cases belong to the stall query that is checked.
                 stall_chromosomes, covered_before = self._back_off_check
                 self._back_off_check = ([*stall_chromosomes, *working], covered_before)
@@ -1464,6 +1515,25 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._integrate_llm_chromosomes(generation.chromosomes)
             count(RuntimeVariable.LLMStallTestsPublished, len(generation.chromosomes))
         return generation.chromosomes
+
+    def _after_stall_answer(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
+        """Runs the follow-up of a stall result, or defers it until it is repaired.
+
+        A follow-up such as the LOGOS escalation looks at whether the stall answer
+        covered a new goal, which its repairs may still change: while some of its
+        calls await repair, the follow-up runs when the last of them ends.
+
+        Args:
+            covered_before: The number of covered goals before the result was integrated.
+
+        Returns:
+            The test cases the follow-up added to the population now.
+        """
+        answer, self._stall_answer = self._stall_answer, None
+        if answer is not None and answer.open_calls > 0:
+            answer.covered_before = covered_before
+            return []
+        return self._after_stall_result(covered_before)
 
     def _after_stall_result(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
         """Follows up on the result of a stall query once it has been integrated.

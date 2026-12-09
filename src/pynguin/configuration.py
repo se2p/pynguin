@@ -1486,8 +1486,9 @@ class LLMConfiguration:
     llm_target_failure_limit: int = 2
     """After this many answers in a row to stall or continuous-producer queries
     whose test cases all failed for a target callable (after their repairs), the
-    target is not queried again until its coverage changes.  The failure of the last
-    such answer is shown in the next prompt for the target either way.  ``0`` never
+    target is not queried again until its coverage changes.  The queries of one stall
+    (``llm_queries_per_stall``) count as one answer.  The failure of the last such
+    answer is shown in the next prompt for the target either way.  ``0`` never
     backs off."""
 
     enrich_constant_pool: bool = False

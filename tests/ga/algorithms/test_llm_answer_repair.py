@@ -221,7 +221,7 @@ def test_repaired_stall_tests_count_for_the_back_off_check(algorithm):
 
 def _repair(origin, *failing, worked=False, goals=frozenset()):
     return llmosa_module._Repair(
-        origin=origin,
+        answer=llmosa_module._Answer(origin=origin, targets=[TARGET], open_calls=1),
         generation=_answer(*failing),
         failing=list(failing),
         known={chromosome.test_case for chromosome in failing},
@@ -248,6 +248,77 @@ def test_each_query_of_a_stall_is_repaired_in_its_own_conversation(algorithm, mo
 
     assert [call.args[0] for call in repair.call_args_list] == [first_answer, second_answer]
     assert len(algorithm._population) == 4
+
+
+def test_a_multi_query_stall_counts_once_for_its_targets(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
+    monkeypatch.setattr(config.configuration.large_language_model, "repair_attempts", 0)
+    monkeypatch.setattr(config.configuration.large_language_model, "llm_queries_per_stall", 3)
+    algorithm._llm_query_strategy = SyncLLMQueryStrategy()
+    algorithm._query_llm_for_targets = MagicMock(
+        side_effect=[_answer(_chromosome(fails=True)) for _ in range(3)]
+    )
+
+    algorithm._maybe_intervene_on_stall()
+
+    assert algorithm._target_failures.failures_recorded == 1
+    assert not algorithm._target_failures.is_backed_off(TARGET)
+    assert algorithm._target_failures.last_failure(TARGET) is not None
+
+
+def test_a_multi_query_stall_counts_as_working_if_one_query_worked(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
+    monkeypatch.setattr(config.configuration.large_language_model, "repair_attempts", 0)
+    monkeypatch.setattr(config.configuration.large_language_model, "llm_queries_per_stall", 2)
+    algorithm._llm_query_strategy = SyncLLMQueryStrategy()
+    algorithm._query_llm_for_targets = MagicMock(
+        side_effect=[_answer(_chromosome(fails=True)), _answer(_chromosome())]
+    )
+
+    algorithm._maybe_intervene_on_stall()
+
+    assert algorithm._target_failures.failures_recorded == 0
+
+
+def test_the_stall_follow_up_waits_for_the_repairs_of_the_answer(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "call_llm_on_stall_detection", True
+    )
+    repaired = _chromosome()
+    _repair_returns(algorithm, _answer(repaired, repairs_used=1))
+    algorithm._llm_query_strategy = SyncLLMQueryStrategy()
+    algorithm._query_llm_for_targets = MagicMock(return_value=_answer(_chromosome(fails=True)))
+    seed = _chromosome()
+    follow_ups = []
+
+    def after_stall_result(covered_before):
+        follow_ups.append((covered_before, len(algorithm._population)))
+        return [seed]
+
+    algorithm._after_stall_result = after_stall_result
+    tracker = MagicMock()
+    tracker.check_stall.return_value = True
+    tracker.last_length_of_covered_goals = 0
+
+    algorithm._poll_and_handle_stall(tracker)
+
+    # Run once, after the repaired test case joined the population.
+    assert follow_ups == [(0, 2)]
+    stall_chromosomes, _ = algorithm._back_off_check
+    assert stall_chromosomes[-2:] == [repaired, seed]
+
+
+def test_the_stall_follow_up_runs_at_once_without_repairs(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
+    algorithm._llm_query_strategy = SyncLLMQueryStrategy()
+    algorithm._query_llm_for_targets = MagicMock(return_value=_answer(_chromosome()))
+    algorithm._after_stall_result = MagicMock(return_value=[])
+
+    algorithm._maybe_intervene_on_stall()
+
+    assert algorithm._after_stall_answer(5) == []
+    algorithm._after_stall_result.assert_called_once_with(5)
 
 
 def test_a_repair_that_still_fails_is_repaired_again_up_to_the_attempts(algorithm):
