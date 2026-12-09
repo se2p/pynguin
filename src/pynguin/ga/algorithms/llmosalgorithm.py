@@ -541,6 +541,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                     if not deferred and not self._inflight_skip_counted:
                         count(RuntimeVariable.LLMStallSkippedInFlight)
                         self._inflight_skip_counted = True
+                elif self._back_off_check is not None:
+                    # The last stall query waited for its repairs and is checked in the
+                    # next poll: its back-off must apply before the next stall query.
+                    pass
                 else:
                     llm_chromosomes = self._maybe_intervene_on_stall()
                     if llm_chromosomes is not None:

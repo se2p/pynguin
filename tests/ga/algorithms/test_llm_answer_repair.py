@@ -340,6 +340,35 @@ def test_the_async_back_off_check_waits_for_the_repairs_of_the_stall_answer(algo
     assert algorithm._back_off_check is None
 
 
+def test_a_stall_due_after_the_last_repair_waits_for_the_back_off_check(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "call_llm_on_stall_detection", True
+    )
+    _repair_returns(algorithm, _answer(_chromosome(fails=True), repairs_used=2))
+    strategy = _ControlledStrategy()
+    algorithm._llm_query_strategy = strategy
+    algorithm._query_llm_for_targets = MagicMock(return_value=_answer(_chromosome(fails=True)))
+    algorithm._after_stall_result = MagicMock(return_value=[])
+    tracker = MagicMock()
+    # The repairs outlast the plateau: the next stall is due when the last one arrives.
+    tracker.check_stall.side_effect = [True, False, True, True]
+    tracker.last_length_of_covered_goals = 0
+
+    algorithm._poll_and_handle_stall(tracker)  # sends the stall query
+    _deliver(algorithm, strategy, tracker)  # its answer fails; the repair is sent
+    algorithm._population = []  # no test case of the stall answer survives
+    _deliver(algorithm, strategy, tracker)  # the repair still fails
+
+    assert strategy.dispatched == 2
+    tracker.back_off.assert_not_called()
+
+    algorithm._poll_and_handle_stall(tracker)  # the check backs off, then the stall query
+
+    tracker.back_off.assert_called_once()
+    assert strategy.dispatched == 3
+
+
 def test_the_stall_follow_up_runs_at_once_without_repairs(algorithm, monkeypatch):
     monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
     algorithm._llm_query_strategy = SyncLLMQueryStrategy()
