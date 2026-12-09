@@ -759,3 +759,29 @@ def test_environment_barrier_for_a_property_read(property_targets_by_key):
     )
 
     assert [card.type for card in cards] == [ProblemCardType.ENVIRONMENT_BARRIER]
+
+
+@pytest.mark.parametrize(
+    ("key", "use"),
+    [
+        (("fahrenheit", "getter"), "make a read of `obj.fahrenheit` directly"),
+        (("celsius", "setter"), "make an assignment to `obj.celsius` directly"),
+    ],
+)
+def test_unreached_property_asks_for_a_read_or_assignment(property_targets_by_key, key, use):
+    target = property_targets_by_key[key]
+    function = target.callable
+    start, end = _range(function)
+
+    cards = extract_unreached_callable(
+        _context(
+            target,
+            function,
+            line_annotations=[_annotation(start, 1, 0), _annotation(end, 1, 0)],
+        )
+    )
+
+    assert [card.type for card in cards] == [ProblemCardType.UNREACHED_CALLABLE]
+    assert use in cards[0].text
+    assert "invoke" not in cards[0].text
+    assert "call" not in cards[0].text

@@ -209,7 +209,7 @@ def _is_standard_library(raw: type, target: GenericCallableAccessibleObject) -> 
 
 
 def _target_use(target: GenericCallableAccessibleObject) -> str:
-    """How a test uses a target, as the reachability card asks for it.
+    """How a test uses a target, as the reachability and unreached cards ask for it.
 
     Args:
         target: The target.
@@ -248,15 +248,18 @@ def extract_unreached_callable(context: ProblemCardContext) -> list[ProblemCard]
             total += annotation.total.existing
     if total == 0 or covered > 0:
         return []
-    return [
-        ProblemCard(
-            ProblemCardType.UNREACHED_CALLABLE,
-            context.target,
-            None,
-            "never reached; the setup likely fails before the call is made -- "
-            "construct valid inputs/state and invoke it directly",
+    if isinstance(context.target, PropertyTarget):
+        # A property is not called, so do not ask for a call of it.
+        text = (
+            "never reached -- construct valid inputs/state and make "
+            f"{_target_use(context.target)} directly"
         )
-    ]
+    else:
+        text = (
+            "never reached; the setup likely fails before the call is made -- "
+            "construct valid inputs/state and invoke it directly"
+        )
+    return [ProblemCard(ProblemCardType.UNREACHED_CALLABLE, context.target, None, text)]
 
 
 def extract_branch_polarity_gap(context: ProblemCardContext) -> list[ProblemCard]:
