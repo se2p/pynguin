@@ -138,6 +138,16 @@ def test_describe_lists_goals_then_hints():
     ]
 
 
+def test_describe_ends_with_the_previous_failure():
+    diagnosis = TargetDiagnosis(previous_failure="`x = f()` raised KeyError: 'a'")
+
+    assert bool(diagnosis)
+    assert describe(diagnosis) == [
+        "Your last tests for it all failed: `x = f()` raised KeyError: 'a' -- "
+        "fix this setup instead of repeating it"
+    ]
+
+
 def test_empty_diagnosis_is_falsy():
     assert not TargetDiagnosis()
     assert not TargetDiagnosis(omitted_goals=1)

@@ -103,6 +103,18 @@ class LLMGeneration:
     targets: list[str] = dataclasses.field(default_factory=list)
     repairs_used: int = 0
     """How many repair calls were made for the original call so far."""
+    parts: tuple[LLMGeneration, ...] = ()
+    """The generations of the single calls that a combined result was merged from,
+    each with its own conversation; empty if the generation comes from one call."""
+
+    @property
+    def calls(self) -> tuple[LLMGeneration, ...]:
+        """The generations of the single calls behind this one.
+
+        Returns:
+            The parts of a combined result, otherwise this generation alone.
+        """
+        return self.parts or (self,)
 
 
 def _track_statement_ratio(result: DeserializationResult) -> None:

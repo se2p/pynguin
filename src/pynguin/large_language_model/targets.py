@@ -45,6 +45,8 @@ class TargetDiagnosis:
             lists above to keep the prompt short.
         population_tests: Tests of the population that come close to covering the
             callable, which the prompt shows for the LLM to extend.
+        previous_failure: How the LLM tests of the last answer for the callable
+            failed, if all of them did.
     """
 
     cards: tuple[ProblemCard, ...] = ()
@@ -52,16 +54,21 @@ class TargetDiagnosis:
     missing_branches: tuple[tuple[int, bool], ...] = ()
     omitted_goals: int = 0
     population_tests: tuple[PopulationTest, ...] = ()
+    previous_failure: str | None = None
 
     def __bool__(self) -> bool:
         """Whether the diagnosis tells the LLM anything.
 
         Returns:
-            ``True`` if it has a problem card or a population test, or lists an
-            uncovered goal.
+            ``True`` if it has a problem card, a population test or a previous
+            failure, or lists an uncovered goal.
         """
         return bool(
-            self.cards or self.uncovered_lines or self.missing_branches or self.population_tests
+            self.cards
+            or self.uncovered_lines
+            or self.missing_branches
+            or self.population_tests
+            or self.previous_failure
         )
 
 
@@ -315,4 +322,9 @@ def describe(diagnosis: TargetDiagnosis) -> list[str]:
     if diagnosis.omitted_goals:
         described.append(f"... and {diagnosis.omitted_goals} more uncovered goals")
     described.extend(f"Hint: {card.text}" for card in diagnosis.cards)
+    if diagnosis.previous_failure:
+        described.append(
+            f"Your last tests for it all failed: {diagnosis.previous_failure} -- "
+            "fix this setup instead of repeating it"
+        )
     return described

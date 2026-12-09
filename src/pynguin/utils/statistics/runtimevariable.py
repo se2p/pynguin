@@ -430,6 +430,32 @@ class RuntimeVariable(str, enum.Enum):
     # Number of test cases from continuous-producer LLM queries added to the population
     LLMProducerTestsPublished = "LLMProducerTestsPublished"
 
+    # Number of repair calls sent for failing test cases of continuous-producer answers
+    LLMProducerRepairCalls = "LLMProducerRepairCalls"
+
+    # Number of test cases of continuous-producer answers that raised or timed out when
+    # first executed, before any repair
+    LLMProducerTestsFailing = "LLMProducerTestsFailing"
+
+    # Number of repaired test cases of continuous-producer answers that ran cleanly
+    # and were added to the population
+    LLMProducerTestsRepaired = "LLMProducerTestsRepaired"
+
+    # Number of repair calls sent for failing test cases of stall answers
+    LLMStallRepairCalls = "LLMStallRepairCalls"
+
+    # Number of test cases of stall answers that raised or timed out when first
+    # executed, before any repair
+    LLMStallTestsFailing = "LLMStallTestsFailing"
+
+    # Number of repaired test cases of stall answers that ran cleanly and were added
+    # to the population
+    LLMStallTestsRepaired = "LLMStallTestsRepaired"
+
+    # Number of times a target callable was backed off because the LLM answers for it
+    # kept failing (``llm_target_failure_limit``)
+    LLMTargetsBackedOffFailing = "LLMTargetsBackedOffFailing"
+
     # Number of LLM calls asking the LLM to repair one of its responses during the search
     LLMRepairCalls = "LLMRepairCalls"
 

@@ -1475,12 +1475,21 @@ class LLMConfiguration:
 
     repair_attempts: int = 0
     """How often an LLM response produced during the search (initial population,
-    uncovered targets, stall queries) is sent back for repair.  A repair is asked for
-    in the same conversation, with the error, when the response cannot be parsed,
+    uncovered targets, stall and continuous-producer queries) is sent back for
+    repair.  A repair is asked for in the same conversation, with the error, when
+    the response cannot be parsed,
     all its statements are dropped, or (where Pynguin executes the LLM tests before
     using them) some of the resulting tests raise or time out; then only those
     tests are sent back.  Repair calls count against the search
     budget.  ``0`` disables repair."""
+
+    llm_target_failure_limit: int = 2
+    """After this many answers in a row to stall or continuous-producer queries
+    whose test cases all failed for a target callable (after their repairs), the
+    target is not queried again until its coverage changes.  The failure of the last
+    such answer is shown in the next prompt for the target either way.  ``0`` never
+    backs off."""
+
     enrich_constant_pool: bool = False
     """Whether to ask the LLM, once before the search iterations start, for typed
     literals (int, float, str, bytes) that are relevant to the module under test and

@@ -120,7 +120,15 @@ def _quote(text: str) -> str:
     return text if len(text) <= _MAX_QUOTE else text[: _MAX_QUOTE - 3] + "..."
 
 
-def _describe_exception(exception: BaseException) -> str:
+def describe_exception(exception: BaseException) -> str:
+    """Describes an exception by its type and its shortened message.
+
+    Args:
+        exception: The exception.
+
+    Returns:
+        ``Type: message``, or only the type if the message is empty or unreadable.
+    """
     name = type(exception).__name__
     # The exception comes from the subject under test, whose __str__ may raise.
     try:
@@ -130,7 +138,15 @@ def _describe_exception(exception: BaseException) -> str:
     return f"{name}: {_quote(message)}" if message else name
 
 
-def _statement_code(statement: Statement) -> str:
+def statement_code(statement: Statement) -> str:
+    """The shortened source code of a statement.
+
+    Args:
+        statement: The statement.
+
+    Returns:
+        Its code on one line, shortened to a quote.
+    """
     return _quote(cst.Module(body=[]).code_for_node(statement.node))
 
 
@@ -270,7 +286,7 @@ def extract_exception_barrier(context: ProblemCardContext) -> list[ProblemCard]:
         if failed_at is None or failed_at >= position:
             return []  # One test reaches the call, so the setup can work.
         statement = test_case.get_statement(failed_at)
-        barriers[_statement_code(statement), _describe_exception(result.exceptions[failed_at])] += 1
+        barriers[statement_code(statement), describe_exception(result.exceptions[failed_at])] += 1
     if not barriers:
         return []
     (code, exception), _ = barriers.most_common(1)[0]
@@ -505,7 +521,7 @@ def extract_environment_barrier(context: ProblemCardContext) -> list[ProblemCard
                 and isinstance(exception, OSError)
                 and test_case.get_statement(failed_at).accessible is context.target
             ):
-                errors[_describe_exception(exception)] += 1
+                errors[describe_exception(exception)] += 1
     if not errors:
         return []
     error = errors.most_common(1)[0][0]
@@ -709,7 +725,7 @@ def extract_state_diversification(context: ProblemCardContext) -> list[ProblemCa
     ):
         return []
     test_case, _, position = calls[0]
-    example = _statement_code(test_case.get_statement(position))
+    example = statement_code(test_case.get_statement(position))
     return [
         ProblemCard(
             ProblemCardType.STATE_DIVERSIFICATION,
