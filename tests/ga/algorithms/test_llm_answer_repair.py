@@ -309,6 +309,37 @@ def test_the_stall_follow_up_waits_for_the_repairs_of_the_answer(algorithm, monk
     assert stall_chromosomes[-2:] == [repaired, seed]
 
 
+def test_the_async_back_off_check_waits_for_the_repairs_of_the_stall_answer(algorithm, monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
+    monkeypatch.setattr(
+        config.configuration.large_language_model, "call_llm_on_stall_detection", True
+    )
+    failing = _chromosome(fails=True)
+    repaired = _chromosome()
+    _repair_returns(algorithm, _answer(repaired, repairs_used=1))
+    strategy = _ControlledStrategy()
+    algorithm._llm_query_strategy = strategy
+    algorithm._query_llm_for_targets = MagicMock(return_value=_answer(failing))
+    algorithm._after_stall_result = MagicMock(return_value=[])
+    tracker = MagicMock()
+    tracker.check_stall.side_effect = [True] + [False] * 10
+    tracker.last_length_of_covered_goals = 0
+
+    algorithm._poll_and_handle_stall(tracker)  # sends the stall query
+    _deliver(algorithm, strategy, tracker)  # its answer fails; the repair is sent
+    algorithm._population = []  # the failing test case did not survive
+    algorithm._poll_and_handle_stall(tracker)  # the repair is still in flight
+
+    tracker.back_off.assert_not_called()
+    assert algorithm._back_off_check is not None
+
+    _deliver(algorithm, strategy, tracker)  # the repaired test case joins
+    algorithm._poll_and_handle_stall(tracker)  # the stall query is checked now
+
+    tracker.back_off.assert_not_called()
+    assert algorithm._back_off_check is None
+
+
 def test_the_stall_follow_up_runs_at_once_without_repairs(algorithm, monkeypatch):
     monkeypatch.setattr(config.configuration.large_language_model, "async_producer", False)
     algorithm._llm_query_strategy = SyncLLMQueryStrategy()

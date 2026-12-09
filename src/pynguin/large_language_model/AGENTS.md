@@ -69,7 +69,7 @@ The LLM integration provides AI-assisted test generation capabilities:
   repaired in their own conversation (`repair_attempts`), the repair call running in the
   background as a `CallPurpose.REPAIR` query. The calls of one query form one `_Answer`,
   which counts once for its targets when its last repair ends; a stall's follow-up
-  (`_after_stall_result`, e.g. LOGOS escalation) waits for it. Counters: `LLM{Producer,Stall}TestsFailing`,
+  (`_after_stall_result`, e.g. LOGOS escalation) and its back-off check wait for it. Counters: `LLM{Producer,Stall}TestsFailing`,
   `...RepairCalls`, `...TestsRepaired`.
 - **Target failures** (`target_failures.py`): `TargetFailureMemory` keeps the failure of the
   last all-failing answer per target (shown as `TargetDiagnosis.previous_failure` in the

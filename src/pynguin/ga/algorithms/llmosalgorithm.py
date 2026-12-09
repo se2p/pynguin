@@ -302,6 +302,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
+        # The answer of that stall query while some of its calls await repair: the
+        # check waits for them, since the repaired test cases may still help.
+        self._back_off_answer: _Answer | None = None
         # The callables the last stall query asked for, for the follow-up of its result.
         self._stall_targets: list[GenericCallableAccessibleObject] = []
         # Lineages of injected LLM test cases, for blending, elitism and statistics.
@@ -914,6 +917,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         CodaMOSA, the query did not help if none of its test cases stayed in the
         population; a coverage gain since the query also counts as help, since the
         mutants of these test cases cannot be told apart from other offspring.
+        While some calls of the stall answer await repair, the check waits for them.
 
         Args:
             stall_tracker: State tracker for stall detection.
@@ -921,6 +925,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         """
         if self._back_off_check is None:
             return
+        if self._back_off_answer is not None and self._back_off_answer.open_calls > 0:
+            return  # Checked in the first poll after the stall answer's last repair.
+        self._back_off_answer = None
         llm_chromosomes, covered_before = self._back_off_check
         self._back_off_check = None
         kept = {id(chromosome) for chromosome in self._population}
@@ -1532,7 +1539,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         answer, self._stall_answer = self._stall_answer, None
         if answer is not None and answer.open_calls > 0:
             answer.covered_before = covered_before
+            self._back_off_answer = answer
             return []
+        self._back_off_answer = None
         return self._after_stall_result(covered_before)
 
     def _after_stall_result(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
