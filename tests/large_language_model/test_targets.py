@@ -272,11 +272,11 @@ def _statements(*lines: tuple[str, type | None]) -> list[Statement]:
     statements = []
     for code, bound_type in lines:
         node = cst.parse_statement(code)
-        assert isinstance(node, cst.SimpleStatementLine)
-        small = node.body[0]
         bound = None
-        if isinstance(small, cst.Assign) and isinstance(small.targets[0].target, cst.Name):
-            bound = small.targets[0].target.value
+        if isinstance(node, cst.SimpleStatementLine):
+            small = node.body[0]
+            if isinstance(small, cst.Assign) and isinstance(small.targets[0].target, cst.Name):
+                bound = small.targets[0].target.value
         statements.append(Statement(node=node, bound_variable=bound, bound_type=bound_type))
     return statements
 
@@ -290,6 +290,16 @@ def _statements(*lines: tuple[str, type | None]) -> list[Statement]:
         ("float_0 = temperature_0.fahrenheit", int, False),
         ("float_0 = temperature_0.celsius", properties.Temperature, False),
         ("temperature_0.fahrenheit = 1.0", properties.Temperature, False),
+        ("assert temperature_0.fahrenheit == 33.8", properties.Temperature, True),
+        ("assert temperature_0.fahrenheit == 33.8", int, False),
+        ("float_0 = round(temperature_0.fahrenheit)", properties.Temperature, True),
+        (
+            "with pytest.raises(ValueError):\n    temperature_0.fahrenheit\n",
+            properties.Temperature,
+            True,
+        ),
+        ("temperature_0.fahrenheit += 1.0", properties.Temperature, True),
+        ("del temperature_0.fahrenheit", properties.Temperature, False),
     ],
 )
 def test_accesses_target_counts_a_read_of_a_property_getter(
@@ -305,6 +315,10 @@ def test_accesses_target_counts_a_read_of_a_property_getter(
     [
         ("temperature_0.celsius = 1.0", True),
         ("float_0 = temperature_0.celsius", False),
+        ("assert temperature_0.celsius == 1.0", False),
+        ("temperature_0.celsius += 1.0", True),
+        ("float_0 = temperature_0.celsius = 1.0", True),
+        ("with pytest.raises(ValueError):\n    temperature_0.celsius = -300.0\n", True),
     ],
 )
 def test_accesses_target_counts_an_assignment_to_a_property_setter(

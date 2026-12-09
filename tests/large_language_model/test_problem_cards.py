@@ -729,3 +729,33 @@ def test_no_reachability_barrier_when_a_test_reads_the_property(property_targets
         )
         == []
     )
+
+
+def test_no_reachability_barrier_when_a_test_asserts_on_the_property(property_targets_by_key):
+    getter = property_targets_by_key["fahrenheit", "getter"]
+    asserting = _execution(
+        _statement("temperature_0 = Temperature(3.0)", bound_type=Temperature),
+        _statement("assert temperature_0.fahrenheit == 37.4"),
+    )
+
+    assert (
+        extract_reachability_barrier(
+            _context(getter, Temperature.fahrenheit.fget, executions=[asserting])
+        )
+        == []
+    )
+
+
+def test_environment_barrier_for_a_property_read(property_targets_by_key):
+    getter = property_targets_by_key["fahrenheit", "getter"]
+    failing_read = _execution(
+        _statement("temperature_0 = Temperature(3.0)", bound_type=Temperature),
+        _statement("float_0 = temperature_0.fahrenheit", bound_type=float),
+        raised={1: FileNotFoundError(2, "No such file or directory")},
+    )
+
+    cards = extract_environment_barrier(
+        _context(getter, Temperature.fahrenheit.fget, executions=[failing_read])
+    )
+
+    assert [card.type for card in cards] == [ProblemCardType.ENVIRONMENT_BARRIER]

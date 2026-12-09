@@ -537,7 +537,7 @@ def extract_environment_barrier(context: ProblemCardContext) -> list[ProblemCard
             if (
                 failed_at >= position
                 and isinstance(exception, OSError)
-                and test_case.get_statement(failed_at).accessible is context.target
+                and accesses_target(test_case.statements(), failed_at, context.target)
             ):
                 errors[describe_exception(exception)] += 1
     if not errors:

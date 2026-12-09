@@ -163,28 +163,43 @@ def property_targets(test_cluster: TestCluster) -> list[PropertyTarget]:
     return targets
 
 
-def _accessed_attribute(statement: Statement, accessor: str) -> cst.Attribute | None:
-    """The attribute that a statement reads (getter) or assigns (setter), if any.
+class _PropertyAccessCollector(cst.CSTVisitor):
+    """Collects the reads and the assignments of an attribute in a statement."""
 
-    Args:
-        statement: The statement.
-        accessor: ``"getter"`` for ``x = obj.a`` or ``obj.a``, ``"setter"`` for
-            ``obj.a = x``.
+    def __init__(self, name: str) -> None:
+        """Initializes a new collector.
 
-    Returns:
-        The attribute node, or ``None`` if the statement has no such access.
-    """
-    node = statement.node
-    if not isinstance(node, cst.SimpleStatementLine) or len(node.body) != 1:
+        Args:
+            name: The name of the attribute.
+        """
+        super().__init__()
+        self._name = name
+        self._not_read: set[int] = set()
+        self.reads: list[cst.Attribute] = []
+        self.writes: list[cst.Attribute] = []
+
+    def _matching(self, node: cst.BaseExpression) -> cst.Attribute | None:
+        if isinstance(node, cst.Attribute) and node.attr.value == self._name:
+            return node
         return None
-    small = node.body[0]
-    if accessor == "setter":
-        if isinstance(small, cst.Assign) and len(small.targets) == 1:
-            target = small.targets[0].target
-            return target if isinstance(target, cst.Attribute) else None
-        return None
-    value = small.value if isinstance(small, cst.Assign | cst.Expr) else None
-    return value if isinstance(value, cst.Attribute) else None
+
+    def visit_Assign(self, node: cst.Assign) -> None:  # noqa: N802
+        for target in node.targets:
+            if (attribute := self._matching(target.target)) is not None:
+                self._not_read.add(id(attribute))
+                self.writes.append(attribute)
+
+    def visit_AugAssign(self, node: cst.AugAssign) -> None:  # noqa: N802
+        # ``obj.a += x`` reads the attribute (collected below) and assigns it.
+        if (attribute := self._matching(node.target)) is not None:
+            self.writes.append(attribute)
+
+    def visit_Del(self, node: cst.Del) -> None:  # noqa: N802
+        self._not_read.add(id(node.target))
+
+    def visit_Attribute(self, node: cst.Attribute) -> None:  # noqa: N802
+        if node.attr.value == self._name and id(node) not in self._not_read:
+            self.reads.append(node)
 
 
 def accesses_target(
@@ -192,9 +207,10 @@ def accesses_target(
 ) -> bool:
     """Whether the statement at a position calls a target.
 
-    A property target is not called: its getter counts as used by a read of the
-    property and its setter by an assignment to it, unless the receiver is known
-    to be of an unrelated type.
+    A property target is not called: its getter counts as used by any read of the
+    property in the statement, e.g., ``x = obj.a``, ``assert obj.a == 1`` or
+    ``with pytest.raises(E): obj.a``, and its setter by an assignment to it, unless
+    the receiver is known to be of an unrelated type.
 
     Args:
         statements: The statements of a test case.
@@ -207,9 +223,29 @@ def accesses_target(
     statement = statements[position]
     if not isinstance(target, PropertyTarget):
         return statement.accessible == target
-    attribute = _accessed_attribute(statement, target.accessor)
-    if attribute is None or attribute.attr.value != target.method_name:
-        return False
+    collector = _PropertyAccessCollector(target.method_name)
+    statement.node.visit(collector)
+    accesses = collector.reads if target.accessor == "getter" else collector.writes
+    return any(_may_be_of(statements, position, access, target) for access in accesses)
+
+
+def _may_be_of(
+    statements: Sequence[Statement],
+    position: int,
+    attribute: cst.Attribute,
+    target: PropertyTarget,
+) -> bool:
+    """Whether the receiver of an attribute access may be an instance of the target's class.
+
+    Args:
+        statements: The statements of a test case.
+        position: The position of the statement that accesses the attribute.
+        attribute: The attribute access.
+        target: The property target.
+
+    Returns:
+        False only if the receiver is a variable bound to an unrelated type.
+    """
     owner = target.owner.raw_type
     if not isinstance(attribute.value, cst.Name) or not isinstance(owner, type):
         return True
