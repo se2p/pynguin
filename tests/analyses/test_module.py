@@ -1469,3 +1469,24 @@ def test_infer_c_constructor_signature_ignores_var_args_runtime_signature():
         )
     assert inferred is not None
     assert list(inferred.signature.parameters) == ["year", "month", "day"]
+
+
+def test_analyse_fields_registers_properties_under_test():
+    config.configuration.test_creation.generate_field_statements = True
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    under_test = {
+        obj.field for obj in cluster.accessible_objects_under_test if isinstance(obj, GenericField)
+    }
+    # Properties are read to cover their getter; the plain class attribute is not.
+    assert under_test == {"fahrenheit", "celsius", "kelvin_offset"}
+    field = next(
+        obj
+        for obj in cluster.accessible_objects_under_test
+        if isinstance(obj, GenericField) and obj.field == "fahrenheit"
+    )
+    assert cluster.function_data_for_accessibles[field].accessible is field
+
+
+def test_analyse_fields_keeps_properties_out_of_test_when_disabled():
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    assert not any(isinstance(obj, GenericField) for obj in cluster.accessible_objects_under_test)

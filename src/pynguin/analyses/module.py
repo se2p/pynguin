@@ -1866,6 +1866,7 @@ def __analyse_class(
         type_info=type_info,
         type_inference_provider=type_inference_provider,
         test_cluster=test_cluster,
+        add_to_test=add_to_test,
     )
 
 
@@ -1874,6 +1875,7 @@ def __analyse_fields(
     type_info: TypeInfo,
     type_inference_provider: InferenceProvider,
     test_cluster: ModuleTestCluster,
+    add_to_test: bool = False,
 ) -> None:
     """Discover public fields/properties of a class and register them.
 
@@ -1884,6 +1886,9 @@ def __analyse_fields(
     getter's return annotation as the field type; plain data attributes use the
     runtime type of their value.
 
+    Properties of a class under test are also registered as accessible objects
+    under test, so that the search reads them just to cover their getter.
+
     Gated behind ``test_creation.generate_field_statements``;
     when disabled this is a no-op.
 
@@ -1891,6 +1896,7 @@ def __analyse_fields(
         type_info: The type whose fields are analysed.
         type_inference_provider: The provider for type inference.
         test_cluster: The test cluster to register the fields with.
+        add_to_test: Whether the class is under test.
     """
     if not config.configuration.test_creation.generate_field_statements:
         return
@@ -1901,12 +1907,17 @@ def __analyse_fields(
         if name.startswith("_") or name in IGNORED_SYMBOLS:
             continue
         field_type: ProperType
+        is_property = isinstance(value, property)
         if isinstance(value, property):
             if value.fget is None:
                 continue
-            field_type = test_cluster.type_system.infer_type_info(
-                value.fget, type_inference_provider=type_inference_provider
-            ).return_type
+            if isinstance(value.fget, types.FunctionType):
+                field_type = test_cluster.type_system.infer_type_info(
+                    value.fget, type_inference_provider=type_inference_provider
+                ).return_type
+            else:
+                # E.g., ``property(operator.attrgetter(...))`` has no signature.
+                field_type = ANY
         elif callable(value) or isinstance(value, (classmethod, staticmethod)):
             continue
         else:
@@ -1914,6 +1925,13 @@ def __analyse_fields(
         field = GenericField(type_info, name, field_type)
         test_cluster.add_generator(field)
         test_cluster.add_modifier(type_info, field)
+        if add_to_test and is_property:
+            test_cluster.add_accessible_object_under_test(
+                field,
+                CallableData(
+                    accessible=field, tree=None, description=None, cyclomatic_complexity=None
+                ),
+            )
 
 
 # Some symbols are not interesting for us.

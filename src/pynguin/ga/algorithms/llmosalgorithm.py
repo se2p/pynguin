@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import itertools
 import logging
 import math
 import threading
@@ -72,9 +73,11 @@ from pynguin.large_language_model.target_failures import (
     describe_common_failure,
 )
 from pynguin.large_language_model.targets import (
+    PropertyTarget,
     TargetDiagnosis,
     collect_uncovered_goals,
     goals_of_targets,
+    property_targets,
     source_range,
 )
 from pynguin.large_language_model.tracing import CallPurpose, count, reset_context_chars
@@ -307,6 +310,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._back_off_answer: _Answer | None = None
         # The callables the last stall query asked for, for the follow-up of its result.
         self._stall_targets: list[GenericCallableAccessibleObject] = []
+        self._cached_property_targets: list[PropertyTarget] | None = None
         # Lineages of injected LLM test cases, for blending, elitism and statistics.
         self._lineage = LineageTracker()
         self._generation = 0
@@ -1639,15 +1643,31 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
-        candidates = (
-            gao
-            for gao in self.test_cluster.accessible_objects_under_test
-            if isinstance(gao, GenericCallableAccessibleObject)
+        candidates = itertools.chain(
+            (
+                gao
+                for gao in self.test_cluster.accessible_objects_under_test
+                if isinstance(gao, GenericCallableAccessibleObject)
+            ),
+            self._property_targets(),
         )
         gao_coverage_map = self._calculate_gao_coverage_map(candidates, line_annotations)
         filtered_gao_coverage_map = self._filter_gao_by_coverage(gao_coverage_map)
         diagnostics = self._diagnose_targets(filtered_gao_coverage_map, line_annotations)
         return filtered_gao_coverage_map, diagnostics
+
+    def _property_targets(self) -> list[PropertyTarget]:
+        """The getters and setters of the properties of the classes under test.
+
+        The search never calls them, so without these targets the goals inside a
+        property would belong to no target and never reach a prompt.
+
+        Returns:
+            The property targets, computed once per run.
+        """
+        if self._cached_property_targets is None:
+            self._cached_property_targets = property_targets(self.test_cluster)
+        return self._cached_property_targets
 
     def _uncovered_goals_for_targeting(self) -> Iterable[ff.FitnessFunction]:
         """The uncovered goals that a prompt lists for its target callables.

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import inspect
+import itertools
 import logging
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from pynguin.ga.algorithms.logosalgorithm import (
 )
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
 from pynguin.large_language_model.llmagent import get_module_context, target_name
+from pynguin.large_language_model.targets import PropertyTarget
 from pynguin.large_language_model.tracing import count
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
@@ -152,6 +154,9 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         Returns:
             Whether to escalate the callable.
         """
+        if isinstance(target, PropertyTarget):
+            # LOGOS would call the accessor like a method instead of reading it.
+            return False
         assembler = self._get_logos_assembler()
         return assembler.can_assemble(target) and assembler.needs_object_setup(target)
 
@@ -311,8 +316,8 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         ``OrderedSet`` preserves deterministic target selection.
 
         Returns:
-            The subset of `self.test_cluster.accessible_objects_under_test` that owns
-            at least one currently-active goal.
+            The callables under test and property accessors that own at least one
+            currently-active goal.
         """
         subject_properties = self.executor.subject_properties
         active_first_lines: set[int] = set()
@@ -325,9 +330,15 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
                     active_first_lines.add(code_object_meta.code_object.co_firstlineno)
 
         eligible: OrderedSet[GenericCallableAccessibleObject] = OrderedSet()
-        for gao in self.test_cluster.accessible_objects_under_test:
-            if not isinstance(gao, GenericCallableAccessibleObject):
-                continue
+        candidates = itertools.chain(
+            (
+                gao
+                for gao in self.test_cluster.accessible_objects_under_test
+                if isinstance(gao, GenericCallableAccessibleObject)
+            ),
+            self._property_targets(),
+        )
+        for gao in candidates:
             try:
                 _, start_line = inspect.getsourcelines(gao.callable)
             except (TypeError, OSError):

@@ -4,11 +4,13 @@
 #
 #  SPDX-License-Identifier: MIT
 #
+import inspect
 from unittest.mock import MagicMock
 
 import pytest
 
 import pynguin.ga.coveragegoals as bg
+from pynguin.analyses.module import generate_test_cluster
 from pynguin.configuration import ProblemCardType
 from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
 from pynguin.large_language_model import targets
@@ -17,12 +19,16 @@ from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
     describe,
+    describe_callable,
+    describe_signature,
     format_goals,
     format_line_numbers,
     goals_by_target,
     goals_of_targets,
+    property_targets,
     source_range,
 )
+from tests.fixtures.cluster import properties
 
 
 def _line_goal(line_id: int) -> MagicMock:
@@ -205,3 +211,55 @@ def test_format_goals(goals, expected):
 
 def test_diagnosis_with_only_population_tests_is_truthy():
     assert TargetDiagnosis(population_tests=(MagicMock(),))
+
+
+@pytest.fixture
+def property_cluster():
+    return generate_test_cluster("tests.fixtures.cluster.properties")
+
+
+def test_property_targets_lists_getters_and_setters_with_source(property_cluster):
+    found = {(t.method_name, t.accessor) for t in property_targets(property_cluster)}
+    # kelvin_offset's getter is no Python function and thus has no goals to target.
+    assert found == {("fahrenheit", "getter"), ("celsius", "getter"), ("celsius", "setter")}
+
+
+def test_property_targets_have_the_source_range_of_the_accessor(property_cluster):
+    getter = next(t for t in property_targets(property_cluster) if t.method_name == "fahrenheit")
+    lines, start = inspect.getsourcelines(properties.Temperature.fahrenheit.fget)
+    assert source_range(getter) == (start, start + len(lines) - 1)
+
+
+def test_property_targets_skip_classes_without_objects_under_test():
+    cluster = MagicMock()
+    function = MagicMock()
+    function.owner = None
+    cluster.accessible_objects_under_test = [function]
+    assert property_targets(cluster) == []
+
+
+def test_describe_property_getter_and_setter(property_cluster):
+    targets_by_key = {(t.method_name, t.accessor): t for t in property_targets(property_cluster)}
+    getter = targets_by_key["fahrenheit", "getter"]
+    setter = targets_by_key["celsius", "setter"]
+    assert describe_callable(getter) == "the property fahrenheit of class Temperature"
+    assert describe_signature(getter) == (": float (read it as `obj.fahrenheit`, do not call it)")
+    assert describe_callable(setter) == "the setter of the property celsius of class Temperature"
+    assert describe_signature(setter) == " (assign it as `obj.celsius = value: float`)"
+
+
+def test_describe_signature_of_a_method_is_its_inferred_signature():
+    gao = MagicMock()
+    assert describe_signature(gao) == str(gao.inferred_signature)
+
+
+def test_property_target_equality(property_cluster):
+    first = property_targets(property_cluster)
+    second = property_targets(property_cluster)
+    assert first == second
+    assert len({*first, *second}) == len(first)
+    getter, setter = (t for t in first if t.method_name == "celsius")
+    assert getter != setter
+    assert getter != MagicMock()
+    assert "celsius" in repr(getter)
+    assert "getter" in repr(getter)

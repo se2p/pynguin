@@ -11,7 +11,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from pynguin.large_language_model.prompts.prompt import Prompt
-from pynguin.large_language_model.targets import TargetDiagnosis, describe, describe_callable
+from pynguin.large_language_model.targets import (
+    TargetDiagnosis,
+    describe,
+    describe_callable,
+    describe_signature,
+)
 
 if TYPE_CHECKING:
     from pynguin.large_language_model.population_tests import PopulationTest
@@ -117,7 +122,7 @@ class UncoveredTargetsPrompt(Prompt):
             if description is None:
                 continue  # Skip unknown callable types
             callable_list_item = (
-                f"- {description[0].upper()}{description[1:]}{gao.inferred_signature}"
+                f"- {description[0].upper()}{description[1:]}{describe_signature(gao)}"
             )
 
             diagnosis = self.diagnostics.get(gao)
