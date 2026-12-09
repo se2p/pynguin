@@ -221,7 +221,8 @@ def accesses_target(
         ),
         None,
     )
-    return not isinstance(receiver_type, type) or issubclass(receiver_type, owner)
+    # The MRO, since issubclass raises for protocols that are not runtime-checkable.
+    return not isinstance(receiver_type, type) or owner in receiver_type.__mro__
 
 
 def describe_callable(gao: GenericCallableAccessibleObject) -> str | None:
