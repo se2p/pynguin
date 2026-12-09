@@ -444,6 +444,36 @@ def test_root_name_collector_ignores_lambda_and_comprehension_bindings(expressio
     assert _RootNameCollector.collect(cst.parse_expression(expression)) == expected
 
 
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("call_node = tree.body[0].value", {"tree"}),
+        ("x = tree.body[i].value.attr", {"tree", "i"}),
+        ("x = obj.get_item().attr", {"obj"}),
+        ("x = f(a).b[c].d(e).g", {"f", "a", "c", "e"}),
+        ("x = (a + b).real", {"a", "b"}),
+        ("obj.attr = y", {"obj", "y"}),
+        ("tree.body[i].value = y", {"tree", "i", "y"}),
+        ("make().attr = y", {"make", "y"}),
+    ],
+)
+def test_root_name_collector_ignores_attribute_names_on_complex_bases(statement, expected):
+    assert _RootNameCollector.collect(cst.parse_statement(statement)) == expected
+
+
+def test_statement_reading_attribute_of_subscript_is_admitted(test_cluster):
+    code = """
+def test_foo():
+    xs = [[1, 2], [3]]
+    first = xs[0].copy
+    res = first()
+    assert res == [1, 2]
+"""
+    result = _deserialize_function(code, test_cluster)
+    assert result.counts[Disposition.DROPPED_UNKNOWN_NAMES] == 0
+    assert "xs[0].copy" in result.test_case.to_code()
+
+
 def test_statement_with_lambda_argument_is_admitted(test_cluster):
     code = """
 def test_foo():

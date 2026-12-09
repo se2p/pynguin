@@ -208,14 +208,16 @@ class _RootNameCollector(cst.CSTVisitor):
         return False
 
     def visit_Attribute(self, node: cst.Attribute) -> bool:  # noqa: N802
-        chain = _dotted_chain(node)
-        if chain is not None:
-            # The root of an attribute chain is always *read*, even in an
-            # assignment target: ``obj.attr = x`` requires ``obj`` to already
-            # exist. Only a bare ``Name`` target is a pure write.
-            self.names.add(chain[0])
-            return False
-        return True
+        # ``node.attr`` is a member name, never a variable read, so only the
+        # base expression is visited (e.g. ``tree.body[i]`` in
+        # ``tree.body[i].value``). The base is always *read*, even in an
+        # assignment target: ``obj.attr = x`` requires ``obj`` to already
+        # exist. Only a bare ``Name`` target is a pure write.
+        saved = self._in_target
+        self._in_target = 0
+        node.value.visit(self)
+        self._in_target = saved
+        return False
 
     def visit_Subscript(self, node: cst.Subscript) -> bool:  # noqa: N802
         if self._in_target > 0:
