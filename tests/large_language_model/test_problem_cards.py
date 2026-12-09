@@ -17,6 +17,7 @@ import libcst as cst
 import pytest
 
 import pynguin.configuration as config
+from pynguin.analyses.module import generate_test_cluster
 from pynguin.analyses.type_inference import HintInference
 from pynguin.analyses.typesystem import TypeSystem
 from pynguin.configuration import ProblemCardType
@@ -38,6 +39,7 @@ from pynguin.large_language_model.problem_cards import (
     extract_type_never_attempted,
     extract_unreached_callable,
 )
+from pynguin.large_language_model.targets import property_targets
 from pynguin.testcase.execution_result import ExecutionResult
 from pynguin.testcase.testcase import Statement, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
@@ -46,6 +48,7 @@ from pynguin.utils.generic.genericaccessibleobject import (
     GenericMethod,
 )
 from pynguin.utils.report import CoverageEntry, LineAnnotation
+from tests.fixtures.cluster.properties import Temperature
 
 if TYPE_CHECKING:
     import types
@@ -691,4 +694,38 @@ def test_builder_stats_follow_published_cards_to_the_archive():
 
     assert builder.format_stats() == (
         "EXCEPTION_BARRIER=1/1/1/2/1/2;UNREACHED_CALLABLE=0/0/0/0/0/0"
+    )
+
+
+@pytest.fixture
+def property_targets_by_key():
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    return {(t.method_name, t.accessor): t for t in property_targets(cluster)}
+
+
+def test_reachability_barrier_for_property_asks_for_a_read(property_targets_by_key):
+    getter = property_targets_by_key["fahrenheit", "getter"]
+    setup_only = _execution(_statement("temperature_0 = Temperature(3.0)", bound_type=Temperature))
+
+    cards = extract_reachability_barrier(
+        _context(getter, Temperature.fahrenheit.fget, executions=[setup_only])
+    )
+
+    assert [card.type for card in cards] == [ProblemCardType.REACHABILITY_BARRIER]
+    assert "append a read of `obj.fahrenheit`" in cards[0].text
+    assert "call of" not in cards[0].text
+
+
+def test_no_reachability_barrier_when_a_test_reads_the_property(property_targets_by_key):
+    getter = property_targets_by_key["fahrenheit", "getter"]
+    reading = _execution(
+        _statement("temperature_0 = Temperature(3.0)", bound_type=Temperature),
+        _statement("float_0 = temperature_0.fahrenheit", bound_type=float),
+    )
+
+    assert (
+        extract_reachability_barrier(
+            _context(getter, Temperature.fahrenheit.fget, executions=[reading])
+        )
+        == []
     )

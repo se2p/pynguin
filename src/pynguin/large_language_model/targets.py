@@ -13,6 +13,8 @@ import inspect
 from types import FunctionType
 from typing import TYPE_CHECKING, Literal
 
+import libcst as cst
+
 from pynguin.analyses.type_inference import HintInference
 from pynguin.ga.coveragegoals import BranchGoal, LineCoverageGoal
 from pynguin.utils.generic.genericaccessibleobject import (
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from pynguin.instrumentation.tracer import SubjectProperties
     from pynguin.large_language_model.population_tests import PopulationTest
     from pynguin.large_language_model.problem_cards import ProblemCard
+    from pynguin.testcase.testcase import Statement
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 # How many uncovered lines and branch outcomes a prompt lists per callable.
@@ -158,6 +161,67 @@ def property_targets(test_cluster: TestCluster) -> list[PropertyTarget]:
                 )
                 targets.append(PropertyTarget(owner, accessor, function, signature, name))
     return targets
+
+
+def _accessed_attribute(statement: Statement, accessor: str) -> cst.Attribute | None:
+    """The attribute that a statement reads (getter) or assigns (setter), if any.
+
+    Args:
+        statement: The statement.
+        accessor: ``"getter"`` for ``x = obj.a`` or ``obj.a``, ``"setter"`` for
+            ``obj.a = x``.
+
+    Returns:
+        The attribute node, or ``None`` if the statement has no such access.
+    """
+    node = statement.node
+    if not isinstance(node, cst.SimpleStatementLine) or len(node.body) != 1:
+        return None
+    small = node.body[0]
+    if accessor == "setter":
+        if isinstance(small, cst.Assign) and len(small.targets) == 1:
+            target = small.targets[0].target
+            return target if isinstance(target, cst.Attribute) else None
+        return None
+    value = small.value if isinstance(small, cst.Assign | cst.Expr) else None
+    return value if isinstance(value, cst.Attribute) else None
+
+
+def accesses_target(
+    statements: Sequence[Statement], position: int, target: GenericCallableAccessibleObject
+) -> bool:
+    """Whether the statement at a position calls a target.
+
+    A property target is not called: its getter counts as used by a read of the
+    property and its setter by an assignment to it, unless the receiver is known
+    to be of an unrelated type.
+
+    Args:
+        statements: The statements of a test case.
+        position: The position of the statement.
+        target: The target.
+
+    Returns:
+        Whether the statement calls, reads or assigns the target.
+    """
+    statement = statements[position]
+    if not isinstance(target, PropertyTarget):
+        return statement.accessible == target
+    attribute = _accessed_attribute(statement, target.accessor)
+    if attribute is None or attribute.attr.value != target.method_name:
+        return False
+    owner = target.owner.raw_type
+    if not isinstance(attribute.value, cst.Name) or not isinstance(owner, type):
+        return True
+    receiver_type = next(
+        (
+            earlier.bound_type
+            for earlier in reversed(statements[:position])
+            if earlier.bound_variable == attribute.value.value
+        ),
+        None,
+    )
+    return not isinstance(receiver_type, type) or issubclass(receiver_type, owner)
 
 
 def describe_callable(gao: GenericCallableAccessibleObject) -> str | None:

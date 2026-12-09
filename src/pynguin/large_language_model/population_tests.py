@@ -23,6 +23,7 @@ import libcst as cst
 
 import pynguin.configuration as config
 from pynguin.large_language_model.targets import (
+    accesses_target,
     describe_callable,
     format_goals,
     goals_by_target,
@@ -173,7 +174,8 @@ def _test_id(code: str) -> str:
 
 
 def _calls(chromosome: tcc.TestCaseChromosome, target: GenericCallableAccessibleObject) -> bool:
-    return any(statement.accessible == target for statement, _ in _executed_statements(chromosome))
+    statements = [statement for statement, _ in _executed_statements(chromosome)]
+    return any(accesses_target(statements, position, target) for position in range(len(statements)))
 
 
 @dataclasses.dataclass(frozen=True)
