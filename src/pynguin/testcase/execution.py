@@ -500,6 +500,23 @@ class TestCaseExecutor(AbstractTestCaseExecutor):
         self._crash_revealing_hashes.add(test_case_hash)
         return len(self._crash_revealing_hashes)
 
+    def _calculate_timeout(self, test_case: tc.TestCase) -> float:
+        """Calculate the timeout for a test case based on its size.
+
+        An empty test case counts as one statement: it still needs time to run, and a
+        timeout of zero would report it as timed out without waiting for it.
+
+        Args:
+            test_case: The test case
+
+        Returns:
+            The calculated timeout in seconds
+        """
+        return min(
+            self._maximum_test_execution_timeout,
+            self._test_execution_time_per_statement * max(test_case.size(), 1),
+        )
+
     def set_instrument(self, instrument: bool) -> None:  # noqa: FBT001
         """Set if the test is to be instrumented as well.
 
@@ -528,12 +545,7 @@ class TestCaseExecutor(AbstractTestCaseExecutor):
                 daemon=True,
             )
             thread.start()
-            thread.join(
-                timeout=min(
-                    self._maximum_test_execution_timeout,
-                    self._test_execution_time_per_statement * test_case.size(),
-                )
-            )
+            thread.join(timeout=self._calculate_timeout(test_case))
             if thread.is_alive():
                 # Nothing is logged until the restore: the root logger may still have a
                 # handler the SUT installed, which aborts outside the test-execution thread.
