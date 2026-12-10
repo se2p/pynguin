@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
-from typing import TYPE_CHECKING
+from types import FunctionType
+from typing import TYPE_CHECKING, Literal
 
+import libcst as cst
+
+from pynguin.analyses.type_inference import HintInference
 from pynguin.ga.coveragegoals import BranchGoal, LineCoverageGoal
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericConstructor,
@@ -23,9 +27,12 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     import pynguin.ga.computations as ff
+    from pynguin.analyses.module import TestCluster
+    from pynguin.analyses.typesystem import InferredSignature, TypeInfo
     from pynguin.instrumentation.tracer import SubjectProperties
     from pynguin.large_language_model.population_tests import PopulationTest
     from pynguin.large_language_model.problem_cards import ProblemCard
+    from pynguin.testcase.testcase import Statement
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 # How many uncovered lines and branch outcomes a prompt lists per callable.
@@ -72,6 +79,188 @@ class TargetDiagnosis:
         )
 
 
+class PropertyTarget(GenericMethod):
+    """The getter or setter of a property, as a target of an uncovered-targets prompt.
+
+    The search never calls it: it only gives the LLM a target for the goals inside
+    the accessor's code, which would otherwise belong to no target at all.
+    """
+
+    def __init__(
+        self,
+        owner: TypeInfo,
+        accessor: Literal["getter", "setter"],
+        function: FunctionType,
+        inferred_signature: InferredSignature,
+        property_name: str,
+    ) -> None:
+        """Initializes a new property target.
+
+        Args:
+            owner: The class that defines the property.
+            accessor: Whether this is the getter or the setter of the property.
+            function: The accessor function, i.e., ``fget`` or ``fset``.
+            inferred_signature: The signature of the accessor function.
+            property_name: The name of the property.
+        """
+        super().__init__(owner, function, inferred_signature, method_name=property_name)
+        self._accessor: Literal["getter", "setter"] = accessor
+
+    @property
+    def accessor(self) -> Literal["getter", "setter"]:
+        """Whether this is the getter or the setter of the property."""
+        return self._accessor
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, PropertyTarget):
+            return False
+        return self._callable == other._callable and self._accessor == other._accessor
+
+    def __hash__(self) -> int:
+        return hash((self._callable, self._accessor))
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self.owner}, {self.method_name}, {self.accessor})"
+
+
+def property_targets(test_cluster: TestCluster) -> list[PropertyTarget]:
+    """The getters and setters of the properties of the classes under test.
+
+    A class is under test if one of its constructors or methods is an accessible
+    object under test. Only properties that the class itself defines and whose
+    accessor is a Python function with source code are returned.
+
+    Args:
+        test_cluster: The test cluster.
+
+    Returns:
+        One target per getter and per setter, in test cluster order.
+    """
+    owners: dict[type, TypeInfo] = {}
+    for accessible in test_cluster.accessible_objects_under_test:
+        owner = accessible.owner
+        if owner is not None and isinstance(owner.raw_type, type):
+            owners.setdefault(owner.raw_type, owner)
+    inference = HintInference()
+    targets: list[PropertyTarget] = []
+    for raw_type, owner in owners.items():
+        for name, value in vars(raw_type).items():
+            if not isinstance(value, property):
+                continue
+            accessors: tuple[tuple[Literal["getter", "setter"], object], ...] = (
+                ("getter", value.fget),
+                ("setter", value.fset),
+            )
+            for accessor, function in accessors:
+                if not isinstance(function, FunctionType):
+                    continue
+                signature = test_cluster.type_system.infer_type_info(
+                    function, type_inference_provider=inference
+                )
+                targets.append(PropertyTarget(owner, accessor, function, signature, name))
+    return targets
+
+
+class _PropertyAccessCollector(cst.CSTVisitor):
+    """Collects the reads and the assignments of an attribute in a statement."""
+
+    def __init__(self, name: str) -> None:
+        """Initializes a new collector.
+
+        Args:
+            name: The name of the attribute.
+        """
+        super().__init__()
+        self._name = name
+        self._not_read: set[int] = set()
+        self.reads: list[cst.Attribute] = []
+        self.writes: list[cst.Attribute] = []
+
+    def _matching(self, node: cst.BaseExpression) -> cst.Attribute | None:
+        if isinstance(node, cst.Attribute) and node.attr.value == self._name:
+            return node
+        return None
+
+    def visit_Assign(self, node: cst.Assign) -> None:  # noqa: N802
+        for target in node.targets:
+            if (attribute := self._matching(target.target)) is not None:
+                self._not_read.add(id(attribute))
+                self.writes.append(attribute)
+
+    def visit_AugAssign(self, node: cst.AugAssign) -> None:  # noqa: N802
+        # ``obj.a += x`` reads the attribute (collected below) and assigns it.
+        if (attribute := self._matching(node.target)) is not None:
+            self.writes.append(attribute)
+
+    def visit_Del(self, node: cst.Del) -> None:  # noqa: N802
+        self._not_read.add(id(node.target))
+
+    def visit_Attribute(self, node: cst.Attribute) -> None:  # noqa: N802
+        if node.attr.value == self._name and id(node) not in self._not_read:
+            self.reads.append(node)
+
+
+def accesses_target(
+    statements: Sequence[Statement], position: int, target: GenericCallableAccessibleObject
+) -> bool:
+    """Whether the statement at a position calls a target.
+
+    A property target is not called: its getter counts as used by any read of the
+    property in the statement, e.g., ``x = obj.a``, ``assert obj.a == 1`` or
+    ``with pytest.raises(E): obj.a``, and its setter by an assignment to it, unless
+    the receiver is known to be of an unrelated type.
+
+    Args:
+        statements: The statements of a test case.
+        position: The position of the statement.
+        target: The target.
+
+    Returns:
+        Whether the statement calls, reads or assigns the target.
+    """
+    statement = statements[position]
+    if not isinstance(target, PropertyTarget):
+        return statement.accessible == target
+    collector = _PropertyAccessCollector(target.method_name)
+    statement.node.visit(collector)
+    accesses = collector.reads if target.accessor == "getter" else collector.writes
+    return any(_may_be_of(statements, position, access, target) for access in accesses)
+
+
+def _may_be_of(
+    statements: Sequence[Statement],
+    position: int,
+    attribute: cst.Attribute,
+    target: PropertyTarget,
+) -> bool:
+    """Whether the receiver of an attribute access may be an instance of the target's class.
+
+    Args:
+        statements: The statements of a test case.
+        position: The position of the statement that accesses the attribute.
+        attribute: The attribute access.
+        target: The property target.
+
+    Returns:
+        False only if the receiver is a variable bound to an unrelated type.
+    """
+    owner = target.owner.raw_type
+    if not isinstance(attribute.value, cst.Name) or not isinstance(owner, type):
+        return True
+    receiver_type = next(
+        (
+            earlier.bound_type
+            for earlier in reversed(statements[:position])
+            if earlier.bound_variable == attribute.value.value
+        ),
+        None,
+    )
+    # The MRO, since issubclass raises for protocols that are not runtime-checkable.
+    return not isinstance(receiver_type, type) or owner in receiver_type.__mro__
+
+
 def describe_callable(gao: GenericCallableAccessibleObject) -> str | None:
     """Names a callable as an uncovered-targets prompt lists it.
 
@@ -82,6 +271,10 @@ def describe_callable(gao: GenericCallableAccessibleObject) -> str | None:
         For example ``the method m of class C``, or ``None`` for a kind of callable
         that the prompt does not list.
     """
+    if isinstance(gao, PropertyTarget):
+        if gao.accessor == "getter":
+            return f"the property {gao.method_name} of class {gao.owner.name}"
+        return f"the setter of the property {gao.method_name} of class {gao.owner.name}"
     if gao.is_method() and isinstance(gao, GenericMethod):
         return f"the method {gao.method_name} of class {gao.owner.name}"
     if gao.is_function() and isinstance(gao, GenericFunction):
@@ -89,6 +282,34 @@ def describe_callable(gao: GenericCallableAccessibleObject) -> str | None:
     if gao.is_constructor() and isinstance(gao, GenericConstructor):
         return f"the constructor of the class {gao.owner.name}"  # type: ignore[union-attr]
     return None
+
+
+def describe_signature(gao: GenericCallableAccessibleObject) -> str:
+    """The signature that an uncovered-targets prompt prints after a target's name.
+
+    A property is not called, so its getter shows the type of the property and how
+    to read it, and its setter shows how to assign it.
+
+    Args:
+        gao: The callable.
+
+    Returns:
+        The signature, for example ``(self, x: int) -> str``.
+    """
+    if not isinstance(gao, PropertyTarget):
+        return str(gao.inferred_signature)
+    if gao.accessor == "getter":
+        return (
+            f": {gao.inferred_signature.return_type}"
+            f" (read it as `obj.{gao.method_name}`, do not call it)"
+        )
+    value_types = [
+        str(typ)
+        for name, typ in gao.inferred_signature.original_parameters.items()
+        if name != "self"
+    ]
+    value_type = f": {value_types[0]}" if value_types else ""
+    return f" (assign it as `obj.{gao.method_name} = value{value_type}`)"
 
 
 def source_range(gao: GenericCallableAccessibleObject) -> tuple[int, int] | None:

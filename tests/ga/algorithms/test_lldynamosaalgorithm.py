@@ -16,6 +16,7 @@ import pynguin.ga.coveragegoals as bg
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.ga.testsuitechromosome as tsc
 import pynguin.utils.statistics.stats as stat
+from pynguin.analyses.module import generate_test_cluster
 from pynguin.ga.algorithms.dynamosaalgorithm import DynaMOSAAlgorithm
 from pynguin.ga.algorithms.lldynamosaalgorithm import LLDynaMOSAAlgorithm
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
@@ -29,6 +30,7 @@ from pynguin.utils.generic.genericaccessibleobject import (
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.report import CoverageEntry, CoverageReport, LineAnnotation
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+from tests.fixtures.cluster import properties
 
 
 @pytest.fixture
@@ -763,3 +765,19 @@ def test_maybe_intervene_on_stall_remembers_targets(lldynamosa_algorithm):
     lldynamosa_algorithm._maybe_intervene_on_stall()
 
     assert lldynamosa_algorithm._stall_targets == [mock_gao]
+
+
+def test_eligible_gaos_for_targeting_includes_active_property_getters(lldynamosa_algorithm):
+    """A property getter backing an active goal is eligible for targeting (#359)."""
+    lldynamosa_algorithm.test_cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    getter = properties.Temperature.fahrenheit.fget
+    active_fitness = MagicMock()
+    active_fitness.goal.code_object_id = 1
+    lldynamosa_algorithm._goals_manager.current_goals = [active_fitness]
+    code_object_meta = MagicMock()
+    code_object_meta.code_object.co_firstlineno = inspect.getsourcelines(getter)[1]
+    lldynamosa_algorithm.executor.subject_properties.existing_code_objects = {1: code_object_meta}
+
+    result = lldynamosa_algorithm._eligible_gaos_for_targeting()
+
+    assert [(gao.method_name, gao.accessor) for gao in result] == [("fahrenheit", "getter")]

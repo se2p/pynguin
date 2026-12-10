@@ -6,6 +6,7 @@
 #
 """Tests for the MOSA-LLM test-generation strategy."""
 
+import inspect
 import time
 from unittest.mock import MagicMock, patch
 
@@ -16,18 +17,21 @@ import pynguin.ga.algorithms.llmosalgorithm as llmosa_module
 import pynguin.ga.testcasechromosome as tcc
 import pynguin.ga.testsuitechromosome as tsc
 import pynguin.utils.statistics.stats as stat
+from pynguin.analyses.module import generate_test_cluster
 from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
 from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition
 from pynguin.large_language_model.llmagent import LLMAgent
 from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
-from pynguin.large_language_model.targets import TargetDiagnosis
+from pynguin.large_language_model.targets import PropertyTarget, TargetDiagnosis
 from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
+    GenericConstructor,
 )
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.report import CoverageEntry, CoverageReport, LineAnnotation
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
+from tests.fixtures.cluster import properties
 
 
 @pytest.fixture
@@ -1804,3 +1808,67 @@ def test_diagnose_targets_attaches_population_tests(
 def test_select_population_tests_is_off_by_default(mock_select, llmosa_algorithm):
     assert llmosa_algorithm._select_population_tests({}, set()) == {}
     mock_select.assert_not_called()
+
+
+def _line(line_no: int, *, covered: bool) -> LineAnnotation:
+    return LineAnnotation(
+        line_no=line_no,
+        total=CoverageEntry(existing=1, covered=int(covered)),
+        branches=CoverageEntry(),
+        branchless_code_objects=CoverageEntry(),
+        lines=CoverageEntry(existing=1, covered=int(covered)),
+    )
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.get_coverage_report")
+def test_select_uncovered_targets_includes_property_getters(
+    mock_get_coverage_report, llmosa_algorithm
+):
+    """An uncovered goal inside a property getter makes the getter a target (#359)."""
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    llmosa_algorithm.test_cluster = cluster
+    init_lines, init_start = inspect.getsourcelines(properties.Temperature.__init__)
+    getter_lines, getter_start = inspect.getsourcelines(properties.Temperature.fahrenheit.fget)
+    annotations = [
+        _line(line, covered=True) for line in range(init_start, init_start + len(init_lines))
+    ] + [
+        _line(line, covered=False) for line in range(getter_start, getter_start + len(getter_lines))
+    ]
+    mock_get_coverage_report.return_value = MagicMock(line_annotations=annotations)
+    llmosa_algorithm._diagnose_targets = MagicMock(return_value={})
+
+    with patch("pynguin.ga.algorithms.llmosalgorithm.config") as mock_config:
+        mock_config.configuration.large_language_model.coverage_threshold = 0.8
+        mock_config.configuration.search_algorithm.coverage_metrics = ["line"]
+        targets_map, _ = llmosa_algorithm._select_uncovered_targets()
+
+    names = {
+        (gao.method_name, gao.accessor) for gao in targets_map if isinstance(gao, PropertyTarget)
+    }
+    assert ("fahrenheit", "getter") in names
+    assert not any(
+        isinstance(gao, GenericConstructor) and gao.owner.raw_type is properties.Temperature
+        for gao in targets_map
+    )
+    # The property targets are computed once per run.
+    assert llmosa_algorithm._property_targets() is llmosa_algorithm._property_targets()
+
+
+def test_property_getter_and_setter_keep_separate_failure_memories(llmosa_algorithm):
+    """The failures of a setter's answers are not shown for its getter (#359)."""
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    llmosa_algorithm.test_cluster = cluster
+    accessors = {
+        gao.accessor: gao
+        for gao in llmosa_algorithm._property_targets()
+        if gao.method_name == "celsius"
+    }
+    getter, setter = accessors["getter"], accessors["setter"]
+    assert llmosa_module._failure_key(getter) != llmosa_module._failure_key(setter)
+
+    memory = llmosa_algorithm._target_failures
+    memory.record_answer(
+        [llmosa_module._failure_key(setter)], "`temperature_0.celsius = -300` raised ValueError"
+    )
+    assert memory.last_failure(llmosa_module._failure_key(getter)) is None
+    assert memory.last_failure(llmosa_module._failure_key(setter))

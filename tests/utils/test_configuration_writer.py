@@ -211,6 +211,7 @@ insertion_uut = 0.5
 max_size = 100
 use_random_object_for_call = 0.0
 generate_field_statements = false
+generate_property_statements = true
 
 [generator_selection]
 generator_selection_algorithm = "RANK_SELECTION"
@@ -435,7 +436,8 @@ def expected_txt(tmp_path):
  'negate_type=0.1, skip_optional_parameter_probability=0.7, '
  'callable_argument_probability=0.25, callable_invocation_probability=0.25, '
  'max_attempts=1000, insertion_uut=0.5, max_size=100, '
- 'use_random_object_for_call=0.0, generate_field_statements=False), '
+ 'use_random_object_for_call=0.0, generate_field_statements=False, '
+ 'generate_property_statements=True), '
  'generator_selection=GeneratorSelectionConfiguration(generator_selection_algorithm=<Selection.RANK_SELECTION: '
  "'RANK_SELECTION'>, generator_selection_bias=1.7, generator_any_distance=30, "
  'generator_not_constructor_penalty=10.0, generator_param_penalty=1.0, '
@@ -962,6 +964,8 @@ True
 5
 --test_creation.generate_field_statements
 False
+--test_creation.generate_property_statements
+True
 --test_creation.insertion_uut
 0.5
 --test_creation.max_attempts

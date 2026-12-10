@@ -30,6 +30,7 @@ from pynguin.analyses.typesystem import Instance, NoneType, UnionType
 from pynguin.configuration import ProblemCardType
 from pynguin.ga.algorithms.speciation import jaccard_distance
 from pynguin.ga.coveragegoals import BranchGoal
+from pynguin.large_language_model.targets import PropertyTarget, accesses_target
 from pynguin.utils.generic.genericaccessibleobject import GenericConstructor, GenericMethod
 
 if TYPE_CHECKING:
@@ -163,8 +164,9 @@ def _calls_of_target(
     """
     calls = []
     for test_case, result in context.executions:
-        for position, statement in enumerate(test_case.statements()):
-            if statement.accessible is context.target:
+        statements = test_case.statements()
+        for position in range(len(statements)):
+            if accesses_target(statements, position, context.target):
                 calls.append((test_case, result, position))
                 break
     return calls
@@ -206,6 +208,22 @@ def _is_standard_library(raw: type, target: GenericCallableAccessibleObject) -> 
     return package in sys.stdlib_module_names and package != target_package
 
 
+def _target_use(target: GenericCallableAccessibleObject) -> str:
+    """How a test uses a target, as the reachability and unreached cards ask for it.
+
+    Args:
+        target: The target.
+
+    Returns:
+        For example ``a call of `m```, or ``a read of `obj.p``` for a property.
+    """
+    if isinstance(target, PropertyTarget):
+        if target.accessor == "getter":
+            return f"a read of `obj.{target.method_name}`"
+        return f"an assignment to `obj.{target.method_name}`"
+    return f"a call of `{_target_name(target)}`"
+
+
 def _target_name(target: GenericCallableAccessibleObject) -> str:
     if isinstance(target, GenericConstructor) and target.owner is not None:
         return target.owner.name
@@ -230,15 +248,18 @@ def extract_unreached_callable(context: ProblemCardContext) -> list[ProblemCard]
             total += annotation.total.existing
     if total == 0 or covered > 0:
         return []
-    return [
-        ProblemCard(
-            ProblemCardType.UNREACHED_CALLABLE,
-            context.target,
-            None,
-            "never reached; the setup likely fails before the call is made -- "
-            "construct valid inputs/state and invoke it directly",
+    if isinstance(context.target, PropertyTarget):
+        # A property is not called, so do not ask for a call of it.
+        text = (
+            "never reached -- construct valid inputs/state and make "
+            f"{_target_use(context.target)} directly"
         )
-    ]
+    else:
+        text = (
+            "never reached; the setup likely fails before the call is made -- "
+            "construct valid inputs/state and invoke it directly"
+        )
+    return [ProblemCard(ProblemCardType.UNREACHED_CALLABLE, context.target, None, text)]
 
 
 def extract_branch_polarity_gap(context: ProblemCardContext) -> list[ProblemCard]:
@@ -519,7 +540,7 @@ def extract_environment_barrier(context: ProblemCardContext) -> list[ProblemCard
             if (
                 failed_at >= position
                 and isinstance(exception, OSError)
-                and test_case.get_statement(failed_at).accessible is context.target
+                and accesses_target(test_case.statements(), failed_at, context.target)
             ):
                 errors[describe_exception(exception)] += 1
     if not errors:
@@ -634,7 +655,7 @@ def extract_reachability_barrier(context: ProblemCardContext) -> list[ProblemCar
             context.target,
             None,
             f"tests build its setup but never call it, e.g. `{_code_of(best, _MAX_SETUP_QUOTE)}`"
-            f" -- reuse this setup and append a call of `{_target_name(context.target)}`",
+            f" -- reuse this setup and append {_target_use(context.target)}",
         )
     ]
 

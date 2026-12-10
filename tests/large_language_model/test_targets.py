@@ -4,25 +4,34 @@
 #
 #  SPDX-License-Identifier: MIT
 #
+import inspect
 from unittest.mock import MagicMock
 
+import libcst as cst
 import pytest
 
 import pynguin.ga.coveragegoals as bg
+from pynguin.analyses.module import generate_test_cluster
 from pynguin.configuration import ProblemCardType
 from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
 from pynguin.large_language_model import targets
 from pynguin.large_language_model.problem_cards import ProblemCard
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
+    accesses_target,
     collect_uncovered_goals,
     describe,
+    describe_callable,
+    describe_signature,
     format_goals,
     format_line_numbers,
     goals_by_target,
     goals_of_targets,
+    property_targets,
     source_range,
 )
+from pynguin.testcase.testcase import Statement
+from tests.fixtures.cluster import properties
 
 
 def _line_goal(line_id: int) -> MagicMock:
@@ -205,3 +214,126 @@ def test_format_goals(goals, expected):
 
 def test_diagnosis_with_only_population_tests_is_truthy():
     assert TargetDiagnosis(population_tests=(MagicMock(),))
+
+
+@pytest.fixture
+def property_cluster():
+    return generate_test_cluster("tests.fixtures.cluster.properties")
+
+
+def test_property_targets_lists_getters_and_setters_with_source(property_cluster):
+    found = {(t.method_name, t.accessor) for t in property_targets(property_cluster)}
+    # kelvin_offset's getter is no Python function and thus has no goals to target.
+    assert found == {("fahrenheit", "getter"), ("celsius", "getter"), ("celsius", "setter")}
+
+
+def test_property_targets_have_the_source_range_of_the_accessor(property_cluster):
+    getter = next(t for t in property_targets(property_cluster) if t.method_name == "fahrenheit")
+    lines, start = inspect.getsourcelines(properties.Temperature.fahrenheit.fget)
+    assert source_range(getter) == (start, start + len(lines) - 1)
+
+
+def test_property_targets_skip_classes_without_objects_under_test():
+    cluster = MagicMock()
+    function = MagicMock()
+    function.owner = None
+    cluster.accessible_objects_under_test = [function]
+    assert property_targets(cluster) == []
+
+
+def test_describe_property_getter_and_setter(property_cluster):
+    targets_by_key = {(t.method_name, t.accessor): t for t in property_targets(property_cluster)}
+    getter = targets_by_key["fahrenheit", "getter"]
+    setter = targets_by_key["celsius", "setter"]
+    assert describe_callable(getter) == "the property fahrenheit of class Temperature"
+    assert describe_signature(getter) == (": float (read it as `obj.fahrenheit`, do not call it)")
+    assert describe_callable(setter) == "the setter of the property celsius of class Temperature"
+    assert describe_signature(setter) == " (assign it as `obj.celsius = value: float`)"
+
+
+def test_describe_signature_of_a_method_is_its_inferred_signature():
+    gao = MagicMock()
+    assert describe_signature(gao) == str(gao.inferred_signature)
+
+
+def test_property_target_equality(property_cluster):
+    first = property_targets(property_cluster)
+    second = property_targets(property_cluster)
+    assert first == second
+    assert len({*first, *second}) == len(first)
+    getter, setter = (t for t in first if t.method_name == "celsius")
+    assert getter != setter
+    assert getter != MagicMock()
+    assert "celsius" in repr(getter)
+    assert "getter" in repr(getter)
+
+
+def _statements(*lines: tuple[str, type | None]) -> list[Statement]:
+    statements = []
+    for code, bound_type in lines:
+        node = cst.parse_statement(code)
+        bound = None
+        if isinstance(node, cst.SimpleStatementLine):
+            small = node.body[0]
+            if isinstance(small, cst.Assign) and isinstance(small.targets[0].target, cst.Name):
+                bound = small.targets[0].target.value
+        statements.append(Statement(node=node, bound_variable=bound, bound_type=bound_type))
+    return statements
+
+
+@pytest.mark.parametrize(
+    "code, receiver_type, expected",
+    [
+        ("float_0 = temperature_0.fahrenheit", properties.Temperature, True),
+        ("temperature_0.fahrenheit", properties.Temperature, True),
+        ("float_0 = temperature_0.fahrenheit", None, True),
+        ("float_0 = temperature_0.fahrenheit", int, False),
+        ("float_0 = temperature_0.celsius", properties.Temperature, False),
+        ("temperature_0.fahrenheit = 1.0", properties.Temperature, False),
+        ("assert temperature_0.fahrenheit == 33.8", properties.Temperature, True),
+        ("assert temperature_0.fahrenheit == 33.8", int, False),
+        ("float_0 = round(temperature_0.fahrenheit)", properties.Temperature, True),
+        (
+            "with pytest.raises(ValueError):\n    temperature_0.fahrenheit\n",
+            properties.Temperature,
+            True,
+        ),
+        ("temperature_0.fahrenheit += 1.0", properties.Temperature, True),
+        ("del temperature_0.fahrenheit", properties.Temperature, False),
+    ],
+)
+def test_accesses_target_counts_a_read_of_a_property_getter(
+    property_cluster, code, receiver_type, expected
+):
+    getter = next(t for t in property_targets(property_cluster) if t.method_name == "fahrenheit")
+    statements = _statements(("temperature_0 = Temperature(1.0)", receiver_type), (code, float))
+    assert accesses_target(statements, 1, getter) is expected
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("temperature_0.celsius = 1.0", True),
+        ("float_0 = temperature_0.celsius", False),
+        ("assert temperature_0.celsius == 1.0", False),
+        ("temperature_0.celsius += 1.0", True),
+        ("float_0 = temperature_0.celsius = 1.0", True),
+        ("with pytest.raises(ValueError):\n    temperature_0.celsius = -300.0\n", True),
+    ],
+)
+def test_accesses_target_counts_an_assignment_to_a_property_setter(
+    property_cluster, code, expected
+):
+    setter = next(t for t in property_targets(property_cluster) if t.accessor == "setter")
+    statements = _statements(
+        ("temperature_0 = Temperature(1.0)", properties.Temperature), (code, None)
+    )
+    assert accesses_target(statements, 1, setter) is expected
+
+
+def test_accesses_target_compares_the_accessible_of_a_callable():
+    gao = MagicMock()
+    statements = _statements(("int_0 = f()", int))
+    assert not accesses_target(statements, 0, gao)
+    statements[0].accessible = gao
+    assert accesses_target(statements, 0, gao)

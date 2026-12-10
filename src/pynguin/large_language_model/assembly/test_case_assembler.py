@@ -25,11 +25,13 @@ from pynguin.analyses.typesystem import AnyType, Instance, NoneType, TupleType, 
 from pynguin.large_language_model.generation.type_knowledge_cache import TypeKnowledgeCache
 from pynguin.large_language_model.parsing.template_parser import STFTemplateParser
 from pynguin.large_language_model.parsing.template_validator import STFTemplateValidator
+from pynguin.large_language_model.targets import PropertyTarget
 from pynguin.testcase import literalgen
 from pynguin.testcase.testcase import Statement, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
     GenericConstructor,
+    GenericField,
     GenericFunction,
     GenericMethod,
 )
@@ -1255,6 +1257,8 @@ class TestCaseAssembler:
         test_case: TestCase,
     ) -> Statement | None:
         """Creates the final method/function call statement."""
+        if isinstance(target_callable, PropertyTarget):
+            return self._create_property_access_statement(target_callable, param_vars, test_case)
         module_alias = get_module_alias(config.configuration.module_name)
         receiver_var = param_vars.get("self")
 
@@ -1295,6 +1299,62 @@ class TestCaseAssembler:
             bound_variable=result_var,
             bound_type=raw_type,
             accessible=target_callable,
+        )
+
+    def _create_property_access_statement(
+        self,
+        target: PropertyTarget,
+        param_vars: dict[str, str],
+        test_case: TestCase,
+    ) -> Statement | None:
+        """Creates the final statement for a property: a read or an assignment.
+
+        A property accessor is not called: ``x = obj.p`` runs the getter and
+        ``obj.p = value`` the setter. The read is bound to the property as a field,
+        so that mutation changes it like a field read instead of replacing it with
+        a literal of the property's type; the assignment is bound to nothing.
+
+        Args:
+            target: The property target.
+            param_vars: The variables of the receiver and, for a setter, the value.
+            test_case: The test case the statement is appended to.
+
+        Returns:
+            The statement, or None if the receiver or the value is missing.
+        """
+        receiver_var = param_vars.get("self")
+        if not receiver_var:
+            return None
+        attribute = cst.Attribute(value=cst.Name(receiver_var), attr=cst.Name(target.method_name))
+        if target.accessor == "getter":
+            result_var = test_case.next_var_name()
+            return Statement(
+                node=cst.SimpleStatementLine(
+                    body=[
+                        cst.Assign(
+                            targets=[cst.AssignTarget(target=cst.Name(result_var))],
+                            value=attribute,
+                        )
+                    ]
+                ),
+                bound_variable=result_var,
+                bound_type=self._extract_raw_type(target.generated_type()),
+                accessible=GenericField(target.owner, target.method_name, target.generated_type()),
+            )
+        value_var = next(
+            (variable for name, variable in param_vars.items() if name != "self"), None
+        )
+        if value_var is None:
+            return None
+        return Statement(
+            node=cst.SimpleStatementLine(
+                body=[
+                    cst.Assign(
+                        targets=[cst.AssignTarget(target=attribute)],
+                        value=cst.Name(value_var),
+                    )
+                ]
+            )
         )
 
     def _extract_raw_type(self, proper_type: Any) -> type | None:

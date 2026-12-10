@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import itertools
 import logging
 import math
 import threading
@@ -72,9 +73,11 @@ from pynguin.large_language_model.target_failures import (
     describe_common_failure,
 )
 from pynguin.large_language_model.targets import (
+    PropertyTarget,
     TargetDiagnosis,
     collect_uncovered_goals,
     goals_of_targets,
+    property_targets,
     source_range,
 )
 from pynguin.large_language_model.tracing import CallPurpose, count, reset_context_chars
@@ -106,6 +109,24 @@ def _without(
 ) -> list[tcc.TestCaseChromosome]:
     excluded_ids = {id(chromosome) for chromosome in excluded}
     return [chromosome for chromosome in chromosomes if id(chromosome) not in excluded_ids]
+
+
+def _failure_key(gao: GenericCallableAccessibleObject) -> str:
+    """Names a target in the trace and in the memory of failed answers.
+
+    The getter and the setter of a property share their qualified name, so the
+    setter gets a suffix to keep its failures apart from the getter's.
+
+    Args:
+        gao: The target.
+
+    Returns:
+        Its qualified name, with ``.setter`` appended for a property setter.
+    """
+    name = target_name(gao)
+    if isinstance(gao, PropertyTarget) and gao.accessor == "setter":
+        return f"{name}.setter"
+    return name
 
 
 def describe_failing_tests(failing: list[tcc.TestCaseChromosome]) -> list[str]:
@@ -307,6 +328,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._back_off_answer: _Answer | None = None
         # The callables the last stall query asked for, for the follow-up of its result.
         self._stall_targets: list[GenericCallableAccessibleObject] = []
+        self._cached_property_targets: list[PropertyTarget] | None = None
         # Lineages of injected LLM test cases, for blending, elitism and statistics.
         self._lineage = LineageTracker()
         self._generation = 0
@@ -1639,15 +1661,31 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
-        candidates = (
-            gao
-            for gao in self.test_cluster.accessible_objects_under_test
-            if isinstance(gao, GenericCallableAccessibleObject)
+        candidates = itertools.chain(
+            (
+                gao
+                for gao in self.test_cluster.accessible_objects_under_test
+                if isinstance(gao, GenericCallableAccessibleObject)
+            ),
+            self._property_targets(),
         )
         gao_coverage_map = self._calculate_gao_coverage_map(candidates, line_annotations)
         filtered_gao_coverage_map = self._filter_gao_by_coverage(gao_coverage_map)
         diagnostics = self._diagnose_targets(filtered_gao_coverage_map, line_annotations)
         return filtered_gao_coverage_map, diagnostics
+
+    def _property_targets(self) -> list[PropertyTarget]:
+        """The getters and setters of the properties of the classes under test.
+
+        The search never calls them, so without these targets the goals inside a
+        property would belong to no target and never reach a prompt.
+
+        Returns:
+            The property targets, computed once per run.
+        """
+        if self._cached_property_targets is None:
+            self._cached_property_targets = property_targets(self.test_cluster)
+        return self._cached_property_targets
 
     def _uncovered_goals_for_targeting(self) -> Iterable[ff.FitnessFunction]:
         """The uncovered goals that a prompt lists for its target callables.
@@ -1699,7 +1737,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 goal_diagnoses.get(gao, TargetDiagnosis()),
                 cards=cards.get(gao, ()),
                 population_tests=population_tests.get(gao, ()),
-                previous_failure=self._target_failures.last_failure(target_name(gao)),
+                previous_failure=self._target_failures.last_failure(_failure_key(gao)),
             )
             if diagnosis:
                 diagnostics[gao] = diagnosis
@@ -1784,7 +1822,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             prompt,
             self._llm_context(),
             purpose=purpose.value,
-            targets=[target_name(gao) for gao in targets_map],
+            targets=[_failure_key(gao) for gao in targets_map],
             may_repair=self.resources_left,
         )
         if self._llm_queries_stopped.is_set():
@@ -1909,7 +1947,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         for gao, coverage in sorted(gao_coverage.items(), key=operator.itemgetter(1)):
             if coverage >= threshold:
                 continue
-            name = target_name(gao)
+            name = _failure_key(gao)
             self._target_failures.observe(name, coverage)
             if not self._target_failures.is_backed_off(name):
                 filtered[gao] = coverage
