@@ -456,7 +456,10 @@ def _code_object_label(
     code = meta.code_object
     if code.co_name == "<module>":
         return "module-level code", 0
-    name = code.co_qualname if sys.version_info >= (3, 11) else code.co_name
+    if sys.version_info >= (3, 11):
+        name = code.co_qualname
+    else:
+        name = code.co_name
     return f"`{name}` (line {code.co_firstlineno})", code.co_firstlineno
 
 
