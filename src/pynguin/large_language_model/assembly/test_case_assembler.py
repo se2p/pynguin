@@ -31,6 +31,7 @@ from pynguin.testcase.testcase import Statement, TestCase
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
     GenericConstructor,
+    GenericField,
     GenericFunction,
     GenericMethod,
 )
@@ -1309,8 +1310,9 @@ class TestCaseAssembler:
         """Creates the final statement for a property: a read or an assignment.
 
         A property accessor is not called: ``x = obj.p`` runs the getter and
-        ``obj.p = value`` the setter. The statement is not bound to the target, so
-        the search does not mutate it like a call.
+        ``obj.p = value`` the setter. The read is bound to the property as a field,
+        so that mutation changes it like a field read instead of replacing it with
+        a literal of the property's type; the assignment is bound to nothing.
 
         Args:
             target: The property target.
@@ -1337,6 +1339,7 @@ class TestCaseAssembler:
                 ),
                 bound_variable=result_var,
                 bound_type=self._extract_raw_type(target.generated_type()),
+                accessible=GenericField(target.owner, target.method_name, target.generated_type()),
             )
         value_var = next(
             (variable for name, variable in param_vars.items() if name != "self"), None

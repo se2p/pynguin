@@ -14,14 +14,19 @@ import pytest
 from tests.fixtures.cluster.properties import Temperature
 
 import pynguin.configuration as config
+from pynguin.analyses.constants import EmptyConstantProvider
 from pynguin.analyses.module import generate_test_cluster
 from pynguin.analyses.typesystem import ANY, InferredSignature, Instance, TypeInfo, TypeSystem
+from pynguin.ga.operators.mutation import TestCaseMutation
+from pynguin.ga.testcasechromosome import TestCaseChromosome
 from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
 from pynguin.large_language_model.parsing.template_validator import ValidationResult
 from pynguin.large_language_model.targets import property_targets
-from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, TestCase
+from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, Statement, TestCase
+from pynguin.testcase.testfactory import TestFactory
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericConstructor,
+    GenericField,
     GenericFunction,
     GenericMethod,
 )
@@ -1271,6 +1276,33 @@ def test_property_getter_is_read_not_called(assembler, monkeypatch):
     assert code.strip().endswith("= temperature_0.fahrenheit")
     assert result == pytest.approx(212.0)
     assert assembler.needs_object_setup(target)
+
+
+def test_property_read_is_mutated_as_a_field_read(assembler, monkeypatch):
+    """Mutating the LOGOS read of a property keeps it a read, not a literal (#359)."""
+    monkeypatch.setattr(
+        config.configuration.search_algorithm, "change_statement_type_probability", 0.0
+    )
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    target = _property_target("fahrenheit", "getter")
+    test_case = TestCase()
+    test_case.add_statement(
+        Statement(node=cst.parse_statement("temperature_0 = 0"), bound_variable="temperature_0")
+    )
+    statement = assembler._create_target_call_statement(
+        target, {"self": "temperature_0"}, test_case
+    )
+    assert statement is not None
+    test_case.add_statement(statement)
+    assert isinstance(statement.accessible, GenericField)
+    assert statement.accessible.field == "fahrenheit"
+
+    chromosome = TestCaseChromosome(test_case, TestFactory(cluster, EmptyConstantProvider()))
+    for _ in range(20):
+        TestCaseMutation()._mutate_statement(chromosome, 1, test_case.get_statement(1))
+        mutated = test_case.get_statement(1).node.body[0]
+        assert isinstance(mutated, cst.Assign)
+        assert isinstance(mutated.value, cst.Attribute)
 
 
 def test_property_setter_is_assigned_not_called(assembler):
