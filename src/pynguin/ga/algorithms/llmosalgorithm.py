@@ -111,6 +111,24 @@ def _without(
     return [chromosome for chromosome in chromosomes if id(chromosome) not in excluded_ids]
 
 
+def _failure_key(gao: GenericCallableAccessibleObject) -> str:
+    """Names a target in the trace and in the memory of failed answers.
+
+    The getter and the setter of a property share their qualified name, so the
+    setter gets a suffix to keep its failures apart from the getter's.
+
+    Args:
+        gao: The target.
+
+    Returns:
+        Its qualified name, with ``.setter`` appended for a property setter.
+    """
+    name = target_name(gao)
+    if isinstance(gao, PropertyTarget) and gao.accessor == "setter":
+        return f"{name}.setter"
+    return name
+
+
 def describe_failing_tests(failing: list[tcc.TestCaseChromosome]) -> list[str]:
     """Describes LLM test cases that raised or timed out, one part per test.
 
@@ -1719,7 +1737,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 goal_diagnoses.get(gao, TargetDiagnosis()),
                 cards=cards.get(gao, ()),
                 population_tests=population_tests.get(gao, ()),
-                previous_failure=self._target_failures.last_failure(target_name(gao)),
+                previous_failure=self._target_failures.last_failure(_failure_key(gao)),
             )
             if diagnosis:
                 diagnostics[gao] = diagnosis
@@ -1804,7 +1822,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             prompt,
             self._llm_context(),
             purpose=purpose.value,
-            targets=[target_name(gao) for gao in targets_map],
+            targets=[_failure_key(gao) for gao in targets_map],
             may_repair=self.resources_left,
         )
         if self._llm_queries_stopped.is_set():
@@ -1929,7 +1947,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         for gao, coverage in sorted(gao_coverage.items(), key=operator.itemgetter(1)):
             if coverage >= threshold:
                 continue
-            name = target_name(gao)
+            name = _failure_key(gao)
             self._target_failures.observe(name, coverage)
             if not self._target_failures.is_backed_off(name):
                 filtered[gao] = coverage

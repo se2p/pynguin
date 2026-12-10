@@ -1852,3 +1852,23 @@ def test_select_uncovered_targets_includes_property_getters(
     )
     # The property targets are computed once per run.
     assert llmosa_algorithm._property_targets() is llmosa_algorithm._property_targets()
+
+
+def test_property_getter_and_setter_keep_separate_failure_memories(llmosa_algorithm):
+    """The failures of a setter's answers are not shown for its getter (#359)."""
+    cluster = generate_test_cluster("tests.fixtures.cluster.properties")
+    llmosa_algorithm.test_cluster = cluster
+    accessors = {
+        gao.accessor: gao
+        for gao in llmosa_algorithm._property_targets()
+        if gao.method_name == "celsius"
+    }
+    getter, setter = accessors["getter"], accessors["setter"]
+    assert llmosa_module._failure_key(getter) != llmosa_module._failure_key(setter)
+
+    memory = llmosa_algorithm._target_failures
+    memory.record_answer(
+        [llmosa_module._failure_key(setter)], "`temperature_0.celsius = -300` raised ValueError"
+    )
+    assert memory.last_failure(llmosa_module._failure_key(getter)) is None
+    assert memory.last_failure(llmosa_module._failure_key(setter))
