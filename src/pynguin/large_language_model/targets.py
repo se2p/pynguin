@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import sys
 from types import FunctionType
 from typing import TYPE_CHECKING, Literal
 
 import libcst as cst
 
 from pynguin.analyses.type_inference import HintInference
-from pynguin.ga.coveragegoals import BranchGoal, LineCoverageGoal
+from pynguin.ga.coveragegoals import AbstractCoverageGoal, BranchGoal, LineCoverageGoal
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericConstructor,
     GenericFunction,
@@ -408,18 +409,103 @@ def collect_uncovered_goals(
 
     result: dict[GenericCallableAccessibleObject, TargetDiagnosis] = {}
     for gao in ranges:
-        gao_lines = sorted(lines.get(gao, ()))
-        gao_branches = sorted(branches.get(gao, ()))
-        if not gao_lines and not gao_branches:
-            continue
-        kept_branches = gao_branches[:MAX_GOALS_PER_TARGET]
-        kept_lines = gao_lines[: MAX_GOALS_PER_TARGET - len(kept_branches)]
-        result[gao] = TargetDiagnosis(
-            uncovered_lines=tuple(kept_lines),
-            missing_branches=tuple(kept_branches),
-            omitted_goals=len(gao_lines) + len(gao_branches) - len(kept_lines) - len(kept_branches),
-        )
+        diagnosis = _goal_diagnosis(lines.get(gao, set()), branches.get(gao, set()))
+        if diagnosis:
+            result[gao] = diagnosis
     return result
+
+
+def _goal_diagnosis(lines: set[int], branches: set[tuple[int, bool]]) -> TargetDiagnosis:
+    """Lists uncovered goals, at most ``MAX_GOALS_PER_TARGET``, branch outcomes first.
+
+    Args:
+        lines: The lines of the uncovered line goals.
+        branches: The ``(line, outcome)`` pairs of the uncovered branch goals.
+
+    Returns:
+        The diagnosis that lists them; it is empty if there are no goals.
+    """
+    kept_branches = sorted(branches)[:MAX_GOALS_PER_TARGET]
+    kept_lines = sorted(lines)[: MAX_GOALS_PER_TARGET - len(kept_branches)]
+    return TargetDiagnosis(
+        uncovered_lines=tuple(kept_lines),
+        missing_branches=tuple(kept_branches),
+        omitted_goals=len(lines) + len(branches) - len(kept_lines) - len(kept_branches),
+    )
+
+
+def _code_object_label(
+    code_object_id: int, subject_properties: SubjectProperties
+) -> tuple[str, int]:
+    """Names the function or class that contains a code object, for a prompt.
+
+    Lambdas, comprehensions and generator expressions are named after the code
+    object they are written in, the module's own code as module-level code.
+
+    Args:
+        code_object_id: The id of the code object.
+        subject_properties: The properties of the subject under test.
+
+    Returns:
+        The label, for example ``"`Parser._advance` (line 42)"``, and the first line
+        of the named code object.
+    """
+    meta = subject_properties.existing_code_objects[code_object_id]
+    while meta.code_object.co_name.startswith("<") and meta.parent_code_object_id is not None:
+        meta = subject_properties.existing_code_objects[meta.parent_code_object_id]
+    code = meta.code_object
+    if code.co_name == "<module>":
+        return "module-level code", 0
+    name = code.co_qualname if sys.version_info >= (3, 11) else code.co_name
+    return f"`{name}` (line {code.co_firstlineno})", code.co_firstlineno
+
+
+def describe_uncovered_code(
+    uncovered_goals: Iterable[ff.FitnessFunction], subject_properties: SubjectProperties
+) -> list[str]:
+    """Lists the uncovered goals per function, for code that no target callable covers.
+
+    Used when no callable or property of the test cluster has an uncovered goal left,
+    while goals in code the tests cannot call directly remain uncovered, e.g., in
+    private helpers, dunder methods, nested functions or module-level code.
+
+    Args:
+        uncovered_goals: The uncovered goals.
+        subject_properties: The properties of the subject under test.
+
+    Returns:
+        One prompt entry per function: its name, followed by one indented line per
+        uncovered-goal list, ordered by the function's first line.
+    """
+    lines: dict[str, set[int]] = {}
+    branches: dict[str, set[tuple[int, bool]]] = {}
+    first_lines: dict[str, int] = {}
+    for fitness in uncovered_goals:
+        goal = getattr(fitness, "goal", None)
+        if not isinstance(goal, AbstractCoverageGoal):
+            continue
+        code_object_id = goal.code_object_id
+        if code_object_id not in subject_properties.existing_code_objects:
+            continue
+        label, first_line = _code_object_label(code_object_id, subject_properties)
+        first_lines[label] = first_line
+        location = _goal_location(fitness, subject_properties)
+        if location is None:
+            continue  # E.g., a branchless function that was never called.
+        line, outcome = location
+        if outcome is None:
+            lines.setdefault(label, set()).add(line)
+        else:
+            branches.setdefault(label, set()).add((line, outcome))
+
+    entries = []
+    for label in sorted(first_lines, key=first_lines.__getitem__):
+        described = describe(_goal_diagnosis(lines.get(label, set()), branches.get(label, set())))
+        entries.append(
+            f"- Uncovered code in {label}"
+            + ("".join(f"\n  - {line}" for line in described) or "\n  - Never executed")
+        )
+    return entries
 
 
 def goals_by_target(

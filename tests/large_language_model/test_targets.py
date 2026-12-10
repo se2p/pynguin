@@ -5,6 +5,7 @@
 #  SPDX-License-Identifier: MIT
 #
 import inspect
+import sys
 from unittest.mock import MagicMock
 
 import libcst as cst
@@ -13,7 +14,7 @@ import pytest
 import pynguin.ga.coveragegoals as bg
 from pynguin.analyses.module import generate_test_cluster
 from pynguin.configuration import ProblemCardType
-from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
+from pynguin.instrumentation.tracer import CodeObjectMetaData, LineMetaData, SubjectProperties
 from pynguin.large_language_model import targets
 from pynguin.large_language_model.problem_cards import ProblemCard
 from pynguin.large_language_model.targets import (
@@ -23,6 +24,7 @@ from pynguin.large_language_model.targets import (
     describe,
     describe_callable,
     describe_signature,
+    describe_uncovered_code,
     format_goals,
     format_line_numbers,
     goals_by_target,
@@ -337,3 +339,64 @@ def test_accesses_target_compares_the_accessible_of_a_callable():
     assert not accesses_target(statements, 0, gao)
     statements[0].accessible = gao
     assert accesses_target(statements, 0, gao)
+
+
+_UNCOVERED_CODE_MODULE = """\
+def _helper(x):
+    return sorted(x, key=lambda y: -y)
+
+
+class Foo:
+    def __eq__(self, other):
+        return True
+"""
+
+
+def _code_objects_of_module() -> dict[str, CodeObjectMetaData]:
+    module = compile(_UNCOVERED_CODE_MODULE, "module.py", "exec")
+    helper = next(c for c in module.co_consts if getattr(c, "co_name", "") == "_helper")
+    lambda_ = next(c for c in helper.co_consts if getattr(c, "co_name", "") == "<lambda>")
+    foo = next(c for c in module.co_consts if getattr(c, "co_name", "") == "Foo")
+    eq = next(c for c in foo.co_consts if getattr(c, "co_name", "") == "__eq__")
+    parents = {"module": None, "helper": 0, "lambda": 1, "eq": 0}
+    codes = {"module": module, "helper": helper, "lambda": lambda_, "eq": eq}
+    return {
+        name: CodeObjectMetaData(
+            code_object=codes[name],
+            parent_code_object_id=parents[name],
+            cfg=MagicMock(),
+            cdg=MagicMock(),
+        )
+        for name in codes
+    }
+
+
+def test_describe_uncovered_code_groups_goals_by_named_code_object(subject_properties):
+    metas = _code_objects_of_module()
+    for code_object_id, name in enumerate(("module", "helper", "lambda", "eq")):
+        subject_properties.existing_code_objects[code_object_id] = metas[name]
+    subject_properties.existing_lines[10] = LineMetaData(2, "module.py", 2)
+    subject_properties.existing_lines[11] = LineMetaData(0, "module.py", 5)
+    eq_never_called = MagicMock(goal=bg.BranchlessCodeObjectGoal(3))
+    goals = [
+        MagicMock(goal=bg.LineCoverageGoal(2, 10)),  # in the lambda, named after _helper
+        MagicMock(goal=bg.BranchGoal(1, 1, value=False)),  # line 11
+        MagicMock(goal=bg.LineCoverageGoal(0, 11)),
+        eq_never_called,
+        MagicMock(goal=bg.LineCoverageGoal(99, 10)),  # unknown code object
+        MagicMock(goal=None),
+    ]
+
+    result = describe_uncovered_code(goals, subject_properties)
+
+    eq_name = "Foo.__eq__" if sys.version_info >= (3, 11) else "__eq__"
+    assert result == [
+        "- Uncovered code in module-level code\n  - Uncovered lines: 5",
+        "- Uncovered code in `_helper` (line 1)\n  - Uncovered lines: 2"
+        "\n  - Branch outcomes never taken: line 11 (False)",
+        f"- Uncovered code in `{eq_name}` (line 6)\n  - Never executed",
+    ]
+
+
+def test_describe_uncovered_code_is_empty_without_goals(subject_properties):
+    assert describe_uncovered_code([], subject_properties) == []

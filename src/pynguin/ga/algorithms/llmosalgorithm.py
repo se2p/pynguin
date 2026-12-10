@@ -48,7 +48,6 @@ if TYPE_CHECKING:
 import operator
 
 import pynguin.configuration as config
-from pynguin.ga.coveragegoals import BranchGoal, LineCoverageGoal
 from pynguin.ga.stoppingcondition import MaxSearchTimeStoppingCondition
 from pynguin.large_language_model.llmagent import (
     LLMAgent,
@@ -74,7 +73,10 @@ from pynguin.large_language_model.population_tests import (
     select_population_tests,
 )
 from pynguin.large_language_model.problem_cards import ProblemCardBuilder, ProblemCardContext
-from pynguin.large_language_model.prompts.llmonlyiterationprompt import LLMOnlyIterationPrompt
+from pynguin.large_language_model.prompts.llmonlyiterationprompt import (
+    LLMOnlyIterationPrompt,
+    describe_coverage,
+)
 from pynguin.large_language_model.query_accounting import LLMQueryAccounting
 from pynguin.large_language_model.query_strategy import get_query_strategy
 from pynguin.large_language_model.target_failures import (
@@ -82,11 +84,10 @@ from pynguin.large_language_model.target_failures import (
     describe_common_failure,
 )
 from pynguin.large_language_model.targets import (
-    MAX_GOALS_PER_TARGET,
     PropertyTarget,
     TargetDiagnosis,
     collect_uncovered_goals,
-    format_line_numbers,
+    describe_uncovered_code,
     goals_of_targets,
     property_targets,
     source_range,
@@ -99,6 +100,8 @@ from pynguin.utils.generic.genericaccessibleobject import (
 from pynguin.utils.report import CoverageReport, LineAnnotation, get_coverage_report
 
 _MAX_REPORTED_FAILURES = 5
+# How many archive tests a prompt for uncovered code shows as examples.
+_UNCOVERED_CODE_EXAMPLE_TESTS = 3
 
 
 def _timed(step: Callable[[], None]) -> float:
@@ -331,11 +334,15 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._producer_idle_at: tuple[int, int] | None = None
         # The number of covered goals when the producer sent its last query.
         self._producer_sent_at: int | None = None
-        # Targets of the most recent producer query and those skipped until coverage
-        # changes because a passing producer query yielded zero coverage gain.
+        # The targets of the producer's last query and its executed answer, until the
+        # answer and its repairs ended and showed whether the query helped.
         self._producer_last_targets: list[GenericCallableAccessibleObject] = []
+        self._producer_answer: _Answer | None = None
+        # The targets skipped until the coverage changes: an answer for them had
+        # working test cases, but covered no new goal.
         self._producer_excluded_targets: set[GenericCallableAccessibleObject] = set()
-        self._producer_fallback_tried_at: tuple[int, int] | None = None
+        # The number of covered goals when the producer last asked for uncovered code.
+        self._producer_uncovered_code_sent_at: int | None = None
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
@@ -642,29 +649,43 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             # query did not help unless the coverage grows anyway, as in SYNC mode.
             self._back_off_check = (integrated, covered_before)
         if purpose is CallPurpose.PRODUCER and self._inflight_purpose is None:
-            self._record_producer_outcome(failures_before, had_chromosomes=bool(integrated))
+            self._record_producer_outcome(failures_before)
 
-    def _record_producer_outcome(self, failures_before: int, *, had_chromosomes: bool) -> None:
-        """Updates producer rotation and idle state after a producer query completes."""
-        covered_now = len(self._archive.covered_goals)
-        if self._producer_sent_at is not None and covered_now > self._producer_sent_at:
-            self._producer_excluded_targets.clear()
-            self._producer_fallback_tried_at = None
-            self._producer_idle_at = None
+    def _record_producer_outcome(self, failures_before: int) -> None:
+        """Lets the producer wait after an answer that changed nothing.
+
+        An answer with working test cases, or one whose repairs are still pending, is
+        judged once its repairs ended, see ``_rotate_producer_targets``.
+
+        Args:
+            failures_before: The number of recorded failures before the answer was used.
+        """
+        if len(self._archive.covered_goals) != self._producer_sent_at:
             return
-        if covered_now != self._producer_sent_at:
+        answer = self._producer_answer
+        if answer is not None and (answer.open_calls > 0 or answer.worked):
             return
-        if (
-            had_chromosomes
-            and self._producer_last_targets
-            and self._target_failures.failures_recorded == failures_before
-        ):
-            # Passing zero-gain query: rotate to another uncovered target
-            # instead of idling the producer permanently.
+        # Nothing changed since the query was sent: the next one would repeat it. A
+        # failure that the answer recorded changes the next prompt, and so the state.
+        self._producer_idle_at = (self._producer_sent_at, failures_before)
+
+    def _rotate_producer_targets(self, covered: int) -> None:
+        """Skips the last producer targets if their answer worked but covered nothing.
+
+        Asking for the same targets again would likely repeat the answer, so the
+        producer asks for the next uncovered targets until the coverage changes.
+        Called once the answer and all its repairs ended. If all of its test cases
+        failed, the recorded failure changes the next prompt for the same targets.
+
+        Args:
+            covered: The number of covered goals now.
+        """
+        answer = self._producer_answer
+        if answer is None or answer.open_calls > 0:
+            return
+        self._producer_answer = None
+        if answer.worked and covered == self._producer_sent_at:
             self._producer_excluded_targets.update(self._producer_last_targets)
-        else:
-            # Nothing changed (or a recorded failure will alter the next prompt).
-            self._producer_idle_at = (self._producer_sent_at, failures_before)
 
     def _use_background_result(
         self,
@@ -705,37 +726,6 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             self._update_goals_with(generation.chromosomes)
         return generation.chromosomes
 
-    def _dispatch_producer_fallback(self, covered: int, state: tuple[int, int]) -> bool:
-        """Dispatches a whole-module fallback producer query if uncovered goals remain."""
-        if self._producer_excluded_targets or self._producer_fallback_tried_at == state:
-            return False
-        fallback_prompt = self._build_whole_module_fallback_prompt()
-        if fallback_prompt is None:
-            return False
-        self._producer_idle_at = None
-        self._producer_sent_at = covered
-        self._producer_last_targets = []
-        self._producer_fallback_tried_at = state
-        count(RuntimeVariable.LLMProducerQueriesSubmitted)
-        generation = self._dispatch_llm_query(
-            CallPurpose.PRODUCER,
-            functools.partial(
-                self._query_llm_fallback_prompt,
-                fallback_prompt,
-                CallPurpose.PRODUCER,
-            ),
-            {},
-        )
-        if generation is not None and generation.chromosomes:
-            self._execute_answer(
-                CallPurpose.PRODUCER,
-                generation,
-                frozenset(self._archive.uncovered_goals),
-            )
-            self._integrate_llm_chromosomes(generation.chromosomes)
-            count(RuntimeVariable.LLMProducerTestsPublished, len(generation.chromosomes))
-        return True
-
     def _producer_is_ready(self) -> bool:
         """Whether the continuous producer may dispatch a new background query now."""
         llm_config = config.configuration.large_language_model
@@ -755,37 +745,45 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
 
         The query is due when the producer is enabled, no query is in flight,
         ``async_producer_delay`` seconds have passed since the last query completed,
-        and the late-budget guard allows a query.  After a query that left the
-        coverage unchanged, or when no target is left, it waits until the coverage
-        changes, since the next query would repeat the last one.
+        and the late-budget guard allows a query.  After an answer with working test
+        cases that covered no new goal, it asks for the next targets; when no target
+        callable is left, it asks once for the uncovered code that the tests cannot
+        call directly.  After a query that changed nothing, or once every target was
+        asked for, it waits until the coverage changes, since the next query would
+        repeat the last one.
         """
         if not self._producer_is_ready():
             return
         covered = len(self._archive.covered_goals)
-        state = (covered, self._target_failures.failures_recorded)
+        self._rotate_producer_targets(covered)
         if self._producer_sent_at is not None and covered != self._producer_sent_at:
+            # The skipped targets may get further now.
             self._producer_excluded_targets.clear()
-            self._producer_fallback_tried_at = None
+        state = (covered, self._target_failures.failures_recorded)
         if self._producer_idle_at == state:
             return
 
         targets_map, diagnostics = self._select_uncovered_targets(
             exclude=self._producer_excluded_targets
         )
-        if self._producer_excluded_targets:
-            targets_map = {
-                gao: cov
-                for gao, cov in targets_map.items()
-                if gao not in self._producer_excluded_targets
-            }
-            diagnostics = {gao: diag for gao, diag in diagnostics.items() if gao in targets_map}
-        if not targets_map:
-            if not self._dispatch_producer_fallback(covered, state):
-                self._producer_idle_at = state
+        prompt: Prompt | None = None
+        if targets_map:
+            prompt = self._build_targets_prompt(targets_map, diagnostics)
+        elif (
+            not self._producer_excluded_targets and self._producer_uncovered_code_sent_at != covered
+        ):
+            # No callable is left, but code the tests cannot call directly is; it is
+            # asked for once per coverage level.
+            prompt = self._build_uncovered_code_prompt()
+            self._producer_uncovered_code_sent_at = covered
+        if prompt is None:
+            # Every target was asked for since the coverage last changed.
+            self._producer_idle_at = state
             return
         self._producer_idle_at = None
         self._producer_sent_at = covered
         self._producer_last_targets = list(targets_map)
+        self._producer_answer = None
         count(RuntimeVariable.LLMProducerQueriesSubmitted)
         generation = self._dispatch_llm_query(
             CallPurpose.PRODUCER,
@@ -794,7 +792,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map,
                 diagnostics,
                 CallPurpose.PRODUCER,
-                prompt=self._build_targets_prompt(targets_map, diagnostics),
+                prompt=prompt,
             ),
             targets_map,
         )
@@ -833,6 +831,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         answer = _Answer(origin=origin, targets=generation.targets, open_calls=len(calls))
         if origin is CallPurpose.STALL:
             self._stall_answer = answer
+        else:
+            self._producer_answer = answer
         for call in calls:
             working = self._filter_working_test_cases(call.chromosomes)
             failing = _without(call.chromosomes, working)
@@ -1607,32 +1607,14 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             return None
 
         targets_map, diagnostics = self._select_uncovered_targets()
-        if not targets_map:
-            fallback_prompt = self._build_whole_module_fallback_prompt()
-            if fallback_prompt is None:
+        prompt: Prompt | None
+        if targets_map:
+            prompt = self._build_targets_prompt(targets_map, diagnostics)
+        else:
+            # No callable is left, but code the tests cannot call directly may be.
+            prompt = self._build_uncovered_code_prompt()
+            if prompt is None:
                 return None
-            self._stall_intervention_count += 1
-            self._stall_targets = []
-            generation = self._dispatch_llm_query(
-                CallPurpose.STALL,
-                functools.partial(
-                    self._query_llm_fallback_repeatedly,
-                    fallback_prompt,
-                    llm_config.llm_queries_per_stall,
-                ),
-                {},
-            )
-            if generation is None:
-                return None
-            if generation.chromosomes:
-                self._execute_answer(
-                    CallPurpose.STALL,
-                    generation,
-                    frozenset(self._archive.uncovered_goals),
-                )
-                self._integrate_llm_chromosomes(generation.chromosomes)
-                count(RuntimeVariable.LLMStallTestsPublished, len(generation.chromosomes))
-            return generation.chromosomes
 
         self._stall_intervention_count += 1
         self._stall_targets = list(targets_map)
@@ -1643,7 +1625,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map,
                 diagnostics,
                 llm_config.llm_queries_per_stall,
-                prompt=self._build_targets_prompt(targets_map, diagnostics),
+                prompt=prompt,
             ),
             targets_map,
         )
@@ -1698,7 +1680,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         queries: int,
         *,
-        prompt: UncoveredTargetsPrompt | None = None,
+        prompt: Prompt | None = None,
     ) -> LLMGeneration:
         """Sends the same stall query several times, as CodaMOSA's M queries per stall.
 
@@ -1789,200 +1771,38 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         diagnostics = self._diagnose_targets(filtered_gao_coverage_map, line_annotations)
         return filtered_gao_coverage_map, diagnostics
 
-    @staticmethod
-    def _format_fallback_entry(
-        label: str, lines: list[int], branches: list[tuple[int, bool]]
-    ) -> str:
-        """Formats one code object's uncovered lines and missing branches."""
-        kept_branches = branches[:MAX_GOALS_PER_TARGET]
-        kept_lines = lines[: MAX_GOALS_PER_TARGET - len(kept_branches)]
-        item = f"- Uncovered code in `{label}`"
-        if kept_lines:
-            item += f"\n  - Uncovered lines: {format_line_numbers(kept_lines)}"
-        if kept_branches:
-            outcomes = ", ".join(f"line {line} ({outcome})" for line, outcome in kept_branches)
-            item += f"\n  - Branch outcomes never taken: {outcomes}"
-        omitted = len(lines) + len(branches) - len(kept_lines) - len(kept_branches)
-        if omitted > 0:
-            item += f"\n  - ... and {omitted} more uncovered goals"
-        return item
+    def _build_uncovered_code_prompt(self) -> LLMOnlyIterationPrompt | None:
+        """Builds a prompt for uncovered code that no target callable contains.
 
-    def _collect_fallback_target_descriptions(
-        self, uncovered_goals: list[ff.FitnessFunction]
-    ) -> list[str]:
-        """Formats uncovered lines and branches grouped by code object for fallback prompts."""
-        subject_properties = self.executor.subject_properties
-        existing_cos = subject_properties.existing_code_objects
-        co_lines: dict[str, set[int]] = {}
-        co_branches: dict[str, set[tuple[int, bool]]] = {}
-        co_entries: set[str] = set()
-        for fitness in uncovered_goals:
-            goal = getattr(fitness, "goal", None)
-            co_id = getattr(goal, "code_object_id", None)
-            co_meta = (
-                existing_cos.get(co_id)
-                if co_id is not None and isinstance(existing_cos, dict)
-                else None
-            )
-            if co_meta is not None:
-                co_obj = co_meta.code_object
-                label = f"{co_obj.co_name} (starts at line {co_obj.co_firstlineno})"
-            else:
-                label = "module"
-            co_entries.add(label)
-            if isinstance(goal, LineCoverageGoal):
-                line_meta = subject_properties.existing_lines.get(goal.line_id)
-                if line_meta is not None:
-                    co_lines.setdefault(label, set()).add(line_meta.line_number)
-            elif isinstance(goal, BranchGoal):
-                pred_meta = subject_properties.existing_predicates.get(goal.predicate_id)
-                if pred_meta is not None:
-                    co_branches.setdefault(label, set()).add((pred_meta.line_no, goal.value))
-
-        return [
-            self._format_fallback_entry(
-                label, sorted(co_lines.get(label, ())), sorted(co_branches.get(label, ()))
-            )
-            for label in sorted(co_entries)
-        ]
-
-    def _report_uncovered_lines_summary(self) -> list[int]:
-        """Returns sorted uncovered line numbers from the current coverage report."""
-        solutions_test_suite = self.create_test_suite(self._archive.solutions)
-        try:
-            coverage_report: CoverageReport = get_coverage_report(
-                solutions_test_suite,
-                self.executor.subject_properties,
-                set(config.configuration.search_algorithm.coverage_metrics),
-            )
-            return sorted(
-                annot.line_no
-                for annot in coverage_report.line_annotations
-                if annot.total.covered < annot.total.existing
-            )
-        except Exception:  # noqa: BLE001
-            return []
-
-    def _archive_example_tests(self) -> list[str]:
-        """Returns source code for up to 3 archive solutions as prompt setup examples."""
-        pop_tests = config.configuration.large_language_model.prompt_population_tests
-        max_examples = min(3, max(1, pop_tests)) if isinstance(pop_tests, int) else 3
-        existing_tests: list[str] = []
-        for index, solution in enumerate(list(self._archive.solutions)[:max_examples]):
-            code = self._render_archive_test(solution, index)
-            if code:
-                existing_tests.append(code)
-        return existing_tests
-
-    @staticmethod
-    def _render_archive_test(solution: tcc.TestCaseChromosome, index: int) -> str:
-        """Safely renders one archive chromosome as pytest code."""
-        try:
-            return solution.test_case.to_test_function(index).code.strip()
-        except Exception:  # noqa: BLE001
-            return ""
-
-    def _build_whole_module_fallback_prompt(self) -> LLMOnlyIterationPrompt | None:
-        """Builds a whole-module uncovered-lines/branches prompt when no target exists.
-
-        Triggered when ``_select_uncovered_targets()`` returns empty even though
-        uncovered goals remain (for example in dunder methods, private helpers,
-        nested functions, or module-level code excluded from the test cluster).
+        Used when ``_select_uncovered_targets`` finds no callable or property with an
+        uncovered goal, while goals remain in code the tests cannot call directly,
+        e.g., in private helpers, special methods, nested functions or module-level
+        code.
 
         Returns:
-            A render-ready ``LLMOnlyIterationPrompt``, or ``None`` if no uncovered
-            goals remain in the archive.
+            The prompt, or ``None`` if no such goal is left.
         """
-        uncovered_archive = self._archive.uncovered_goals
-        if len(uncovered_archive) == 0:
-            return None
-
-        uncovered_goals = list(self._uncovered_goals_for_targeting()) or list(uncovered_archive)
-        fallback_targets = self._collect_fallback_target_descriptions(uncovered_goals)
-        report_uncovered_lines = self._report_uncovered_lines_summary()
-        if report_uncovered_lines:
-            fallback_targets.append(
-                f"- Module uncovered lines summary: {format_line_numbers(report_uncovered_lines)}"
-            )
-        if not fallback_targets:
-            fallback_targets.append(
-                f"- Remaining uncovered goals in module ({len(uncovered_archive)} uncovered)"
-            )
-
-        covered = len(self._archive.covered_goals)
-        total = getattr(self, "_number_of_goals", covered + len(uncovered_archive))
-        share = covered / total if total else 1.0
-        coverage_summary = (
-            f"{len(self._archive.solutions)} archive tests cover "
-            f"{covered} of {total} goals ({share:.0%})."
+        uncovered_code = describe_uncovered_code(
+            self._uncovered_goals_for_targeting(), self.executor.subject_properties
         )
-
+        if not uncovered_code:
+            return None
+        solutions = list(self._archive.solutions)
         return LLMOnlyIterationPrompt(
             [],
             get_module_context(),
             get_importable_module_path(),
-            coverage_summary=coverage_summary,
-            existing_tests=self._archive_example_tests(),
+            coverage_summary=describe_coverage(
+                len(solutions), len(self._archive.covered_goals), self._number_of_goals
+            ),
+            existing_tests=[
+                solution.test_case.to_test_function(index).code.strip()
+                for index, solution in enumerate(solutions[:_UNCOVERED_CODE_EXAMPLE_TESTS])
+            ],
             visibility_instructions=get_visibility_instructions(),
             tests_per_query=config.configuration.large_language_model.tests_per_query,
-            fallback_targets=fallback_targets,
+            uncovered_code=uncovered_code,
         )
-
-    def _query_llm_fallback_prompt(
-        self,
-        prompt: Prompt,
-        purpose: CallPurpose,
-    ) -> LLMGeneration:
-        """Executes a whole-module fallback LLM query safely on any thread.
-
-        Args:
-            prompt: Pre-built whole-module fallback prompt.
-            purpose: Why the query is made.
-
-        Returns:
-            The generated chromosomes, with their conversation.
-        """
-        generation = self.model.llm_test_case_handler.generate_chromosomes(
-            prompt,
-            self._llm_context(),
-            purpose=purpose.value,
-            targets=[],
-            may_repair=self.resources_left,
-        )
-        if self._llm_queries_stopped.is_set():
-            self._llm_accounting.query_cancelled()
-            return LLMGeneration(chromosomes=[])
-        if purpose is CallPurpose.STALL and generation.response is not None:
-            count(RuntimeVariable.LLMStallResponsesReceived)
-        return generation
-
-    def _query_llm_fallback_repeatedly(
-        self,
-        prompt: Prompt,
-        queries: int,
-    ) -> LLMGeneration:
-        """Sends a whole-module fallback stall query ``queries`` times.
-
-        Args:
-            prompt: Pre-built whole-module fallback prompt.
-            queries: How many queries to send, at least one.
-
-        Returns:
-            The combined chromosomes of all queries, with each query's generation in ``parts``.
-        """
-        chromosomes: list[tcc.TestCaseChromosome] = []
-        parts: list[LLMGeneration] = []
-        generation = LLMGeneration(chromosomes=[])
-        for query in range(max(1, queries)):
-            if self._llm_queries_stopped.is_set():
-                break
-            if query > 0 and not (self.resources_left() and self._enough_budget_for_llm()):
-                break
-            count(RuntimeVariable.LLMStallQueriesSubmitted)
-            generation = self._query_llm_fallback_prompt(prompt, CallPurpose.STALL)
-            chromosomes += generation.chromosomes
-            parts.append(generation)
-        return dataclasses.replace(generation, chromosomes=chromosomes, parts=tuple(parts))
 
     def _property_targets(self) -> list[PropertyTarget]:
         """The getters and setters of the properties of the classes under test.
@@ -2105,7 +1925,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis],
         purpose: CallPurpose = CallPurpose.UNCOVERED_TARGETS,
         *,
-        prompt: UncoveredTargetsPrompt | None = None,
+        prompt: Prompt | None = None,
     ) -> LLMGeneration:
         """Queries the LLM for uncovered targets and parses results into chromosomes.
 
@@ -2117,17 +1937,17 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             diagnostics: Mapping of callables to their uncovered goals and hints.
             purpose: Why the query is made, for the trace and the stall counters.
             prompt: The prompt, if it was already built; otherwise it is built here.
+                A prompt for uncovered code comes without targets.
 
         Returns:
             The generated chromosomes, with their conversation.
         """
-        if not targets_map:
-            return LLMGeneration(chromosomes=[])
-
+        if prompt is None:
+            if not targets_map:
+                return LLMGeneration(chromosomes=[])
+            prompt = self._build_targets_prompt(targets_map, diagnostics)
         cards = [card for diagnosis in diagnostics.values() for card in diagnosis.cards]
         self._problem_cards.mark_published(cards)
-        if prompt is None:
-            prompt = self._build_targets_prompt(targets_map, diagnostics)
         generation = self.model.llm_test_case_handler.generate_chromosomes(
             prompt,
             self._llm_context(),

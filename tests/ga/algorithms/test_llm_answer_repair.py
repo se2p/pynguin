@@ -123,7 +123,11 @@ def algorithm():
     algorithm._llm_context = MagicMock()
     algorithm._targeted_goals = MagicMock(return_value=frozenset())
     algorithm._build_targets_prompt = MagicMock()
-    algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))
+    target = MagicMock()
+    algorithm._select_uncovered_targets = MagicMock(
+        side_effect=lambda *, exclude=(): ({} if target in exclude else {target: 0.0}, {})
+    )
+    algorithm._build_uncovered_code_prompt = MagicMock(return_value=None)
     algorithm._filter_working_test_cases = MagicMock(side_effect=_runs_cleanly)
     return algorithm
 

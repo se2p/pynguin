@@ -23,6 +23,21 @@ if TYPE_CHECKING:
     from pynguin.utils.generic.genericaccessibleobject import GenericCallableAccessibleObject
 
 
+def describe_coverage(tests: int, covered: int, total: int) -> str:
+    """Describes how many goals the tests cover, for the coverage section.
+
+    Args:
+        tests: The number of tests.
+        covered: The number of covered goals.
+        total: The number of goals.
+
+    Returns:
+        For example ``"5 tests cover 12 of 20 goals (60%)."``.
+    """
+    share = covered / total if total else 1.0
+    return f"{tests} tests cover {covered} of {total} goals ({share:.0%})."
+
+
 class LLMOnlyIterationPrompt(Prompt):
     """Asks for tests for the uncovered callables, with the feedback of the last rounds.
 
@@ -46,7 +61,7 @@ class LLMOnlyIterationPrompt(Prompt):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] | None = None,
         visibility_instructions: str = "",
         tests_per_query: int = 0,
-        fallback_targets: Sequence[str] = (),
+        uncovered_code: Sequence[str] = (),
     ):
         """Initializes the prompt.
 
@@ -63,14 +78,14 @@ class LLMOnlyIterationPrompt(Prompt):
                 module the generated tests may call.
             tests_per_query: How many test functions to ask for; 0 asks for no
                 particular number.
-            fallback_targets: Pre-formatted uncovered-target descriptions used when
-                ``callables`` is empty (e.g. uncovered dunders, private helpers, or
-                module-level code not in the test cluster).
+            uncovered_code: The entries of ``describe_uncovered_code``: uncovered
+                code the tests cannot call directly. The prompt asks for it instead of
+                the callables, which are then left empty.
         """
         self._targets = UncoveredTargetsPrompt(
             callables, module_code, module_path, diagnostics=diagnostics
         )
-        self._fallback_targets = list(fallback_targets)
+        self.uncovered_code = list(uncovered_code)
         self.module_code = module_code
         self.module_path = module_path
         self.visibility_instructions = visibility_instructions
@@ -83,6 +98,7 @@ class LLMOnlyIterationPrompt(Prompt):
     def _template_vars(self) -> list[str]:
         return [
             "uncovered_targets",
+            "uncovered_code",
             "module_code",
             "module_path",
             "visibility_instructions",
@@ -100,11 +116,9 @@ class LLMOnlyIterationPrompt(Prompt):
         Returns:
             The rendered request.
         """
-        uncovered_targets = self._targets.build_callables_prompt_section() or list(
-            self._fallback_targets
-        )
         return self.render(
-            uncovered_targets=uncovered_targets,
+            uncovered_targets=self._targets.build_callables_prompt_section(),
+            uncovered_code=self.uncovered_code,
             module_code=self.module_code,
             module_path=self.module_path,
             visibility_instructions=self.visibility_instructions,
