@@ -29,7 +29,7 @@ from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
 
     import pynguin.ga.computations as ff
     import pynguin.ga.testcasechromosome as tcc
@@ -345,6 +345,8 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
 
     def _select_uncovered_targets(
         self,
+        *,
+        exclude: Collection[GenericCallableAccessibleObject] = (),
     ) -> tuple[
         dict[GenericCallableAccessibleObject, float],
         dict[GenericCallableAccessibleObject, TargetDiagnosis],
@@ -353,6 +355,9 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
 
         Runs synchronously on the main thread to safely inspect the archive and test
         cluster before any background LLM queries are dispatched.
+
+        Args:
+            exclude: Optional targets to skip during selection.
 
         Returns:
             A tuple containing the single-target coverage map and its diagnostics.
@@ -386,9 +391,8 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         )
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
-        gao_coverage_map = self._calculate_gao_coverage_map(
-            self._eligible_gaos_for_targeting(), line_annotations
-        )
+        eligible = (gao for gao in self._eligible_gaos_for_targeting() if gao not in exclude)
+        gao_coverage_map = self._calculate_gao_coverage_map(eligible, line_annotations)
         filtered_gao_coverage_map = self._filter_gao_by_coverage(gao_coverage_map)
         targeted_gao_coverage_map = select_highest_priority_target(filtered_gao_coverage_map)
         diagnostics = self._diagnose_targets(targeted_gao_coverage_map, line_annotations)

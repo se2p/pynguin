@@ -46,6 +46,7 @@ class LLMOnlyIterationPrompt(Prompt):
         diagnostics: dict[GenericCallableAccessibleObject, TargetDiagnosis] | None = None,
         visibility_instructions: str = "",
         tests_per_query: int = 0,
+        fallback_targets: Sequence[str] = (),
     ):
         """Initializes the prompt.
 
@@ -62,10 +63,14 @@ class LLMOnlyIterationPrompt(Prompt):
                 module the generated tests may call.
             tests_per_query: How many test functions to ask for; 0 asks for no
                 particular number.
+            fallback_targets: Pre-formatted uncovered-target descriptions used when
+                ``callables`` is empty (e.g. uncovered dunders, private helpers, or
+                module-level code not in the test cluster).
         """
         self._targets = UncoveredTargetsPrompt(
             callables, module_code, module_path, diagnostics=diagnostics
         )
+        self._fallback_targets = list(fallback_targets)
         self.module_code = module_code
         self.module_path = module_path
         self.visibility_instructions = visibility_instructions
@@ -95,8 +100,11 @@ class LLMOnlyIterationPrompt(Prompt):
         Returns:
             The rendered request.
         """
+        uncovered_targets = self._targets.build_callables_prompt_section() or list(
+            self._fallback_targets
+        )
         return self.render(
-            uncovered_targets=self._targets.build_callables_prompt_section(),
+            uncovered_targets=uncovered_targets,
             module_code=self.module_code,
             module_path=self.module_path,
             visibility_instructions=self.visibility_instructions,

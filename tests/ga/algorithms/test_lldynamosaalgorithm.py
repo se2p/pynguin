@@ -781,3 +781,22 @@ def test_eligible_gaos_for_targeting_includes_active_property_getters(lldynamosa
     result = lldynamosa_algorithm._eligible_gaos_for_targeting()
 
     assert [(gao.method_name, gao.accessor) for gao in result] == [("fahrenheit", "getter")]
+
+
+def test_select_uncovered_targets_respects_exclude(lldynamosa_algorithm):
+    """Excluded callables are skipped when selecting the highest-priority uncovered target."""
+    target_a = MagicMock(spec=GenericCallableAccessibleObject)
+    target_b = MagicMock(spec=GenericCallableAccessibleObject)
+    lldynamosa_algorithm._eligible_gaos_for_targeting = MagicMock(return_value=[target_a, target_b])
+    lldynamosa_algorithm._calculate_gao_coverage_map = MagicMock(
+        side_effect=lambda eligible, _ann: dict.fromkeys(eligible, 0.0)
+    )
+    lldynamosa_algorithm._filter_gao_by_coverage = MagicMock(side_effect=lambda m: m)
+    lldynamosa_algorithm._diagnose_targets = MagicMock(return_value={})
+    lldynamosa_algorithm.create_test_suite = MagicMock(return_value=MagicMock())
+
+    with patch("pynguin.ga.algorithms.lldynamosaalgorithm.get_coverage_report") as mock_report:
+        mock_report.return_value.line_annotations = []
+        targets, _ = lldynamosa_algorithm._select_uncovered_targets(exclude={target_a})
+
+    assert list(targets) == [target_b]

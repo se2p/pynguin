@@ -1872,3 +1872,112 @@ def test_property_getter_and_setter_keep_separate_failure_memories(llmosa_algori
     )
     assert memory.last_failure(llmosa_module._failure_key(getter)) is None
     assert memory.last_failure(llmosa_module._failure_key(setter))
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_rotates_through_targets_on_passing_zero_gain(mock_config, llmosa_algorithm):
+    """A passing zero-gain producer query rotates to the next target before idling."""
+    target_a = MagicMock(spec=GenericCallableAccessibleObject)
+    target_b = MagicMock(spec=GenericCallableAccessibleObject)
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llmosa_algorithm._execute_answer = MagicMock()
+    llmosa_algorithm._integrate_llm_chromosomes = MagicMock()
+    llmosa_algorithm._update_goals_with = MagicMock()
+    llmosa_algorithm._is_stale = MagicMock(return_value=False)
+
+    def select_with_exclude(*, exclude=()):
+        for candidate in (target_a, target_b):
+            if candidate not in exclude:
+                return ({candidate: 0.0}, {})
+        return ({}, {})
+
+    llmosa_algorithm._select_uncovered_targets = MagicMock(side_effect=select_with_exclude)
+
+    # First dispatch targets target_a.
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+    assert llmosa_algorithm._producer_last_targets == [target_a]
+
+    # Passing zero-gain result rotates to target_b on the same poll cycle.
+    dummy_chrom = MagicMock(spec=tcc.TestCaseChromosome)
+    strategy.poll.return_value = LLMGeneration(chromosomes=[dummy_chrom])
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 2
+    assert llmosa_algorithm._producer_last_targets == [target_b]
+
+    # Second passing zero-gain result exhausts both targets and idles without fallback.
+    strategy.poll.return_value = LLMGeneration(chromosomes=[dummy_chrom])
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 2
+    assert llmosa_algorithm._producer_idle_at == (0, 0)
+
+    # Once coverage grows, exclusions reset and target_a can be queried again.
+    strategy.poll.return_value = None
+    llmosa_algorithm._archive.covered_goals = {MagicMock()}
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 3
+    assert llmosa_algorithm._producer_last_targets == [target_a]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_stall_falls_back_to_whole_module_prompt_when_targets_empty(mock_config, llmosa_algorithm):
+    """When no callable/property target is selected but goals remain, stall uses fallback."""
+    mock_config.configuration.large_language_model.max_llm_interventions = -1
+    mock_config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    mock_config.configuration.large_language_model.llm_queries_per_stall = 1
+    mock_config.configuration.large_language_model.prompt_population_tests = 2
+    mock_config.configuration.large_language_model.tests_per_query = 3
+    mock_config.configuration.search_algorithm.coverage_metrics = ["branch"]
+    mock_config.configuration.module_name = "demo_mod"
+
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({}, {}))
+    uncovered_goal = MagicMock()
+    uncovered_goal.goal = None
+    llmosa_algorithm._archive.uncovered_goals = {uncovered_goal}
+    llmosa_algorithm._archive.covered_goals = set()
+    llmosa_algorithm._archive.solutions = []
+    llmosa_algorithm._number_of_goals = 2
+    llmosa_algorithm._report_uncovered_lines_summary = MagicMock(return_value=[12, 13])
+
+    captured = {}
+
+    def fake_fallback(prompt, queries):
+        captured["prompt"] = prompt
+        captured["queries"] = queries
+        return LLMGeneration(chromosomes=[])
+
+    llmosa_algorithm._query_llm_fallback_repeatedly = MagicMock(side_effect=fake_fallback)
+
+    with (
+        patch("pynguin.ga.algorithms.llmosalgorithm.get_module_context", return_value="x = 1"),
+        patch(
+            "pynguin.ga.algorithms.llmosalgorithm.get_importable_module_path",
+            return_value="demo_mod",
+        ),
+        patch("pynguin.ga.algorithms.llmosalgorithm.get_visibility_instructions", return_value=""),
+    ):
+        result = llmosa_algorithm._maybe_intervene_on_stall()
+
+    assert result == []
+    assert llmosa_algorithm._stall_intervention_count == 1
+    assert captured["queries"] == 1
+    assert captured["prompt"]._fallback_targets
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_falls_back_to_whole_module_prompt_in_async_mode(mock_config, llmosa_algorithm):
+    """Async producer dispatches whole-module fallback once when no target exists, then idles."""
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({}, {}))
+    fake_prompt = MagicMock()
+    llmosa_algorithm._build_whole_module_fallback_prompt = MagicMock(return_value=fake_prompt)
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+
+    # After the fallback returns with no coverage change, it idles instead of looping.
+    strategy.poll.return_value = LLMGeneration(chromosomes=[])
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
