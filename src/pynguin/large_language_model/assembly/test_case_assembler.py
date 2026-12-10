@@ -21,7 +21,7 @@ from libcst.metadata.scope_provider import Assignment
 
 import pynguin.configuration as config
 from pynguin.analyses.constants import EmptyConstantProvider
-from pynguin.analyses.typesystem import Instance, NoneType, TupleType, is_primitive_type
+from pynguin.analyses.typesystem import AnyType, Instance, NoneType, TupleType, is_primitive_type
 from pynguin.large_language_model.generation.type_knowledge_cache import TypeKnowledgeCache
 from pynguin.large_language_model.parsing.template_parser import STFTemplateParser
 from pynguin.large_language_model.parsing.template_validator import STFTemplateValidator
@@ -231,9 +231,66 @@ class TestCaseAssembler:
             and not target_callable.is_classmethod()
         )
 
+    @staticmethod
+    def _collect_mro_required_init_params(
+        owner_type: type,
+        existing_names: set[str],
+    ) -> list[str]:
+        """Collect required keyword-accepting ``__init__`` parameters along the MRO."""
+        skipped_kinds = {
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+            inspect.Parameter.POSITIONAL_ONLY,
+        }
+        collected: list[str] = []
+        seen = set(existing_names)
+        for base in owner_type.__mro__[1:]:
+            if base is object:
+                break
+            base_init = getattr(base, "__init__", None)
+            if not callable(base_init):
+                continue
+            try:
+                base_sig = inspect.signature(base_init)
+            except (ValueError, TypeError):
+                continue
+            for p_name, param in base_sig.parameters.items():
+                if p_name == "self" or param.kind in skipped_kinds:
+                    continue
+                if param.default is inspect.Parameter.empty and p_name not in seen:
+                    collected.append(p_name)
+                    seen.add(p_name)
+            if not any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in base_sig.parameters.values()
+            ):
+                break
+        return collected
+
     def _get_setup_parameters(self, target_callable: GenericCallableAccessibleObject) -> dict:
-        """Add the receiver locally without changing Pynguin's inferred signature."""
-        parameters = dict(target_callable.inferred_signature.original_parameters)
+        """Add the receiver locally without changing Pynguin's inferred signature.
+
+        Skips variadic parameters (``*args`` / ``**kwargs``) from literal parameter
+        binding. For constructors accepting ``**kwargs``, walks the owner class MRO
+        to collect any required parameters from parent ``__init__`` methods that are
+        not already declared in the child signature.
+        """
+        variadic_kinds = {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+        sig_params = self._get_signature_parameters(target_callable)
+        parameters = {
+            k: v
+            for k, v in target_callable.inferred_signature.original_parameters.items()
+            if k not in sig_params or sig_params[k].kind not in variadic_kinds
+        }
+        has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if isinstance(target_callable, GenericConstructor) and has_var_keyword:
+            owner_type = (
+                target_callable.owner.raw_type if target_callable.owner is not None else None
+            )
+            if isinstance(owner_type, type):
+                for p_name in self._collect_mro_required_init_params(
+                    owner_type, set(parameters) | set(sig_params)
+                ):
+                    parameters[p_name] = AnyType()
         if isinstance(target_callable, GenericMethod) and self._requires_receiver(target_callable):
             receiver_type = target_callable.instantiated_owner or Instance(target_callable.owner)
             parameters = {

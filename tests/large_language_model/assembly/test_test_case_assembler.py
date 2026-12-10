@@ -13,7 +13,7 @@ import libcst as cst
 import pytest
 
 import pynguin.configuration as config
-from pynguin.analyses.typesystem import ANY, Instance, TypeInfo, TypeSystem
+from pynguin.analyses.typesystem import ANY, InferredSignature, Instance, TypeInfo, TypeSystem
 from pynguin.large_language_model.assembly.test_case_assembler import TestCaseAssembler
 from pynguin.large_language_model.parsing.template_validator import ValidationResult
 from pynguin.testcase.testcase import UNTRACKED_LLM_LINEAGE, TestCase
@@ -1197,3 +1197,51 @@ def test_needs_object_setup_for_functions(
 def test_needs_object_setup_for_receiver(receiver_assembler, kind: str, *, expected: bool) -> None:
     """An instance-method receiver needs a template, a static method's owner does not."""
     assert receiver_assembler.needs_object_setup(_receiver_method(kind)) is expected
+
+
+def test_setup_parameters_skip_variadic_and_collect_mro_required_init_params(
+    assembler: TestCaseAssembler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skips *args/**kwargs and collects required parent __init__ params along MRO."""
+
+    class BaseStream:
+        def __init__(self, msg, with_headers="yes"):
+            self.msg = msg
+            self.with_headers = with_headers
+
+    class EncodedStream(BaseStream):
+        def __init__(self, env="default", *args, **kwargs):
+            super().__init__(**kwargs)
+            self.env = env
+            self.args = args
+
+    inferred = InferredSignature(
+        signature=inspect.signature(EncodedStream.__init__),
+        original_parameters={
+            "env": Instance(TypeInfo(str)),
+            "args": ANY,
+            "kwargs": ANY,
+        },
+        original_return_type=Instance(TypeInfo(EncodedStream)),
+        type_system=assembler.test_cluster.type_system,
+    )
+    target = GenericConstructor(owner=TypeInfo(EncodedStream), inferred_signature=inferred)
+
+    params = assembler._get_setup_parameters(target)
+    assert "args" not in params
+    assert "kwargs" not in params
+    assert "env" in params
+    assert "msg" in params
+    assert "with_headers" not in params
+
+    result, _ = _execute_target_statement(
+        assembler,
+        target,
+        {"msg": "msg_0"},
+        {"sut": SimpleNamespace(EncodedStream=EncodedStream), "msg_0": "hello"},
+        monkeypatch,
+    )
+    assert isinstance(result, EncodedStream)
+    assert result.msg == "hello"
+    assert result.env == "default"
+    assert result.with_headers == "yes"
