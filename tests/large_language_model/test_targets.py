@@ -398,5 +398,22 @@ def test_describe_uncovered_code_groups_goals_by_named_code_object(subject_prope
     ]
 
 
+def test_describe_uncovered_code_leaves_out_goals_of_target_callables(subject_properties):
+    metas = _code_objects_of_module()
+    for code_object_id, name in enumerate(("module", "helper", "lambda", "eq")):
+        subject_properties.existing_code_objects[code_object_id] = metas[name]
+    subject_properties.existing_lines[10] = LineMetaData(2, "module.py", 2)
+    subject_properties.existing_lines[11] = LineMetaData(0, "module.py", 5)
+    goals = [
+        MagicMock(goal=bg.LineCoverageGoal(2, 10)),  # in _helper, lines 1-2
+        MagicMock(goal=bg.LineCoverageGoal(0, 11)),
+        MagicMock(goal=bg.BranchlessCodeObjectGoal(3)),  # Foo.__eq__, lines 5-7
+    ]
+
+    result = describe_uncovered_code(goals, subject_properties, [(1, 2), (6, 7)])
+
+    assert result == ["- Uncovered code in module-level code\n  - Uncovered lines: 5"]
+
+
 def test_describe_uncovered_code_is_empty_without_goals(subject_properties):
     assert describe_uncovered_code([], subject_properties) == []

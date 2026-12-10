@@ -461,7 +461,9 @@ def _code_object_label(
 
 
 def describe_uncovered_code(
-    uncovered_goals: Iterable[ff.FitnessFunction], subject_properties: SubjectProperties
+    uncovered_goals: Iterable[ff.FitnessFunction],
+    subject_properties: SubjectProperties,
+    target_ranges: Iterable[tuple[int, int]] = (),
 ) -> list[str]:
     """Lists the uncovered goals per function, for code that no target callable covers.
 
@@ -472,11 +474,15 @@ def describe_uncovered_code(
     Args:
         uncovered_goals: The uncovered goals.
         subject_properties: The properties of the subject under test.
+        target_ranges: The source ranges of the target callables. Goals in them are
+            left out: the prompts for these callables ask for them, and a callable
+            may be left out of those on purpose, e.g., after its answers kept failing.
 
     Returns:
         One prompt entry per function: its name, followed by one indented line per
         uncovered-goal list, ordered by the function's first line.
     """
+    ranges = list(target_ranges)
     lines: dict[str, set[int]] = {}
     branches: dict[str, set[tuple[int, bool]]] = {}
     first_lines: dict[str, int] = {}
@@ -487,9 +493,16 @@ def describe_uncovered_code(
         code_object_id = goal.code_object_id
         if code_object_id not in subject_properties.existing_code_objects:
             continue
+        location = _goal_location(fitness, subject_properties)
+        line_no = (
+            subject_properties.existing_code_objects[code_object_id].code_object.co_firstlineno
+            if location is None
+            else location[0]
+        )
+        if any(start <= line_no <= end for start, end in ranges):
+            continue
         label, first_line = _code_object_label(code_object_id, subject_properties)
         first_lines[label] = first_line
-        location = _goal_location(fitness, subject_properties)
         if location is None:
             continue  # E.g., a branchless function that was never called.
         line, outcome = location

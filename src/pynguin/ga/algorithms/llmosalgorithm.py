@@ -1754,28 +1754,32 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
         line_annotations: list[LineAnnotation] = coverage_report.line_annotations
 
-        candidates = (
-            gao
-            for gao in itertools.chain(
-                (
-                    gao
-                    for gao in self.test_cluster.accessible_objects_under_test
-                    if isinstance(gao, GenericCallableAccessibleObject)
-                ),
-                self._property_targets(),
-            )
-            if gao not in exclude
-        )
+        candidates = (gao for gao in self._target_callables() if gao not in exclude)
         gao_coverage_map = self._calculate_gao_coverage_map(candidates, line_annotations)
         filtered_gao_coverage_map = self._filter_gao_by_coverage(gao_coverage_map)
         diagnostics = self._diagnose_targets(filtered_gao_coverage_map, line_annotations)
         return filtered_gao_coverage_map, diagnostics
 
+    def _target_callables(self) -> Iterable[GenericCallableAccessibleObject]:
+        """The callables under test and the property accessors, the possible targets.
+
+        Returns:
+            The callables, then the getters and setters of the properties.
+        """
+        return itertools.chain(
+            (
+                gao
+                for gao in self.test_cluster.accessible_objects_under_test
+                if isinstance(gao, GenericCallableAccessibleObject)
+            ),
+            self._property_targets(),
+        )
+
     def _build_uncovered_code_prompt(self) -> LLMOnlyIterationPrompt | None:
         """Builds a prompt for uncovered code that no target callable contains.
 
-        Used when ``_select_uncovered_targets`` finds no callable or property with an
-        uncovered goal, while goals remain in code the tests cannot call directly,
+        Used when ``_select_uncovered_targets`` finds no callable or property to ask
+        for, while goals remain outside of them, in code the tests cannot call directly,
         e.g., in private helpers, special methods, nested functions or module-level
         code.
 
@@ -1783,7 +1787,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             The prompt, or ``None`` if no such goal is left.
         """
         uncovered_code = describe_uncovered_code(
-            self._uncovered_goals_for_targeting(), self.executor.subject_properties
+            self._uncovered_goals_for_targeting(),
+            self.executor.subject_properties,
+            [rng for gao in self._target_callables() if (rng := source_range(gao)) is not None],
         )
         if not uncovered_code:
             return None

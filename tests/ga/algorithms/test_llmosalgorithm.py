@@ -2070,6 +2070,19 @@ def test_build_uncovered_code_prompt(mock_config, llmosa_algorithm):
     assert prompt.tests_per_query == 2
 
 
+def test_build_uncovered_code_prompt_leaves_out_target_callables(llmosa_algorithm):
+    target = MagicMock()
+    llmosa_algorithm._target_callables = MagicMock(return_value=[target])
+    llmosa_algorithm._uncovered_goals_for_targeting = MagicMock(return_value=[])
+    with (
+        patch.object(llmosa_module, "source_range", return_value=(3, 8)),
+        patch.object(llmosa_module, "describe_uncovered_code", return_value=[]) as describe,
+    ):
+        assert llmosa_algorithm._build_uncovered_code_prompt() is None
+
+    assert describe.call_args.args[2] == [(3, 8)]
+
+
 def test_build_uncovered_code_prompt_without_uncovered_code(llmosa_algorithm):
     llmosa_algorithm._uncovered_goals_for_targeting = MagicMock(return_value=[])
 
