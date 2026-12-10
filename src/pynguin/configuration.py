@@ -964,10 +964,18 @@ class TestCreationConfiguration:
     of only modifiers for that type. Expects values in [0, 1]."""
 
     generate_field_statements: bool = False
-    """Whether to discover public fields/properties of analysed classes and emit
-    attribute-access statements (``var_1 = var_0.field``) for them. Off by default
+    """Whether to discover the public plain data attributes of analysed classes and
+    emit attribute-access statements (``var_1 = var_0.field``) for them. Off by default
     because it is new behaviour relative to the class-based representation, where
-    fields only ever entered generation through the LLM subsystem."""
+    fields only ever entered generation through the LLM subsystem. Properties are
+    controlled by ``generate_property_statements``."""
+
+    generate_property_statements: bool = True
+    """Whether to discover the public properties of analysed classes and emit
+    property reads (``var_1 = var_0.prop``) for them. Unlike a plain attribute, a
+    property getter runs code that can have branches; the properties of a class
+    under test are also objects under test, so that the search reads them to cover
+    their getters."""
 
 
 @dataclasses.dataclass

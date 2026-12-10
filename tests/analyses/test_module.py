@@ -960,7 +960,20 @@ def _owned_field_names(objs_by_key, owner_suffix):
     }
 
 
-def test_analyse_fields_disabled_by_default():
+def test_analyse_fields_registers_only_properties_by_default():
+    cluster = generate_test_cluster("tests.fixtures.cluster.fields")
+    assert _owned_field_names(cluster.modifiers, "WithFields") == {"value"}
+
+
+def test_analyse_fields_registers_only_plain_fields_without_properties():
+    config.configuration.test_creation.generate_field_statements = True
+    config.configuration.test_creation.generate_property_statements = False
+    cluster = generate_test_cluster("tests.fixtures.cluster.fields")
+    assert _owned_field_names(cluster.modifiers, "WithFields") == {"counter", "helper"}
+
+
+def test_analyse_fields_registers_nothing_when_both_disabled():
+    config.configuration.test_creation.generate_property_statements = False
     cluster = generate_test_cluster("tests.fixtures.cluster.fields")
     fields = [
         obj for objs in cluster.modifiers.values() for obj in objs if isinstance(obj, GenericField)
@@ -1472,7 +1485,6 @@ def test_infer_c_constructor_signature_ignores_var_args_runtime_signature():
 
 
 def test_analyse_fields_registers_properties_under_test():
-    config.configuration.test_creation.generate_field_statements = True
     cluster = generate_test_cluster("tests.fixtures.cluster.properties")
     under_test = {
         obj.field for obj in cluster.accessible_objects_under_test if isinstance(obj, GenericField)
@@ -1488,5 +1500,7 @@ def test_analyse_fields_registers_properties_under_test():
 
 
 def test_analyse_fields_keeps_properties_out_of_test_when_disabled():
+    config.configuration.test_creation.generate_field_statements = True
+    config.configuration.test_creation.generate_property_statements = False
     cluster = generate_test_cluster("tests.fixtures.cluster.properties")
     assert not any(isinstance(obj, GenericField) for obj in cluster.accessible_objects_under_test)

@@ -33,7 +33,7 @@ class Temperature:
 
 
 def test_run_pynguin_reads_property_to_cover_its_getter(tmp_path: Path) -> None:
-    """With field statements on, an exported test reads ``fahrenheit``."""
+    """By default, an exported test reads ``fahrenheit``."""
     project = tmp_path / "project"
     project.mkdir()
     (project / f"{_MODULE}.py").write_text(_SOURCE)
@@ -46,7 +46,6 @@ def test_run_pynguin_reads_property_to_cover_its_getter(tmp_path: Path) -> None:
         seeding=config.SeedingConfiguration(seed=0),
     )
     conf.stopping.maximum_search_time = 10
-    conf.test_creation.generate_field_statements = True
     conf.test_case_output.assertion_generation = config.AssertionGenerator.NONE
     set_configuration(conf)
     try:

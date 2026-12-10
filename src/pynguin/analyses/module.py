@@ -1889,8 +1889,8 @@ def __analyse_fields(
     Properties of a class under test are also registered as accessible objects
     under test, so that the search reads them just to cover their getter.
 
-    Gated behind ``test_creation.generate_field_statements``;
-    when disabled this is a no-op.
+    Properties are gated behind ``test_creation.generate_property_statements``,
+    plain data attributes behind ``test_creation.generate_field_statements``.
 
     Args:
         type_info: The type whose fields are analysed.
@@ -1898,18 +1898,19 @@ def __analyse_fields(
         test_cluster: The test cluster to register the fields with.
         add_to_test: Whether the class is under test.
     """
-    if not config.configuration.test_creation.generate_field_statements:
-        return
+    test_creation = config.configuration.test_creation
+    with_fields = test_creation.generate_field_statements
+    with_properties = test_creation.generate_property_statements
     raw_type = type_info.raw_type
-    if not isinstance(raw_type, type):
+    if not (with_fields or with_properties) or not isinstance(raw_type, type):
         return
     for name, value in vars(raw_type).items():
         if name.startswith("_") or name in IGNORED_SYMBOLS:
             continue
         field_type: ProperType
         is_property = isinstance(value, property)
-        if isinstance(value, property):
-            if value.fget is None:
+        if is_property:
+            if not with_properties or value.fget is None:
                 continue
             if isinstance(value.fget, types.FunctionType):
                 field_type = test_cluster.type_system.infer_type_info(
@@ -1918,7 +1919,7 @@ def __analyse_fields(
             else:
                 # E.g., ``property(operator.attrgetter(...))`` has no signature.
                 field_type = ANY
-        elif callable(value) or isinstance(value, (classmethod, staticmethod)):
+        elif not with_fields or callable(value) or isinstance(value, (classmethod, staticmethod)):
             continue
         else:
             field_type = test_cluster.type_system.convert_type_hint(type(value))
