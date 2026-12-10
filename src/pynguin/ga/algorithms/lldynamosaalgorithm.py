@@ -24,7 +24,6 @@ from pynguin.ga.algorithms.logosalgorithm import (
 )
 from pynguin.ga.operators.ranking import fast_epsilon_dominance_assignment
 from pynguin.large_language_model.llmagent import get_module_context, target_name
-from pynguin.large_language_model.targets import PropertyTarget
 from pynguin.large_language_model.tracing import count
 from pynguin.utils.orderedset import OrderedSet
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
@@ -154,9 +153,6 @@ class LLDynaMOSAAlgorithm(LLMOSAAlgorithm, DynaMOSAAlgorithm):
         Returns:
             Whether to escalate the callable.
         """
-        if isinstance(target, PropertyTarget):
-            # LOGOS would call the accessor like a method instead of reading it.
-            return False
         assembler = self._get_logos_assembler()
         return assembler.can_assemble(target) and assembler.needs_object_setup(target)
 

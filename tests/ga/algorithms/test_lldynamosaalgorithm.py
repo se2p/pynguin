@@ -23,7 +23,6 @@ from pynguin.ga.algorithms.llmosalgorithm import LLMOSAAlgorithm
 from pynguin.instrumentation.tracer import LineMetaData, SubjectProperties
 from pynguin.large_language_model.llmagent import LLMAgent
 from pynguin.large_language_model.llmtestcasehandler import LLMGeneration
-from pynguin.large_language_model.targets import property_targets
 from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.generic.genericaccessibleobject import (
     GenericCallableAccessibleObject,
@@ -782,12 +781,3 @@ def test_eligible_gaos_for_targeting_includes_active_property_getters(lldynamosa
     result = lldynamosa_algorithm._eligible_gaos_for_targeting()
 
     assert [(gao.method_name, gao.accessor) for gao in result] == [("fahrenheit", "getter")]
-
-
-def test_property_target_is_no_logos_escalation_candidate(escalation):
-    algorithm, *_ = escalation
-    target = next(
-        iter(property_targets(generate_test_cluster("tests.fixtures.cluster.properties")))
-    )
-
-    assert not algorithm._is_escalation_candidate(target)
