@@ -135,6 +135,26 @@ def test_execute_module_with_shadowed_submodule(
     assert not result.has_test_exceptions()
 
 
+def test_empty_test_case_does_not_time_out(
+    subject_properties: SubjectProperties,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An empty test case finishes without being reported as a timeout.
+
+    The execution timeout scales with the number of statements, so an empty test case,
+    e.g., one that minimization produces by removing its last statement, got a timeout
+    of zero: the executor stopped waiting for its thread at once and reported a
+    timeout for every empty test case.
+    """
+    with (
+        _executor_for(MODULE_ACCESSIBLE, subject_properties) as executor,
+        caplog.at_level(logging.WARNING),
+    ):
+        result = executor.execute(make_test_case())
+    assert not result.timeout
+    assert "Experienced timeout" not in caplog.text
+
+
 def test_clean_test_case_has_no_exceptions(
     subject_properties: SubjectProperties,
 ) -> None:

@@ -177,22 +177,10 @@ class SubprocessTestCaseExecutor(TestCaseExecutor):
 
             return process.exitcode or 0
 
-    def _calculate_timeout(self, test_case: tc.TestCase) -> float:
-        """Calculate timeout for a test case based on its size.
-
-        Args:
-            test_case: The test case
-
-        Returns:
-            The calculated timeout in seconds
-        """
-        return min(
-            self._maximum_test_execution_timeout,
-            self._test_execution_time_per_statement * test_case.size(),
-        )
-
     def _calculate_timeout_for_multiple(self, test_cases: tuple[tc.TestCase, ...]) -> float:
         """Calculate timeout for multiple test cases based on their sizes.
+
+        As in :meth:`_calculate_timeout`, an empty test case counts as one statement.
 
         Args:
             test_cases: The test cases
@@ -203,7 +191,7 @@ class SubprocessTestCaseExecutor(TestCaseExecutor):
         return min(
             self._maximum_test_execution_timeout * len(test_cases),
             sum(
-                self._test_execution_time_per_statement * test_case.size()
+                self._test_execution_time_per_statement * max(test_case.size(), 1)
                 for test_case in test_cases
             ),
         )

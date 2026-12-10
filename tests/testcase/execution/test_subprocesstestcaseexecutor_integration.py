@@ -119,6 +119,19 @@ def test_per_statement_loop_runs_every_statement(
     assert result.exceptions == {}
 
 
+def test_empty_test_case_does_not_time_out(
+    subject_properties: SubjectProperties,
+) -> None:
+    """An empty test case gets time to return its result from the subprocess.
+
+    The timeout scales with the number of statements, so an empty test case got a
+    timeout of zero and its result was not awaited, which reported a timeout.
+    """
+    with _subprocess_executor_for(MODULE_ACCESSIBLE, subject_properties) as executor:
+        result = executor.execute(make_test_case())
+    assert not result.timeout
+
+
 def test_clean_test_case_has_no_exceptions(
     subject_properties: SubjectProperties,
 ) -> None:
