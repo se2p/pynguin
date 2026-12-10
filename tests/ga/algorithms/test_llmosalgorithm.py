@@ -1505,6 +1505,7 @@ def test_maybe_intervene_on_stall_sends_llm_queries_per_stall_queries(
     llm_config.max_llm_interventions = -1
     llm_config.min_remaining_budget_for_llm = -1
     llm_config.llm_queries_per_stall = 3
+    llm_config.repair_attempts = 0
     mock_config.configuration.search_algorithm = config.SearchAlgorithmConfiguration()
     llmosa_algorithm.resources_left = MagicMock(return_value=True)
     llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({MagicMock(): 0.0}, {}))

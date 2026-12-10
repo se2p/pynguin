@@ -64,6 +64,17 @@ The LLM integration provides AI-assisted test generation capabilities:
   - Search-time calls go through `LLMTestCaseHandler.generate_chromosomes`, which parses the
     response, records the deserialisation result and, with `repair_attempts > 0`, asks for a
     repair in the same conversation (`ConversationRepairPrompt`).
+- **Stall/producer answers** (`LLMOSAAlgorithm._execute_answer`): their tests are executed
+  on the search thread when they arrive (the tracer is single-threaded); failing ones are
+  repaired in their own conversation (`repair_attempts`), the repair call running in the
+  background as a `CallPurpose.REPAIR` query. The calls of one query form one `_Answer`,
+  which counts once for its targets when its last repair ends; a stall's follow-up
+  (`_after_stall_result`, e.g. LOGOS escalation) and its back-off check wait for it, and the next stall query waits for that check. Counters: `LLM{Producer,Stall}TestsFailing`,
+  `...RepairCalls`, `...TestsRepaired`.
+- **Target failures** (`target_failures.py`): `TargetFailureMemory` keeps the failure of the
+  last all-failing answer per target (shown as `TargetDiagnosis.previous_failure` in the
+  next prompt) and backs off a target after `llm_target_failure_limit` such answers in a
+  row until its coverage changes (`LLMTargetsBackedOffFailing`).
 - **Population tests** (`population_tests.py`): tests of the search an uncovered-targets
   prompt shows in its `### Existing tests` section, for the LLM to extend or vary.
   - `select_population_tests()`: with `prompt_population_tests` > 0, ranks population and

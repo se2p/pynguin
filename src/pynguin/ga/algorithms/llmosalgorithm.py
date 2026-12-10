@@ -67,6 +67,10 @@ from pynguin.large_language_model.population_tests import (
 from pynguin.large_language_model.problem_cards import ProblemCardBuilder, ProblemCardContext
 from pynguin.large_language_model.query_accounting import LLMQueryAccounting
 from pynguin.large_language_model.query_strategy import get_query_strategy
+from pynguin.large_language_model.target_failures import (
+    TargetFailureMemory,
+    describe_common_failure,
+)
 from pynguin.large_language_model.targets import (
     TargetDiagnosis,
     collect_uncovered_goals,
@@ -170,6 +174,50 @@ def enough_budget_for_llm(stopping_conditions: Iterable[StoppingCondition]) -> b
     return True
 
 
+@dataclasses.dataclass
+class _Answer:
+    """The answer to one stall or producer query, over all its calls and repairs.
+
+    A multi-query stall sends one call per query, all with the same prompt; the answer
+    ends when the last of them is repaired, and only then counts for its targets.
+    """
+
+    origin: CallPurpose
+    """The purpose of the query: STALL or PRODUCER."""
+    targets: list[str]
+    """The targets the query asked for."""
+    open_calls: int
+    """How many of its calls still await their last repair."""
+    worked: bool = False
+    """Whether a test case of the answer ran without exception or timeout."""
+    failing: list[tcc.TestCaseChromosome] = dataclasses.field(default_factory=list)
+    """The test cases that still failed after the last repair of each ended call."""
+    covered_before: int | None = None
+    """For a stall answer whose follow-up waits for its repairs: the number of goals
+    covered before the stall result was integrated."""
+
+
+@dataclasses.dataclass
+class _Repair:
+    """A call of a stall or producer answer whose failing test cases await repair.
+
+    A call is one LLM call together with the repair calls made for it.
+    """
+
+    answer: _Answer
+    """The answer the call belongs to."""
+    generation: LLMGeneration
+    """The last generation of the answer, whose conversation a repair continues."""
+    failing: list[tcc.TestCaseChromosome]
+    """The test cases of the last generation that raised or timed out."""
+    known: set[TestCase]
+    """The test cases of the answer seen so far; a repair repeating one is ignored."""
+    goals: frozenset[ff.FitnessFunction]
+    """The uncovered goals the query aimed at, to recognise a stale repair."""
+    worked: bool
+    """Whether a test case of the call ran without exception or timeout."""
+
+
 class _StallTracker:
     """Tracks coverage plateau and stall conditions for LLM interventions."""
 
@@ -244,14 +292,19 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         self._inflight_goals: frozenset[ff.FitnessFunction] = frozenset()
         # When the last background query completed, for the producer's delay.
         self._last_llm_completion: float | None = None
-        # The number of covered goals when the producer last found no target: it
-        # looks again only after the coverage changed.
-        self._producer_idle_at: int | None = None
+        # The number of covered goals and of recorded target failures when the
+        # producer last found no target or sent a query that changed nothing: it
+        # looks again only after either changed, since a recorded failure changes
+        # the next prompt for its targets.
+        self._producer_idle_at: tuple[int, int] | None = None
         # The number of covered goals when the producer sent its last query.
         self._producer_sent_at: int | None = None
         # The test cases of the last stall query and the number of goals covered
         # before it, until the next generation shows whether the query helped.
         self._back_off_check: tuple[list[tcc.TestCaseChromosome], int] | None = None
+        # The answer of that stall query while some of its calls await repair: the
+        # check waits for them, since the repaired test cases may still help.
+        self._back_off_answer: _Answer | None = None
         # The callables the last stall query asked for, for the follow-up of its result.
         self._stall_targets: list[GenericCallableAccessibleObject] = []
         # Lineages of injected LLM test cases, for blending, elitism and statistics.
@@ -262,6 +315,15 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         # Offspring of the current generation, which are part of the union in evolve().
         self._last_offspring: list[tcc.TestCaseChromosome] = []
         llm_config = config.configuration.large_language_model
+        # Answers to stall and producer queries whose failing test cases are still to
+        # be repaired, oldest first, and the one whose repair is in flight.
+        self._repairs: list[_Repair] = []
+        self._inflight_repair: _Repair | None = None
+        # The answer of the stall query whose result was just integrated, until the
+        # stall's follow-up is decided.
+        self._stall_answer: _Answer | None = None
+        # Why the answers for a target failed, for its next prompt and the back-off.
+        self._target_failures = TargetFailureMemory(llm_config.llm_target_failure_limit)
         self._problem_cards = ProblemCardBuilder(
             llm_config.problem_cards,
             max_cards_per_target=llm_config.max_problem_cards_per_target,
@@ -451,7 +513,11 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             # checked in the next poll, one generation after it joined the population.
             self._back_off_if_query_did_not_help(stall_tracker, len(self._archive.covered_goals))
         self._collect_background_result(stall_tracker)
+        # A repair goes first: it continues an answer that is already there.
+        self._send_repairs()
         self._handle_stall(stall_tracker)
+        # In SYNC mode, the answer of a stall query just made is repaired right away.
+        self._send_repairs()
         self._maybe_produce()
 
     def _handle_stall(self, stall_tracker: _StallTracker) -> None:
@@ -469,18 +535,22 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 # The purpose stays set until poll() delivered the result: a query
                 # that finished after that poll() must not be replaced unread.
                 if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
-                    # Behind a producer query the stall is only deferred: it gets its
-                    # query when the slot frees, unless that result ends the stall.
-                    deferred = self._inflight_purpose is CallPurpose.PRODUCER
+                    # Behind a producer query or a repair the stall is only deferred: it
+                    # gets its query when the slot frees, unless that result ends it.
+                    deferred = self._inflight_purpose in {CallPurpose.PRODUCER, CallPurpose.REPAIR}
                     if not deferred and not self._inflight_skip_counted:
                         count(RuntimeVariable.LLMStallSkippedInFlight)
                         self._inflight_skip_counted = True
+                elif self._back_off_check is not None:
+                    # The last stall query waited for its repairs and is checked in the
+                    # next poll: its back-off must apply before the next stall query.
+                    pass
                 else:
                     llm_chromosomes = self._maybe_intervene_on_stall()
                     if llm_chromosomes is not None:
                         llm_chromosomes = [
                             *llm_chromosomes,
-                            *self._after_stall_result(current_covered),
+                            *self._after_stall_answer(current_covered),
                         ]
                         self._back_off_check = (llm_chromosomes, current_covered)
                     if self._inflight_purpose is None:
@@ -510,38 +580,26 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             if purpose is not None:
                 self._last_llm_completion = time.time()
                 self._llm_accounting.sequence_delivered()
-            if purpose is not None and purpose is not CallPurpose.PRODUCER:
+            if purpose is not None and purpose not in {CallPurpose.PRODUCER, CallPurpose.REPAIR}:
                 # The stall window starts when the result arrives, not when the
                 # query was sent: a slow query must not use up the next window.
-                # Producer results leave it running, so that a real plateau still
-                # becomes due and its stall query takes the next free slot.
+                # Producer and repair results leave it running, so that a real
+                # plateau still becomes due and its stall query takes the next slot.
                 stall_tracker.reset()
             self._inflight_purpose = None
             self._inflight_skip_counted = False
             self._inflight_goals = frozenset()
-        if (
-            pending is not None
-            and pending.chromosomes
-            and self._is_stale(targeted_goals, pending.chromosomes)
-        ):
-            self._logger.info(
-                "Dropping %d LLM test cases: the search covered their targets meanwhile "
-                "and they cover no goal that is still uncovered.",
-                len(pending.chromosomes),
-            )
-            count(RuntimeVariable.LLMAsyncStaleResults, len(pending.chromosomes))
-        elif pending is not None and pending.chromosomes:
-            self._integrate_llm_chromosomes(pending.chromosomes)
-            integrated = pending.chromosomes
-            if purpose is CallPurpose.STALL:
-                count(RuntimeVariable.LLMStallTestsPublished, len(pending.chromosomes))
-            elif purpose is CallPurpose.PRODUCER:
-                count(RuntimeVariable.LLMProducerTestsPublished, len(pending.chromosomes))
-                # The stall window kept running, so the stall check in this poll must
-                # already see the goals these test cases cover.
-                self._update_goals_with(pending.chromosomes)
+        if purpose is CallPurpose.REPAIR:
+            if finished:
+                self._collect_repair(pending)
+            return
+        # A failure that the result records changes the producer's next prompt only
+        # if it comes from a test case that was executed after the query was sent.
+        failures_before = self._target_failures.failures_recorded
+        if pending is not None and pending.chromosomes:
+            integrated = self._use_background_result(purpose, pending, targeted_goals)
         if finished and purpose is CallPurpose.STALL:
-            integrated = [*integrated, *self._after_stall_result(covered_before)]
+            integrated = [*integrated, *self._after_stall_answer(covered_before)]
             # A dropped, empty or failed result has no test case that can stay: the
             # query did not help unless the coverage grows anyway, as in SYNC mode.
             self._back_off_check = (integrated, covered_before)
@@ -551,7 +609,46 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             and len(self._archive.covered_goals) == self._producer_sent_at
         ):
             # Nothing changed since the query was sent: the next one would repeat it.
-            self._producer_idle_at = self._producer_sent_at
+            self._producer_idle_at = (self._producer_sent_at, failures_before)
+
+    def _use_background_result(
+        self,
+        purpose: CallPurpose | None,
+        generation: LLMGeneration,
+        targeted_goals: frozenset[ff.FitnessFunction],
+    ) -> list[tcc.TestCaseChromosome]:
+        """Integrates the test cases of a background query, unless they are stale.
+
+        The test cases of stall and producer answers are executed first, and the
+        failing ones are queued for repair.
+
+        Args:
+            purpose: The purpose of the query.
+            generation: Its result, with at least one test case.
+            targeted_goals: The uncovered goals the query aimed at.
+
+        Returns:
+            The test cases that joined the population.
+        """
+        if self._is_stale(targeted_goals, generation.chromosomes):
+            self._logger.info(
+                "Dropping %d LLM test cases: the search covered their targets meanwhile "
+                "and they cover no goal that is still uncovered.",
+                len(generation.chromosomes),
+            )
+            count(RuntimeVariable.LLMAsyncStaleResults, len(generation.chromosomes))
+            return []
+        if purpose is CallPurpose.STALL or purpose is CallPurpose.PRODUCER:
+            self._execute_answer(purpose, generation, targeted_goals)
+        self._integrate_llm_chromosomes(generation.chromosomes)
+        if purpose is CallPurpose.STALL:
+            count(RuntimeVariable.LLMStallTestsPublished, len(generation.chromosomes))
+        elif purpose is CallPurpose.PRODUCER:
+            count(RuntimeVariable.LLMProducerTestsPublished, len(generation.chromosomes))
+            # The stall window kept running, so the stall check in this poll must
+            # already see the goals these test cases cover.
+            self._update_goals_with(generation.chromosomes)
+        return generation.chromosomes
 
     def _maybe_produce(self) -> None:
         """Sends the continuous producer's next query when it is due.
@@ -575,12 +672,13 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if not self._enough_budget_for_llm():
             return
         covered = len(self._archive.covered_goals)
-        if self._producer_idle_at == covered:
+        state = (covered, self._target_failures.failures_recorded)
+        if self._producer_idle_at == state:
             return
 
         targets_map, diagnostics = self._select_uncovered_targets()
         if not targets_map:
-            self._producer_idle_at = covered
+            self._producer_idle_at = state
             return
         self._producer_idle_at = None
         self._producer_sent_at = covered
@@ -598,8 +696,221 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         )
         if generation is not None and generation.chromosomes:
             # Only reachable without ASYNC mode, which the configuration rejects.
+            self._execute_answer(
+                CallPurpose.PRODUCER, generation, self._targeted_goals(targets_map)
+            )
             self._integrate_llm_chromosomes(generation.chromosomes)
             count(RuntimeVariable.LLMProducerTestsPublished, len(generation.chromosomes))
+
+    def _execute_answer(
+        self,
+        origin: CallPurpose,
+        generation: LLMGeneration,
+        goals: frozenset[ff.FitnessFunction],
+    ) -> None:
+        """Executes the test cases of a stall or producer answer before they are used.
+
+        Runs on the search thread, since test execution is not thread-safe. The test
+        cases join the population anyway, so the search does not execute them again.
+        The failing ones are queued for repair in their own conversation; the repair
+        call then runs in the background.
+
+        Args:
+            origin: The purpose of the query: STALL or PRODUCER.
+            generation: The answer, possibly merged from several calls.
+            goals: The uncovered goals the query aimed at.
+        """
+        failing_variable = (
+            RuntimeVariable.LLMStallTestsFailing
+            if origin is CallPurpose.STALL
+            else RuntimeVariable.LLMProducerTestsFailing
+        )
+        calls = [call for call in generation.calls if call.chromosomes]
+        answer = _Answer(origin=origin, targets=generation.targets, open_calls=len(calls))
+        if origin is CallPurpose.STALL:
+            self._stall_answer = answer
+        for call in calls:
+            working = self._filter_working_test_cases(call.chromosomes)
+            failing = _without(call.chromosomes, working)
+            count(failing_variable, len(failing))
+            self._follow_up(
+                _Repair(
+                    answer=answer,
+                    generation=call,
+                    failing=failing,
+                    known={chromosome.test_case for chromosome in call.chromosomes},
+                    goals=goals,
+                    worked=bool(working),
+                )
+            )
+
+    def _follow_up(self, repair: _Repair) -> None:
+        """Queues an answer for repair, or ends it if nothing is left to repair.
+
+        Args:
+            repair: The answer.
+        """
+        llm_config = config.configuration.large_language_model
+        if (
+            repair.failing
+            and repair.generation.response is not None
+            and repair.generation.repairs_used < llm_config.repair_attempts
+            and not self._llm_queries_stopped.is_set()
+        ):
+            self._repairs.append(repair)
+        else:
+            self._finish_answer(repair)
+
+    def _finish_answer(self, repair: _Repair) -> None:
+        """Ends a call of an answer; the last call ends the answer.
+
+        Once all its calls ended, remembers for the answer's targets whether all its
+        test cases failed, and runs the follow-up of a stall answer that waited for its
+        repairs.
+
+        Args:
+            repair: The call, after its last repair.
+        """
+        answer = repair.answer
+        answer.worked = answer.worked or repair.worked
+        answer.failing.extend(repair.failing)
+        answer.open_calls -= 1
+        if answer.open_calls > 0:
+            return
+        self._record_answer(answer)
+        if answer.covered_before is not None:
+            seeds = self._after_stall_result(answer.covered_before)
+            if seeds and self._back_off_check is not None:
+                # The follow-up belongs to the stall query that is checked.
+                stall_chromosomes, covered_before = self._back_off_check
+                self._back_off_check = ([*stall_chromosomes, *seeds], covered_before)
+
+    def _record_answer(self, answer: _Answer) -> None:
+        """Remembers for the answer's targets whether all its test cases failed.
+
+        Args:
+            answer: The answer, after the last repair of each of its calls.
+        """
+        failure = None if answer.worked else describe_common_failure(answer.failing)
+        if failure is None and not answer.worked:
+            return  # Nothing was executed: the answer tells nothing about the targets.
+        backed_off = self._target_failures.record_answer(answer.targets, failure)
+        for target in backed_off:
+            self._logger.info(
+                "Backing off from target %s: the LLM tests for it keep failing (%s).",
+                target,
+                failure,
+            )
+        if backed_off:
+            count(RuntimeVariable.LLMTargetsBackedOffFailing, len(backed_off))
+
+    def _send_repairs(self) -> None:
+        """Sends the next queued repair when no query is in flight.
+
+        In SYNC mode the repairs run one after another until none is left; in ASYNC
+        mode one repair is sent and its result is collected by a later poll. The
+        repairs are dropped when too little search budget is left for them.
+        """
+        while self._repairs:
+            if self._inflight_purpose is not None or self._llm_query_strategy.is_in_progress():
+                return
+            if not (self.resources_left() and self._enough_budget_for_llm()):
+                for repair in self._repairs:
+                    self._finish_answer(repair)
+                self._repairs.clear()
+                return
+            repair = self._repairs.pop(0)
+            count(
+                RuntimeVariable.LLMStallRepairCalls
+                if repair.answer.origin is CallPurpose.STALL
+                else RuntimeVariable.LLMProducerRepairCalls
+            )
+            generation = self._dispatch_llm_query(
+                CallPurpose.REPAIR,
+                functools.partial(
+                    self._request_repair, repair.generation, _describe_failures(repair.failing)
+                ),
+            )
+            if generation is None:
+                self._inflight_repair = repair
+                return
+            self._use_repaired(repair, generation)
+
+    def _request_repair(self, generation: LLMGeneration, error_message: str) -> LLMGeneration:
+        """Asks the LLM to repair the failing test cases of an answer.
+
+        Safe to run on a background thread: it does not access the archive.
+
+        Args:
+            generation: The generation whose conversation the repair continues.
+            error_message: The description of the failing test cases.
+
+        Returns:
+            The repaired generation; an empty one if no repair call was allowed, the
+            call failed, or the search ended meanwhile.
+        """
+        repaired = self.model.llm_test_case_handler.repair_chromosomes(
+            generation, error_message, self._llm_context(), may_repair=self.resources_left
+        )
+        if repaired is None or self._llm_queries_stopped.is_set():
+            return LLMGeneration(chromosomes=[])
+        return repaired
+
+    def _collect_repair(self, pending: LLMGeneration | None) -> None:
+        """Uses the result of the repair that was in flight.
+
+        Args:
+            pending: The repaired generation, None if no result was delivered.
+        """
+        repair = self._inflight_repair
+        self._inflight_repair = None
+        if repair is None:
+            return
+        if pending is None:
+            self._finish_answer(repair)
+        else:
+            self._use_repaired(repair, pending)
+
+    def _use_repaired(self, repair: _Repair, generation: LLMGeneration) -> None:
+        """Executes a repaired generation and adds its working test cases.
+
+        Test cases the answer already had are left out. If some of the new ones still
+        fail, the answer is queued for its next repair.
+
+        Args:
+            repair: The answer that was repaired.
+            generation: The repaired generation.
+        """
+        candidates = [c for c in generation.chromosomes if c.test_case not in repair.known]
+        if generation.response is None or not candidates:
+            self._finish_answer(repair)
+            return
+        repair.generation = generation
+        repair.known.update(chromosome.test_case for chromosome in candidates)
+        working = self._filter_working_test_cases(candidates)
+        repair.failing = _without(candidates, working)
+        repair.worked = repair.worked or bool(working)
+        if working and self._is_stale(repair.goals, working):
+            self._logger.info(
+                "Dropping %d repaired LLM test cases: the search covered their targets "
+                "meanwhile and they cover no goal that is still uncovered.",
+                len(working),
+            )
+            count(RuntimeVariable.LLMAsyncStaleResults, len(working))
+        elif working:
+            self._integrate_llm_chromosomes(working)
+            self._update_goals_with(working)
+            count(
+                RuntimeVariable.LLMStallTestsRepaired
+                if repair.answer.origin is CallPurpose.STALL
+                else RuntimeVariable.LLMProducerTestsRepaired,
+                len(working),
+            )
+            if repair.answer.origin is CallPurpose.STALL and self._back_off_check is not None:
+                # The repaired test cases belong to the stall query that is checked.
+                stall_chromosomes, covered_before = self._back_off_check
+                self._back_off_check = ([*stall_chromosomes, *working], covered_before)
+        self._follow_up(repair)
 
     def _back_off_if_query_did_not_help(
         self, stall_tracker: _StallTracker, current_covered: int
@@ -610,6 +921,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         CodaMOSA, the query did not help if none of its test cases stayed in the
         population; a coverage gain since the query also counts as help, since the
         mutants of these test cases cannot be told apart from other offspring.
+        While some calls of the stall answer await repair, the check waits for them.
 
         Args:
             stall_tracker: State tracker for stall detection.
@@ -617,6 +929,9 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         """
         if self._back_off_check is None:
             return
+        if self._back_off_answer is not None and self._back_off_answer.open_calls > 0:
+            return  # Checked in the first poll after the stall answer's last repair.
+        self._back_off_answer = None
         llm_chromosomes, covered_before = self._back_off_check
         self._back_off_check = None
         kept = {id(chromosome) for chromosome in self._population}
@@ -805,7 +1120,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             if not (result.has_test_exceptions() or result.timeout):
                 working_chromosomes.append(chromosome)
         self._logger.info(
-            "Seeding archive with %d working LLM test cases (out of %d generated).",
+            "%d of %d LLM test cases ran without exception or timeout.",
             len(working_chromosomes),
             len(chromosomes),
         )
@@ -930,6 +1245,13 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             RuntimeVariable.LLMAsyncStaleResults,
             RuntimeVariable.LLMProducerQueriesSubmitted,
             RuntimeVariable.LLMProducerTestsPublished,
+            RuntimeVariable.LLMProducerRepairCalls,
+            RuntimeVariable.LLMProducerTestsFailing,
+            RuntimeVariable.LLMProducerTestsRepaired,
+            RuntimeVariable.LLMStallRepairCalls,
+            RuntimeVariable.LLMStallTestsFailing,
+            RuntimeVariable.LLMStallTestsRepaired,
+            RuntimeVariable.LLMTargetsBackedOffFailing,
         ):
             count(variable, 0)
 
@@ -1200,9 +1522,31 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         if generation is None:
             return None
         if generation.chromosomes:
+            self._execute_answer(CallPurpose.STALL, generation, self._targeted_goals(targets_map))
             self._integrate_llm_chromosomes(generation.chromosomes)
             count(RuntimeVariable.LLMStallTestsPublished, len(generation.chromosomes))
         return generation.chromosomes
+
+    def _after_stall_answer(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
+        """Runs the follow-up of a stall result, or defers it until it is repaired.
+
+        A follow-up such as the LOGOS escalation looks at whether the stall answer
+        covered a new goal, which its repairs may still change: while some of its
+        calls await repair, the follow-up runs when the last of them ends.
+
+        Args:
+            covered_before: The number of covered goals before the result was integrated.
+
+        Returns:
+            The test cases the follow-up added to the population now.
+        """
+        answer, self._stall_answer = self._stall_answer, None
+        if answer is not None and answer.open_calls > 0:
+            answer.covered_before = covered_before
+            self._back_off_answer = answer
+            return []
+        self._back_off_answer = None
+        return self._after_stall_result(covered_before)
 
     def _after_stall_result(self, covered_before: int) -> list[tcc.TestCaseChromosome]:
         """Follows up on the result of a stall query once it has been integrated.
@@ -1244,9 +1588,10 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
 
         Returns:
             The test case chromosomes of all queries, with the conversation of the
-            last one.
+            last one; each query's own generation is kept in ``parts``.
         """
         chromosomes: list[tcc.TestCaseChromosome] = []
+        parts: list[LLMGeneration] = []
         generation = LLMGeneration(chromosomes=[])
         for query in range(max(1, queries)):
             if self._llm_queries_stopped.is_set():
@@ -1258,7 +1603,8 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 targets_map, diagnostics, CallPurpose.STALL, prompt=prompt
             )
             chromosomes += generation.chromosomes
-        return dataclasses.replace(generation, chromosomes=chromosomes)
+            parts.append(generation)
+        return dataclasses.replace(generation, chromosomes=chromosomes, parts=tuple(parts))
 
     def _enough_budget_for_llm(self) -> bool:
         """Whether enough search time remains to fire a stall-triggered LLM query.
@@ -1353,6 +1699,7 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
                 goal_diagnoses.get(gao, TargetDiagnosis()),
                 cards=cards.get(gao, ()),
                 population_tests=population_tests.get(gao, ()),
+                previous_failure=self._target_failures.last_failure(target_name(gao)),
             )
             if diagnosis:
                 diagnostics[gao] = diagnosis
@@ -1542,11 +1889,14 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
             gao_coverage[gao] = coverage_ratio
         return gao_coverage
 
-    @staticmethod
     def _filter_gao_by_coverage(
+        self,
         gao_coverage: dict[GenericCallableAccessibleObject, float],
     ) -> dict[GenericCallableAccessibleObject, float]:
         """Filter GenericCallableAccessibleObjects by their coverage ratio.
+
+        Also leaves out the targets whose LLM answers kept failing, until their
+        coverage changes (``llm_target_failure_limit``).
 
         Args:
             gao_coverage: A dictionary of objects and their coverage ratios.
@@ -1554,11 +1904,16 @@ class LLMOSAAlgorithm(MOSAAlgorithm):
         Returns:
             A filtered dictionary of objects with coverage below the threshold.
         """
-        return {
-            gao: coverage
-            for gao, coverage in sorted(gao_coverage.items(), key=operator.itemgetter(1))
-            if coverage < config.configuration.large_language_model.coverage_threshold
-        }
+        threshold = config.configuration.large_language_model.coverage_threshold
+        filtered = {}
+        for gao, coverage in sorted(gao_coverage.items(), key=operator.itemgetter(1)):
+            if coverage >= threshold:
+                continue
+            name = target_name(gao)
+            self._target_failures.observe(name, coverage)
+            if not self._target_failures.is_backed_off(name):
+                filtered[gao] = coverage
+        return filtered
 
     def _get_random_chromosome(self) -> tcc.TestCaseChromosome:
         """Returns a random test case chromosome from the chromosome factory.

@@ -59,6 +59,18 @@ def _llm_configuration():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _treat_llm_tests_as_working():
+    # The tests check the scheduling of the queries with stand-in test cases, which
+    # cannot be executed: every test case of an answer counts as working.
+    with patch.object(
+        llmosa_module.LLMOSAAlgorithm,
+        "_filter_working_test_cases",
+        lambda _self, chromosomes: list(chromosomes),
+    ):
+        yield
+
+
 class _ControlledStrategy(LLMQueryStrategy):
     """Runs a query in the background until the test lets it finish."""
 

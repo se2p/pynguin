@@ -37,6 +37,18 @@ def _mock_targets_prompt():
 
 
 @pytest.fixture(autouse=True)
+def _treat_llm_tests_as_working():
+    # The tests check the scheduling of the queries with stand-in test cases, which
+    # cannot be executed: every test case of an answer counts as working.
+    with patch.object(
+        LLMOSAAlgorithm,
+        "_filter_working_test_cases",
+        lambda _self, chromosomes: list(chromosomes),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _mock_require_api_key():
     with patch("pynguin.large_language_model.client.require_api_key") as mock:
         mock.return_value = MagicMock()

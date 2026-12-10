@@ -128,6 +128,7 @@ async_producer = false
 async_producer_delay = 0.0
 trace_dir = ""
 repair_attempts = 0
+llm_target_failure_limit = 2
 enrich_constant_pool = false
 llm_constants_per_type = 20
 llm_constant_reuse_probability = 0.5
@@ -397,9 +398,10 @@ def expected_txt(tmp_path):
  'logos_reinsertion_probability=0.0, logos_escalation_enabled=False, '
  'logos_escalation_max_callables=1, max_concurrency=5, llm_mode=<LLMMode.SYNC: '
  "'sync'>, async_producer=False, async_producer_delay=0.0, trace_dir='', "
- 'repair_attempts=0, enrich_constant_pool=False, llm_constants_per_type=20, '
- 'llm_constant_reuse_probability=0.5, enrich_object_pool=False, '
- 'llm_object_pool_max_types=10, llm_object_pool_sequences_per_type=3, '
+ 'repair_attempts=0, llm_target_failure_limit=2, enrich_constant_pool=False, '
+ 'llm_constants_per_type=20, llm_constant_reuse_probability=0.5, '
+ 'enrich_object_pool=False, llm_object_pool_max_types=10, '
+ 'llm_object_pool_sequences_per_type=3, '
  'llm_object_pool_reuse_probability=0.5), '
  'mock_generation=MockGenerationConfiguration(mock_generation_enabled=False, '
  "proxy_cache_url='', base_rules_cache_id=''), "
@@ -590,6 +592,8 @@ SYNC
 ONE_SHOT
 --large_language_model.llm_queries_per_stall
 1
+--large_language_model.llm_target_failure_limit
+2
 --large_language_model.llm_test_case_percentage
 0.5
 --large_language_model.logos_escalation_enabled
