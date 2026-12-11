@@ -7,8 +7,13 @@
 user_message_template: |
   ### Task
   The pytest tests written so far do not cover all of the module under test. Write
+  {% if uncovered_code -%}
+  additional tests that reach the uncovered code below, covering its statements and
+  branches.
+  {% else -%}
   additional tests that exercise the uncovered callables below, covering their
   statements and branches.
+  {% endif -%}
   {% if tests_per_query > 0 -%}
   Write exactly {{ tests_per_query }} test functions.
   {% endif %}
@@ -16,10 +21,20 @@ user_message_template: |
   ### Coverage so far
   {{ coverage_summary }}
 
+  {% if uncovered_code -%}
+  ### Uncovered code
+  The tests cannot call this code directly: it is in private helpers, special
+  methods, nested functions or module-level code. Reach it through the functions,
+  classes and methods the tests may call, with inputs and state that lead there.
+  {% for target in uncovered_code -%}
+  {{ target }}
+  {% endfor %}
+  {% else -%}
   ### Uncovered callables
   {% for target in uncovered_targets -%}
   {{ target }}
   {% endfor %}
+  {% endif -%}
   {% if failures -%}
   ### Failures of the last tests
   The following tests from your last answer raised an exception or timed out and were
@@ -28,7 +43,11 @@ user_message_template: |
 
   {% endif -%}
   {% if existing_tests -%}
+  {% if uncovered_code -%}
+  ### Existing tests
+  {% else -%}
   ### Existing tests that reach these callables
+  {% endif -%}
   Use them as examples of how to set up the objects; do not repeat them. In these tests,
   `{{ module_alias }}` is the module under test (`import {{ module_name }} as {{ module_alias }}`).
   {% for test in existing_tests -%}
@@ -40,7 +59,11 @@ user_message_template: |
   ### Instructions
   - Use pytest only; do not use the `unittest` module.
   - Derive imports from the module path: for `a/b/c.py`, import via `from a.b.c import ...`.
+  {% if uncovered_code -%}
+  - Focus each test on reaching some of the uncovered lines and branch outcomes.
+  {% else -%}
   - Focus each test on reaching an uncovered callable and its branches.
+  {% endif -%}
   - When a callable lists uncovered lines or branch outcomes never taken, aim each test
     at some of them. "line 14 (False)" means the condition at line 14 has never
     evaluated to False; choose inputs or state that make it do so.
@@ -51,7 +74,11 @@ user_message_template: |
   - When a callable has a `Hint:` note, use it: it diagnoses why the tests so far did
     not cover the callable (e.g. it was never reached, or a branch only took one
     outcome). Address the hint directly.
+  {% if uncovered_code -%}
+  - Write test functions named `test_<called function>_<scenario>`.
+  {% else -%}
   - Write test functions named `test_<callable>_<scenario>`.
+  {% endif -%}
   - When testing class properties, descriptors, or callables that require a dummy class,
     do not define module-level or nested `class` statements. Instead, create classes
     dynamically inside the test function using `type('ClassName', (), {'attr': value})`,

@@ -70,6 +70,8 @@ Follow-up prompt of the iterative LLM-only baseline (`llm_only_iteration.yaml`).
 - Extends `UncoveredTargetsPrompt` with `coverage_summary`, `failures` (last-round tests that
   still failed) and `existing_tests` (rendered with the module alias, so the prompt also gets
   `module_name` and `module_alias`)
+- With `uncovered_code` (and no callables) it asks for uncovered code the tests cannot call
+  directly instead; LLMOSA uses this when no target callable is left
 
 ### ConstantPoolPrompt / ObjectPoolPrompt
 

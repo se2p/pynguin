@@ -1872,3 +1872,218 @@ def test_property_getter_and_setter_keep_separate_failure_memories(llmosa_algori
     )
     assert memory.last_failure(llmosa_module._failure_key(getter)) is None
     assert memory.last_failure(llmosa_module._failure_key(setter))
+
+
+def _rotating_targets(llmosa_algorithm, *targets):
+    def select_with_exclude(*, exclude=()):
+        for candidate in targets:
+            if candidate not in exclude:
+                return ({candidate: 0.0}, {})
+        return ({}, {})
+
+    llmosa_algorithm._select_uncovered_targets = MagicMock(side_effect=select_with_exclude)
+    llmosa_algorithm._build_targets_prompt = MagicMock()
+    llmosa_algorithm._integrate_llm_chromosomes = MagicMock()
+    llmosa_algorithm._update_goals_with = MagicMock()
+    llmosa_algorithm._is_stale = MagicMock(return_value=False)
+    llmosa_algorithm.resources_left = MagicMock(return_value=True)
+
+
+def _answer(*, repairs_used=0):
+    chromosome = MagicMock(spec=tcc.TestCaseChromosome)
+    # Only relevant if the test case fails: it timed out.
+    chromosome.get_last_execution_result.return_value = MagicMock(exceptions={}, timeout=True)
+    return LLMGeneration(chromosomes=[chromosome], response="answer", repairs_used=repairs_used)
+
+
+def _queried_targets(strategy):
+    return [
+        list(call.args[0].args[0].args[0])
+        for call in strategy.execute.call_args_list
+        if call.args[0].args[0].func.__name__ == "_query_llm_for_targets"
+    ]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_rotates_through_targets_on_working_zero_gain(mock_config, llmosa_algorithm):
+    """A working answer without coverage gain moves the producer to the next target."""
+    target_a = MagicMock(spec=GenericCallableAccessibleObject)
+    target_b = MagicMock(spec=GenericCallableAccessibleObject)
+    strategy = _producer(mock_config, llmosa_algorithm)
+    mock_config.configuration.large_language_model.repair_attempts = 0
+    _rotating_targets(llmosa_algorithm, target_a, target_b)
+    llmosa_algorithm._filter_working_test_cases = MagicMock(side_effect=lambda tests: tests)
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = _answer()
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert _queried_targets(strategy) == [[target_a], [target_b]]
+
+    # Both targets were asked for: the producer waits, without the uncovered-code prompt.
+    llmosa_algorithm._build_uncovered_code_prompt = MagicMock()
+    strategy.poll.return_value = _answer()
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 2
+    llmosa_algorithm._build_uncovered_code_prompt.assert_not_called()
+
+    # New coverage makes the skipped targets worth asking again.
+    llmosa_algorithm._archive.covered_goals = [MagicMock()]
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert _queried_targets(strategy)[-1] == [target_a]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_retries_target_after_answer_failed_its_repairs(mock_config, llmosa_algorithm):
+    """A failing answer is judged after its repairs: its failure feeds the next query."""
+    target_a = MagicMock(spec=GenericCallableAccessibleObject)
+    target_b = MagicMock(spec=GenericCallableAccessibleObject)
+    strategy = _producer(mock_config, llmosa_algorithm)
+    mock_config.configuration.large_language_model.repair_attempts = 1
+    _rotating_targets(llmosa_algorithm, target_a, target_b)
+    llmosa_algorithm._filter_working_test_cases = MagicMock(return_value=[])
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = _answer()
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    # The repair is in flight; the target is not skipped meanwhile.
+    assert strategy.execute.call_count == 2
+    assert not llmosa_algorithm._producer_excluded_targets
+
+    # The repaired test cases fail too: the failure is recorded for target_a.
+    strategy.poll.return_value = _answer(repairs_used=1)
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert llmosa_algorithm._target_failures.failures_recorded == 1
+    assert _queried_targets(strategy) == [[target_a], [target_a]]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_rotates_after_repair_worked_without_gain(mock_config, llmosa_algorithm):
+    """A repaired answer that works but covers nothing moves on to the next target."""
+    target_a = MagicMock(spec=GenericCallableAccessibleObject)
+    target_b = MagicMock(spec=GenericCallableAccessibleObject)
+    strategy = _producer(mock_config, llmosa_algorithm)
+    mock_config.configuration.large_language_model.repair_attempts = 1
+    _rotating_targets(llmosa_algorithm, target_a, target_b)
+    llmosa_algorithm._filter_working_test_cases = MagicMock(
+        side_effect=lambda tests: [] if strategy.execute.call_count < 2 else tests
+    )
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = _answer()
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert not llmosa_algorithm._producer_excluded_targets
+
+    strategy.poll.return_value = _answer(repairs_used=1)
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert llmosa_algorithm._target_failures.failures_recorded == 0
+    assert _queried_targets(strategy) == [[target_a], [target_b]]
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_stall_asks_for_uncovered_code_when_no_target_is_left(mock_config, llmosa_algorithm):
+    """Without a target callable, a stall query asks for the uncovered code."""
+    mock_config.configuration.large_language_model.max_llm_interventions = -1
+    mock_config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    mock_config.configuration.large_language_model.llm_queries_per_stall = 1
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({}, {}))
+    prompt = MagicMock()
+    llmosa_algorithm._build_uncovered_code_prompt = MagicMock(return_value=prompt)
+    llmosa_algorithm._query_llm_repeatedly = MagicMock(return_value=LLMGeneration(chromosomes=[]))
+
+    result = llmosa_algorithm._maybe_intervene_on_stall()
+
+    assert result == []
+    assert llmosa_algorithm._stall_intervention_count == 1
+    llmosa_algorithm._query_llm_repeatedly.assert_called_once_with({}, {}, 1, prompt=prompt)
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_stall_sends_nothing_without_targets_or_uncovered_code(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.max_llm_interventions = -1
+    mock_config.configuration.large_language_model.min_remaining_budget_for_llm = 0
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({}, {}))
+    llmosa_algorithm._build_uncovered_code_prompt = MagicMock(return_value=None)
+
+    assert llmosa_algorithm._maybe_intervene_on_stall() is None
+    assert llmosa_algorithm._stall_intervention_count == 0
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_producer_asks_for_uncovered_code_once_per_coverage(mock_config, llmosa_algorithm):
+    """Without a target callable, the producer asks once for the uncovered code."""
+    strategy = _producer(mock_config, llmosa_algorithm)
+    llmosa_algorithm._select_uncovered_targets = MagicMock(return_value=({}, {}))
+    prompt = MagicMock()
+    llmosa_algorithm._build_uncovered_code_prompt = MagicMock(return_value=prompt)
+
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+    assert strategy.execute.call_args.args[0].args[0].keywords["prompt"] is prompt
+
+    # The answer covered nothing: it is not asked again until the coverage changes.
+    strategy.poll.return_value = LLMGeneration(chromosomes=[])
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    strategy.poll.return_value = None
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 1
+
+    llmosa_algorithm._archive.covered_goals = [MagicMock()]
+    llmosa_algorithm._poll_and_handle_stall(MagicMock())
+    assert strategy.execute.call_count == 2
+
+
+def test_query_for_uncovered_code_sends_prompt_without_targets(llmosa_algorithm):
+    prompt = MagicMock()
+    handler = llmosa_algorithm.model.llm_test_case_handler
+    handler.generate_chromosomes.return_value = LLMGeneration(chromosomes=[])
+
+    llmosa_algorithm._query_llm_for_targets({}, {}, CallPurpose.PRODUCER, prompt=prompt)
+
+    assert handler.generate_chromosomes.call_args.args[0] is prompt
+    assert handler.generate_chromosomes.call_args.kwargs["targets"] == []
+
+
+@patch("pynguin.ga.algorithms.llmosalgorithm.config")
+def test_build_uncovered_code_prompt(mock_config, llmosa_algorithm):
+    mock_config.configuration.large_language_model.tests_per_query = 2
+    llmosa_algorithm._uncovered_goals_for_targeting = MagicMock(return_value=[MagicMock()])
+    solutions = [MagicMock() for _ in range(4)]
+    for index, solution in enumerate(solutions):
+        solution.test_case.to_test_function.return_value.code = f"def test_{index}(): ...\n"
+    llmosa_algorithm._archive.solutions = solutions
+    llmosa_algorithm._archive.covered_goals = [MagicMock()]
+    llmosa_algorithm._number_of_goals = 4
+    entries = ["- Uncovered code in `_side` (line 1)\n  - Never executed"]
+    with (
+        patch.object(llmosa_module, "describe_uncovered_code", return_value=entries),
+        patch.object(llmosa_module, "get_module_context", return_value="src"),
+        patch.object(llmosa_module, "get_importable_module_path", return_value="pkg/m.py"),
+        patch.object(llmosa_module, "get_visibility_instructions", return_value=""),
+    ):
+        prompt = llmosa_algorithm._build_uncovered_code_prompt()
+
+    assert prompt.uncovered_code == entries
+    assert prompt.coverage_summary == "4 tests cover 1 of 4 goals (25%)."
+    assert prompt.existing_tests == ["def test_0(): ...", "def test_1(): ...", "def test_2(): ..."]
+    assert prompt.tests_per_query == 2
+
+
+def test_build_uncovered_code_prompt_leaves_out_target_callables(llmosa_algorithm):
+    target = MagicMock()
+    llmosa_algorithm._target_callables = MagicMock(return_value=[target])
+    llmosa_algorithm._uncovered_goals_for_targeting = MagicMock(return_value=[])
+    with (
+        patch.object(llmosa_module, "source_range", return_value=(3, 8)),
+        patch.object(llmosa_module, "describe_uncovered_code", return_value=[]) as describe,
+    ):
+        assert llmosa_algorithm._build_uncovered_code_prompt() is None
+
+    assert describe.call_args.args[2] == [(3, 8)]
+
+
+def test_build_uncovered_code_prompt_without_uncovered_code(llmosa_algorithm):
+    llmosa_algorithm._uncovered_goals_for_targeting = MagicMock(return_value=[])
+
+    assert llmosa_algorithm._build_uncovered_code_prompt() is None

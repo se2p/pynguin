@@ -26,7 +26,10 @@ from pynguin.large_language_model.llmagent import (
     target_name,
 )
 from pynguin.large_language_model.parsing.deserializer import outermost_calls
-from pynguin.large_language_model.prompts.llmonlyiterationprompt import LLMOnlyIterationPrompt
+from pynguin.large_language_model.prompts.llmonlyiterationprompt import (
+    LLMOnlyIterationPrompt,
+    describe_coverage,
+)
 from pynguin.large_language_model.targets import goals_of_targets, source_range
 from pynguin.large_language_model.tracing import CallPurpose
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
@@ -280,19 +283,16 @@ class LLMOnlyAlgorithm(LLMOSAAlgorithm):
         Returns:
             The number and share of covered goals, and the coverage per metric.
         """
-        covered = len(self._archive.covered_goals)
-        total = self._number_of_goals
-        share = covered / total if total else 1.0
         suite = self.create_test_suite(self._archive.solutions)
         metrics = ", ".join(
             f"{_metric_name(function)} {suite.get_coverage_for(function):.0%}"
             for function in self._test_suite_coverage_functions
         )
         rounds = "round" if self._iterations == 1 else "rounds"
-        summary = (
-            f"After {self._iterations} {rounds}, {len(self._archive.solutions)} tests cover "
-            f"{covered} of {total} goals ({share:.0%})."
+        coverage = describe_coverage(
+            len(self._archive.solutions), len(self._archive.covered_goals), self._number_of_goals
         )
+        summary = f"After {self._iterations} {rounds}, {coverage}"
         return f"{summary} {metrics}." if metrics else summary
 
     def _failure_summary(self) -> str:
