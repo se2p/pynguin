@@ -64,12 +64,6 @@ def _no_live_api_key(monkeypatch):
     monkeypatch.setattr(llm_client_module, "set_api_key", lambda: None)
 
 
-@pytest.fixture(autouse=True)
-def _no_sleep(monkeypatch):
-    """Disable sleep in client.py."""
-    monkeypatch.setattr(client_mod.time, "sleep", lambda _seconds: None)
-
-
 @pytest.fixture
 def client():
     return LLMClient()
@@ -199,8 +193,6 @@ def test_generate_code_unexpected_error_returns_sentinel(client, mock_openai_cli
 
 
 def test_generate_code_retries_after_rate_limit(client, monkeypatch, mock_openai_client):
-    monkeypatch.setattr(llm_client_module.time, "sleep", lambda _seconds: None)
-
     class _FakeRateLimitError(Exception):
         pass
 
@@ -226,8 +218,6 @@ def test_generate_code_retries_after_rate_limit(client, monkeypatch, mock_openai
 
 
 def test_generate_code_exhausts_retries_on_api_error(client, monkeypatch, mock_openai_client):
-    monkeypatch.setattr(llm_client_module.time, "sleep", lambda _seconds: None)
-
     class _FakeApiError(Exception):
         pass
 
@@ -243,8 +233,6 @@ def test_generate_code_exhausts_retries_on_api_error(client, monkeypatch, mock_o
 
 
 def test_generate_code_exhausts_retries_on_rate_limit(client, monkeypatch, mock_openai_client):
-    monkeypatch.setattr(llm_client_module.time, "sleep", lambda _seconds: None)
-
     class _AlwaysRateLimitError(Exception):
         pass
 

@@ -273,7 +273,6 @@ def test_query_records_retries_and_timeout(agent, trace_dir, monkeypatch):
     import openai  # noqa: PLC0415
 
     monkeypatch.setattr(config.configuration.large_language_model, "max_retries", 2)
-    monkeypatch.setattr("pynguin.large_language_model.client.time.sleep", lambda _: None)
     agent.sdk.chat.completions.create.side_effect = openai.APITimeoutError(request=MagicMock())
 
     assert agent.query(_UserPrompt("hello")) is None
