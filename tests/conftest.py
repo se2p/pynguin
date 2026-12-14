@@ -48,21 +48,18 @@ def _make_statement(
 
 
 @pytest.fixture(autouse=True)
-def skip_llm_retry_back_off(request):
+def skip_llm_retry_back_off():
     """Retry failed LLM requests without waiting the real back-off.
 
     The back-off grows to minutes over the retries, so a test that lets a request
     fail would otherwise spend that time in a wait.  A test that needs the real
-    wait opts out with ``@pytest.mark.real_llm_back_off``.
+    wait patches the original method back in.
 
     This fixture patches with ``unittest.mock`` instead of ``monkeypatch``: an
     autouse fixture here that requests ``monkeypatch`` would set it up before the
     autouse fixtures of the test modules and so change the order in which their
     patches are undone.
     """
-    if request.node.get_closest_marker("real_llm_back_off") is not None:
-        yield
-        return
     from pynguin.large_language_model.client import OpenAIClient  # noqa: PLC0415
 
     def wait_before_retry(self, _seconds: float) -> bool:

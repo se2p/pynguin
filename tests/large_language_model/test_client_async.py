@@ -25,6 +25,11 @@ class _FakeSecret:
         return "test-key"
 
 
+# The originals, taken before the fixture in tests/conftest.py skips the back-off.
+_REAL_WAIT_BEFORE_RETRY = OpenAIClient._wait_before_retry
+_REAL_WAIT_BEFORE_RETRY_ASYNC = OpenAIClient._wait_before_retry_async
+
+
 def _make_client(monkeypatch) -> OpenAIClient:
     monkeypatch.setattr("pynguin.large_language_model.client.get_llm_url", lambda: None)
     monkeypatch.setattr("pynguin.large_language_model.client.openai.OpenAI", MagicMock)
@@ -241,8 +246,8 @@ def test_cancel_all_during_in_flight_send(monkeypatch):
     assert result is None
 
 
-@pytest.mark.real_llm_back_off
 def test_an_async_retry_waits_the_back_off(monkeypatch):
+    monkeypatch.setattr(OpenAIClient, "_wait_before_retry_async", _REAL_WAIT_BEFORE_RETRY_ASYNC)
     client = _make_client(monkeypatch)
     waits = []
     real_sleep = asyncio.sleep
@@ -262,8 +267,8 @@ def test_an_async_retry_waits_the_back_off(monkeypatch):
     assert waits == [12.5]
 
 
-@pytest.mark.real_llm_back_off
 def test_cancel_all_ends_the_wait_before_a_retry(monkeypatch):
+    monkeypatch.setattr(OpenAIClient, "_wait_before_retry", _REAL_WAIT_BEFORE_RETRY)
     client = _make_client(monkeypatch)
     monkeypatch.setattr(client, "_handle_retry_error", lambda **_kwargs: 60.0)
     failed = threading.Event()
