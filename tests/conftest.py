@@ -4,12 +4,13 @@
 #
 #  SPDX-License-Identifier: MIT
 #
+import asyncio
 import importlib
 import inspect
 import sys
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import libcst as cst
 import pytest
@@ -44,6 +45,34 @@ def _make_statement(
     """Build a libcst-backed Statement from a single line of source code."""
     node = cst.parse_module(code if code.endswith("\n") else code + "\n").body[0]
     return tc.Statement(node=node, bound_variable=bound_variable, bound_type=bound_type)
+
+
+@pytest.fixture(autouse=True)
+def skip_llm_retry_back_off():
+    """Retry failed LLM requests without waiting the real back-off.
+
+    The back-off grows to minutes over the retries, so a test that lets a request
+    fail would otherwise spend that time in a wait.  A test that needs the real
+    wait patches the original method back in.
+
+    This fixture patches with ``unittest.mock`` instead of ``monkeypatch``: an
+    autouse fixture here that requests ``monkeypatch`` would set it up before the
+    autouse fixtures of the test modules and so change the order in which their
+    patches are undone.
+    """
+    from pynguin.large_language_model.client import OpenAIClient  # noqa: PLC0415
+
+    def wait_before_retry(self, _seconds: float) -> bool:
+        return self._cancel_event.is_set()
+
+    async def wait_before_retry_async(_self, _seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    with (
+        patch.object(OpenAIClient, "_wait_before_retry", wait_before_retry),
+        patch.object(OpenAIClient, "_wait_before_retry_async", wait_before_retry_async),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)

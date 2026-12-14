@@ -88,7 +88,6 @@ def test_send_stops_retrying_once_the_budget_cannot_fit_another_attempt(monkeypa
     monkeypatch.setattr(config.configuration.large_language_model, "request_timeout", 30.0)
     # Room for the first attempt only: any retry needs backoff + another 30s.
     monkeypatch.setattr(config.configuration.large_language_model, "max_request_time", 30.0)
-    monkeypatch.setattr("pynguin.large_language_model.client.time.sleep", lambda _s: None)
 
     client = _make_client(monkeypatch)
     create = MagicMock(side_effect=_FakeTimeoutError("Request timed out."))
@@ -106,7 +105,6 @@ def test_send_exhausts_max_retries_when_the_budget_is_disabled(monkeypatch):
     monkeypatch.setattr(config.configuration.large_language_model, "max_retries", 3)
     monkeypatch.setattr(config.configuration.large_language_model, "request_timeout", 30.0)
     monkeypatch.setattr(config.configuration.large_language_model, "max_request_time", 0.0)
-    monkeypatch.setattr("pynguin.large_language_model.client.time.sleep", lambda _s: None)
 
     client = _make_client(monkeypatch)
     create = MagicMock(side_effect=_FakeTimeoutError("Request timed out."))
