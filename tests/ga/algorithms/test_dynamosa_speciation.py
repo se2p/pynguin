@@ -145,16 +145,34 @@ def _run_dynamosa(
     return algorithm, [chromosome.test_case.to_code() for chromosome in suite.test_case_chromosomes]
 
 
-_GRID = list(
-    itertools.product(
-        list(config.SpeciationMetric),  # metric
-        [1.0, 0.3],  # max species share
-        [False, True],  # restrict mating
-        [False, True],  # fitness sharing
-        [0, 2],  # min survivors
-        [0, 2],  # newborn protection
+# A covering array: every pair of values of any two options occurs in some row, so the
+# grid checks every two-way interaction in 6 searches instead of all 64 combinations.
+_GRID = [
+    (
+        list(config.SpeciationMetric)[metric],
+        [1.0, 0.3][share],  # max species share
+        bool(mating),  # restrict mating
+        bool(sharing),  # fitness sharing
+        [0, 2][min_survivors],
+        [0, 2][newborn],  # newborn protection
     )
-)
+    for metric, share, mating, sharing, min_survivors, newborn in (
+        (0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 1, 1),
+        (0, 1, 1, 1, 0, 0),
+        (1, 0, 1, 1, 0, 1),
+        (1, 1, 0, 1, 1, 0),
+        (1, 1, 1, 0, 1, 1),
+    )
+]
+
+
+def test_speciation_grid_covers_all_pairs_of_options():
+    options = list(zip(*_GRID, strict=True))
+    for first, second in itertools.combinations(options, 2):
+        pairs = set(zip(first, second, strict=True))
+        assert pairs == set(itertools.product(set(first), set(second)))
+    assert {row[0] for row in _GRID} == set(config.SpeciationMetric)
 
 
 @pytest.mark.parametrize(
