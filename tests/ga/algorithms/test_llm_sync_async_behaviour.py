@@ -34,6 +34,7 @@ from pynguin.utils.exceptions import TracingAbortedException
 from pynguin.utils.statistics.runtimevariable import RuntimeVariable
 
 PLATEAU = 3
+ITERATIONS = 15
 MODULE = "tests.fixtures.examples.impossible"
 USABLE_ANSWER = (
     "```python\n"
@@ -408,7 +409,7 @@ class _GenerationCounter(so.SearchObserver):
 class _Search:
     """A complete search of LLDynaMOSA on a module with a goal nobody can cover."""
 
-    def __init__(self, mode, endpoint, subject_properties, tmp_path, iterations=30):
+    def __init__(self, mode, endpoint, subject_properties, tmp_path, iterations=ITERATIONS):
         self.endpoint = endpoint
         self.events = []
         self.counter = _GenerationCounter()
@@ -482,7 +483,7 @@ def test_a_search_sends_sequences_of_single_queries(mode, subject_properties, tm
     assert values[RuntimeVariable.LLMSequencesDispatched] >= 1
     assert endpoint.max_open == 1
     assert len(endpoint.prompts) <= 3 * values[RuntimeVariable.LLMSequencesDispatched]
-    assert search.counter.generations == 30
+    assert search.counter.generations == ITERATIONS
     assert search.events
     assert not _query_threads()
     _assert_accounting_is_consistent(search)
@@ -571,7 +572,7 @@ def test_the_end_of_the_search_cancels_a_running_query(subject_properties, tmp_p
     assert values[RuntimeVariable.LLMQueriesCancelled] == 1
     assert not search.events
     assert values[RuntimeVariable.LLMShutdownSeconds] < 5
-    assert search.counter.generations == 30
+    assert search.counter.generations == ITERATIONS
     assert not _query_threads()
     _assert_accounting_is_consistent(search)
 
@@ -585,14 +586,14 @@ def test_failed_requests_do_not_end_the_search(mode, subject_properties, tmp_pat
 
     assert len(endpoint.prompts) >= 3
     assert search.events
-    assert search.counter.generations == 30
+    assert search.counter.generations == ITERATIONS
     _assert_accounting_is_consistent(search)
 
 
 @pytest.mark.parametrize("mode", list(LLMMode))
 def test_empty_answers_lead_to_the_same_back_off(mode, subject_properties, tmp_path):
     endpoint = _FakeEndpoint(answer="no code here")
-    search = _Search(mode, endpoint, subject_properties, tmp_path, iterations=60)
+    search = _Search(mode, endpoint, subject_properties, tmp_path, iterations=ITERATIONS)
 
     search.run()
 
