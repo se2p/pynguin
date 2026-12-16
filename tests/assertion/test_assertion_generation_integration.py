@@ -468,6 +468,11 @@ def test_mutation_analysis_integration_full(  # noqa: PLR0917
     subject_properties: SubjectProperties,
 ):
     config.configuration.module_name = module
+    if not timeout:
+        # Without a mutant that is meant to time out, give each execution the
+        # maximum time, so that a busy machine does not turn a kill into a timeout.
+        stopping = config.configuration.stopping
+        stopping.test_execution_time_per_statement = stopping.maximum_test_execution_timeout
     alias = get_module_alias(module)
     with install_import_hook(module, subject_properties):
         with subject_properties.instrumentation_tracer:

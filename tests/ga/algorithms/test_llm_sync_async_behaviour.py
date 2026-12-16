@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -382,6 +383,7 @@ class _GenerationCounter(so.SearchObserver):
     def __init__(self):
         self.condition = threading.Condition()
         self.generations = 0
+        self.settle = None
 
     def before_search_start(self, start_time_ns):
         pass
@@ -390,6 +392,8 @@ class _GenerationCounter(so.SearchObserver):
         pass
 
     def after_search_iteration(self, best):
+        if self.settle is not None:
+            self.settle()
         with self.condition:
             self.generations += 1
             self.condition.notify_all()
@@ -409,8 +413,11 @@ class _GenerationCounter(so.SearchObserver):
 class _Search:
     """A complete search of LLDynaMOSA on a module with a goal nobody can cover."""
 
-    def __init__(self, mode, endpoint, subject_properties, tmp_path, iterations=ITERATIONS):
+    def __init__(
+        self, mode, endpoint, subject_properties, tmp_path, *, iterations=ITERATIONS, settle=True
+    ):
         self.endpoint = endpoint
+        self._settle = settle
         self.events = []
         self.counter = _GenerationCounter()
         configuration = config.configuration
@@ -439,6 +446,8 @@ class _Search:
                 TestCaseExecutor(self._subject_properties), generate_test_cluster(MODULE)
             ).get_search_algorithm()
             self.algorithm = algorithm
+            if self._settle:
+                self.counter.settle = self._wait_for_the_running_query
             algorithm.add_search_observer(self.counter)
             client = algorithm.model.client
             client._client = SimpleNamespace(
@@ -453,6 +462,16 @@ class _Search:
 
             algorithm._integrate_llm_chromosomes = recorded_integrate
             return algorithm.generate_tests()
+
+    def _wait_for_the_running_query(self):
+        # In ASYNC mode the answer of a running query arrives at a time that depends
+        # on the scheduling of the worker thread, so a slow machine can end the search
+        # before an answer is integrated.  Each generation therefore waits until the
+        # endpoint has answered; the search itself still only polls for the result.
+        strategy = self.algorithm._llm_query_strategy
+        deadline = time.monotonic() + 30
+        while strategy.is_in_progress() and time.monotonic() < deadline:
+            time.sleep(0.001)
 
     @property
     def values(self):
@@ -529,7 +548,9 @@ def test_the_search_blocks_in_sync_mode(subject_properties, tmp_path):
 def test_the_search_continues_in_async_mode(subject_properties, tmp_path):
     further_generations = []
     endpoint = _FakeEndpoint()
-    search = _Search(LLMMode.ASYNC, endpoint, subject_properties, tmp_path, iterations=60)
+    search = _Search(
+        LLMMode.ASYNC, endpoint, subject_properties, tmp_path, iterations=60, settle=False
+    )
     endpoint._before_answer = lambda _: further_generations.append(
         search.counter.wait_for_further(4, endpoint)
     )
@@ -561,7 +582,7 @@ def test_both_modes_send_the_same_first_sequence(subject_properties, tmp_path):
 
 def test_the_end_of_the_search_cancels_a_running_query(subject_properties, tmp_path):
     endpoint = _FakeEndpoint(before_answer=lambda _: endpoint.closed.wait(30))
-    search = _Search(LLMMode.ASYNC, endpoint, subject_properties, tmp_path)
+    search = _Search(LLMMode.ASYNC, endpoint, subject_properties, tmp_path, settle=False)
 
     search.run()
 
