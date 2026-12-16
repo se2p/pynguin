@@ -483,6 +483,12 @@ def test_mutation_analysis_integration_full(  # noqa: PLR0917
         gen = ag.MutationAnalysisAssertionGenerator(
             TestCaseExecutor(subject_properties), controller, testing=True
         )
+        if not timeout:
+            # Without a mutant that is meant to time out, give each execution on a
+            # mutant the maximum time, so that a busy machine does not turn a kill
+            # into a timeout.
+            executor = gen._mutation_executor
+            executor._test_execution_time_per_statement = executor._maximum_test_execution_timeout
         suite.accept(gen)
 
         summary = gen._testing_mutation_summary
