@@ -95,6 +95,24 @@ def test_check_c_modules_pure_python():
     assert len(detected) == 0
 
 
+def test_check_c_modules_reads_the_source_if_probing_a_member_fails():
+    """Verify an error while probing a member falls back to reading its source."""
+
+    class Probe:
+        pass
+
+    mod = types.ModuleType("probe_module")
+    mod.__file__ = "/path/to/probe_module.py"
+    mod.Probe = Probe  # type: ignore[attr-defined]
+    with (
+        patch.object(pm, "_is_known_pure_python_element", side_effect=RuntimeError("lazy")),
+        patch.object(pm.inspect, "getsource", return_value="class Probe: ...") as getsource,
+    ):
+        detected = pm.__check_c_modules(module=mod)
+    assert len(detected) == 0
+    getsource.assert_called_once_with(Probe)
+
+
 def test_check_c_modules_does_not_read_the_source_of_python_members():
     """Verify members with Python code or defined by the module skip reading the source."""
 

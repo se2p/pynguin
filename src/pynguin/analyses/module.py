@@ -2389,6 +2389,24 @@ def _is_known_pure_python_element(element: Any, module: ModuleType) -> bool:
     return bool(module_file) and Path(module_file).suffix not in {".so", ".pyd", ".dylib"}
 
 
+def _is_known_pure_python_element_safely(element: Any, module: ModuleType) -> bool:
+    """Like ``_is_known_pure_python_element``, but False if probing the element fails.
+
+    Probing attributes can run arbitrary code, e.g., of lazy objects or metaclasses.
+
+    Args:
+        element: The member to inspect
+        module: The enclosing module
+
+    Returns:
+        True if the element is known to be pure Python, False otherwise or on errors
+    """
+    try:
+        return _is_known_pure_python_element(element, module)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_pure_python_element(element: Any, module: ModuleType, error: Exception) -> bool:
     """Check if an element is pure Python despite inspect.getsource failing.
 
@@ -2581,9 +2599,9 @@ def __check_c_modules(
     # iteration" while iterating the live ``__dict__``.
     for element in list(vars(module).values()):
         if callable(element) or inspect.isclass(element):
-            if _is_known_pure_python_element(element, module):
-                # Checked before reading the source, which parses the whole file
-                # for every class before Python 3.13.
+            # Checked before reading the source, which parses the whole file for
+            # every class before Python 3.13.
+            if _is_known_pure_python_element_safely(element, module):
                 continue
             try:
                 inspect.getsource(element)
