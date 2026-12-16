@@ -95,6 +95,26 @@ def test_check_c_modules_pure_python():
     assert len(detected) == 0
 
 
+def test_check_c_modules_does_not_read_the_source_of_python_members():
+    """Verify members with Python code or defined by the module skip reading the source."""
+
+    class WithoutMethods:
+        pass
+
+    def function():
+        pass
+
+    mod = types.ModuleType("pure_module")
+    mod.__file__ = "/path/to/pure_module.py"
+    mod.WithoutMethods = WithoutMethods  # type: ignore[attr-defined]
+    mod.function = function  # type: ignore[attr-defined]
+    mod.ExceptionSubclass = type("ExceptionSubclass", (ValueError,), {})  # type: ignore[attr-defined]
+    with patch.object(pm.inspect, "getsource", side_effect=AssertionError) as getsource:
+        detected = pm.__check_c_modules(module=mod)
+    assert len(detected) == 0
+    getsource.assert_not_called()
+
+
 def test_check_c_modules_with_builtin_routine():
     """Verify check_c_modules detects modules with non-whitelisted C routines."""
     pytest.importorskip("numpy")
