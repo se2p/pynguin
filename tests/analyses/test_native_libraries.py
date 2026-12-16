@@ -95,6 +95,82 @@ def test_check_c_modules_pure_python():
     assert len(detected) == 0
 
 
+def test_check_c_modules_reads_the_source_if_probing_a_member_fails():
+    """Verify an error while probing a member falls back to reading its source."""
+
+    class Probe:
+        pass
+
+    mod = types.ModuleType("probe_module")
+    mod.__file__ = "/path/to/probe_module.py"
+    mod.Probe = Probe  # type: ignore[attr-defined]
+    with (
+        patch.object(pm, "_is_known_pure_python_element", side_effect=RuntimeError("lazy")),
+        patch.object(pm.inspect, "getsource", return_value="class Probe: ...") as getsource,
+    ):
+        detected = pm.__check_c_modules(module=mod)
+    assert len(detected) == 0
+    getsource.assert_called_once_with(Probe)
+
+
+def test_check_c_modules_survives_failing_probes_without_source():
+    """Verify a member whose probing fails and that has no source does not crash."""
+
+    class Probe:
+        pass
+
+    mod = types.ModuleType("probe_module")
+    mod.__file__ = "/path/to/probe_module.py"
+    mod.Probe = Probe  # type: ignore[attr-defined]
+    with (
+        patch.object(pm, "_is_known_pure_python_element", side_effect=RuntimeError("lazy")),
+        patch.object(pm.inspect, "getsource", side_effect=OSError("no source")),
+    ):
+        pm.__check_c_modules(module=mod)
+
+
+def test_check_c_modules_does_not_run_the_module_getattr_for_an_alias():
+    """Verify the check for an aliased class does not run a module ``__getattr__``."""
+
+    class Impl:
+        pass
+
+    looked_up = []
+
+    def module_getattr(name):
+        looked_up.append(name)
+        raise AttributeError(name)
+
+    mod = types.ModuleType("lazy_module")
+    mod.__file__ = "/path/to/lazy_module.py"
+    mod.Public = Impl  # type: ignore[attr-defined]
+    mod.__getattr__ = module_getattr  # type: ignore[method-assign]
+    with patch.object(pm.inspect, "getsource", return_value="class Impl: ..."):
+        detected = pm.__check_c_modules(module=mod)
+    assert len(detected) == 0
+    assert looked_up == []
+
+
+def test_check_c_modules_does_not_read_the_source_of_python_members():
+    """Verify members with Python code or defined by the module skip reading the source."""
+
+    class WithoutMethods:
+        pass
+
+    def function():
+        pass
+
+    mod = types.ModuleType("pure_module")
+    mod.__file__ = "/path/to/pure_module.py"
+    mod.WithoutMethods = WithoutMethods  # type: ignore[attr-defined]
+    mod.function = function  # type: ignore[attr-defined]
+    mod.ExceptionSubclass = type("ExceptionSubclass", (ValueError,), {})  # type: ignore[attr-defined]
+    with patch.object(pm.inspect, "getsource", side_effect=AssertionError) as getsource:
+        detected = pm.__check_c_modules(module=mod)
+    assert len(detected) == 0
+    getsource.assert_not_called()
+
+
 def test_check_c_modules_with_builtin_routine():
     """Verify check_c_modules detects modules with non-whitelisted C routines."""
     pytest.importorskip("numpy")
