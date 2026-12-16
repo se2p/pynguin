@@ -113,6 +113,28 @@ def test_check_c_modules_reads_the_source_if_probing_a_member_fails():
     getsource.assert_called_once_with(Probe)
 
 
+def test_check_c_modules_does_not_run_the_module_getattr_for_an_alias():
+    """Verify the check for an aliased class does not run a module ``__getattr__``."""
+
+    class Impl:
+        pass
+
+    looked_up = []
+
+    def module_getattr(name):
+        looked_up.append(name)
+        raise AttributeError(name)
+
+    mod = types.ModuleType("lazy_module")
+    mod.__file__ = "/path/to/lazy_module.py"
+    mod.Public = Impl  # type: ignore[attr-defined]
+    mod.__getattr__ = module_getattr  # type: ignore[method-assign]
+    with patch.object(pm.inspect, "getsource", return_value="class Impl: ..."):
+        detected = pm.__check_c_modules(module=mod)
+    assert len(detected) == 0
+    assert looked_up == []
+
+
 def test_check_c_modules_does_not_read_the_source_of_python_members():
     """Verify members with Python code or defined by the module skip reading the source."""
 
