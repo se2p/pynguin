@@ -2364,6 +2364,31 @@ def _class_has_python_code(cls: type) -> bool:
     return False
 
 
+def _is_known_pure_python_element(element: Any, module: ModuleType) -> bool:
+    """Check if an element is pure Python without reading its source.
+
+    Args:
+        element: The member to inspect
+        module: The enclosing module
+
+    Returns:
+        True if the element is a Python function, a class with a Python method, or a
+        heap type that the Python source module of ``module`` defines
+    """
+    if isinstance(getattr(element, "__code__", None), types.CodeType):
+        return True
+    if not inspect.isclass(element):
+        return False
+    if _class_has_python_code(element):
+        return True
+    if not getattr(element, "__flags__", 0) & (1 << 9):
+        return False
+    if getattr(module, getattr(element, "__name__", ""), None) is not element:
+        return False
+    module_file = getattr(module, "__file__", "")
+    return bool(module_file) and Path(module_file).suffix not in {".so", ".pyd", ".dylib"}
+
+
 def _is_pure_python_element(element: Any, module: ModuleType, error: Exception) -> bool:
     """Check if an element is pure Python despite inspect.getsource failing.
 
@@ -2375,19 +2400,16 @@ def _is_pure_python_element(element: Any, module: ModuleType, error: Exception) 
     Returns:
         True if the element is known to be pure Python, False otherwise
     """
-    if isinstance(getattr(element, "__code__", None), types.CodeType):
+    if _is_known_pure_python_element(element, module):
         return True
     if not inspect.isclass(element):
         return False
-    if _class_has_python_code(element):
+    if (
+        bool(getattr(element, "__flags__", 0) & (1 << 9))
+        and isinstance(error, OSError)
+        and "could not find class definition" in str(error)
+    ):
         return True
-    if bool(getattr(element, "__flags__", 0) & (1 << 9)):
-        if getattr(module, getattr(element, "__name__", ""), None) is element:
-            module_file = getattr(module, "__file__", "")
-            if module_file and Path(module_file).suffix not in {".so", ".pyd", ".dylib"}:
-                return True
-        if isinstance(error, OSError) and "could not find class definition" in str(error):
-            return True
     class_file = _get_class_defining_file(element)
     return bool(class_file and _is_same_file(class_file, getattr(module, "__file__", None)))
 
@@ -2559,6 +2581,10 @@ def __check_c_modules(
     # iteration" while iterating the live ``__dict__``.
     for element in list(vars(module).values()):
         if callable(element) or inspect.isclass(element):
+            if _is_known_pure_python_element(element, module):
+                # Checked before reading the source, which parses the whole file
+                # for every class before Python 3.13.
+                continue
             try:
                 inspect.getsource(element)
                 # Source is available => likely pure Python.
