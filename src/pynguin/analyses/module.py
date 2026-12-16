@@ -2381,25 +2381,10 @@ def _is_known_pure_python_element(element: Any, module: ModuleType) -> bool:
         return False
     if _class_has_python_code(element):
         return True
+    if not getattr(element, "__flags__", 0) & (1 << 9):
+        return False
     # Looked up in the module's namespace, so that a module ``__getattr__`` never runs.
-    return _is_heap_type_of_python_module(
-        element, module, vars(module).get(getattr(element, "__name__", ""))
-    )
-
-
-def _is_heap_type_of_python_module(element: type, module: ModuleType, bound: Any) -> bool:
-    """Check if a heap type is bound under its name in a Python source module.
-
-    Args:
-        element: The class to inspect
-        module: The enclosing module
-        bound: The object that the module binds to the class's name
-
-    Returns:
-        True if the class is a heap type, ``bound`` is the class, and the module is
-        no binary extension
-    """
-    if not getattr(element, "__flags__", 0) & (1 << 9) or bound is not element:
+    if vars(module).get(getattr(element, "__name__", "")) is not element:
         return False
     module_file = getattr(module, "__file__", "")
     return bool(module_file) and Path(module_file).suffix not in {".so", ".pyd", ".dylib"}
@@ -2434,14 +2419,10 @@ def _is_pure_python_element(element: Any, module: ModuleType, error: Exception) 
     Returns:
         True if the element is known to be pure Python, False otherwise
     """
-    if _is_known_pure_python_element(element, module):
+    if _is_known_pure_python_element_safely(element, module):
         return True
     if not inspect.isclass(element):
         return False
-    if _is_heap_type_of_python_module(
-        element, module, getattr(module, getattr(element, "__name__", ""), None)
-    ):
-        return True
     if (
         bool(getattr(element, "__flags__", 0) & (1 << 9))
         and isinstance(error, OSError)

@@ -113,6 +113,22 @@ def test_check_c_modules_reads_the_source_if_probing_a_member_fails():
     getsource.assert_called_once_with(Probe)
 
 
+def test_check_c_modules_survives_failing_probes_without_source():
+    """Verify a member whose probing fails and that has no source does not crash."""
+
+    class Probe:
+        pass
+
+    mod = types.ModuleType("probe_module")
+    mod.__file__ = "/path/to/probe_module.py"
+    mod.Probe = Probe  # type: ignore[attr-defined]
+    with (
+        patch.object(pm, "_is_known_pure_python_element", side_effect=RuntimeError("lazy")),
+        patch.object(pm.inspect, "getsource", side_effect=OSError("no source")),
+    ):
+        pm.__check_c_modules(module=mod)
+
+
 def test_check_c_modules_does_not_run_the_module_getattr_for_an_alias():
     """Verify the check for an aliased class does not run a module ``__getattr__``."""
 
