@@ -102,6 +102,7 @@ combine-coverage:
     - schedules
   stage: test
   before_script:
+    - date +%s > .nightly-start
     - python --version
     - pip install poetry
     - poetry config virtualenvs.in-project true
@@ -109,17 +110,16 @@ combine-coverage:
     - poetry add --group dev pytest-random-order
   variables:
     NIGHTLY_RUNS: 10
-    # Seconds since the job started after which no further run starts, so that a
-    # slow runner does fewer runs instead of hitting the 1h job timeout.  Leaves
-    # room for the artifact upload.
-    NIGHTLY_TIME_BUDGET: 3300
+    # No further run starts once this many seconds have passed since the setup
+    # began, so that a slow runner does fewer runs instead of hitting the 1h job
+    # timeout.  A run takes 4.5 to 7.5 minutes, so the last one ends well before.
+    NIGHTLY_START_DEADLINE: 2700
   script: |
-    job_start=$(date -d "${CI_JOB_STARTED_AT}" +%s 2>/dev/null || date +%s)
-    longest=0
+    job_start=$(cat .nightly-start)
     for ((i=1; i<=NIGHTLY_RUNS; i++)); do
       used=$(( $(date +%s) - job_start ))
-      if (( i > 1 && used + longest > NIGHTLY_TIME_BUDGET )); then
-        echo "=== stopping after $((i - 1)) of ${NIGHTLY_RUNS} runs: ${used}s used, the longest run took ${longest}s, the budget is ${NIGHTLY_TIME_BUDGET}s ==="
+      if (( i > 1 && used >= NIGHTLY_START_DEADLINE )); then
+        echo "=== stopping after $((i - 1)) of ${NIGHTLY_RUNS} runs: ${used}s passed, no run starts after ${NIGHTLY_START_DEADLINE}s ==="
         break
       fi
       SECONDS=0
@@ -130,7 +130,6 @@ combine-coverage:
         --cov-report=term-missing
       mv .coverage ".coverage.${PYTHON_VERSION}.${i}"
       elapsed=$SECONDS
-      if (( elapsed > longest )); then longest=$elapsed; fi
       echo "=== required ${elapsed} seconds for run ${i} ===\n\n"
     done
   artifacts:
