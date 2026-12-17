@@ -107,8 +107,21 @@ combine-coverage:
     - poetry config virtualenvs.in-project true
     - poetry install --extras "openai numpy fandango-faker"
     - poetry add --group dev pytest-random-order
+  variables:
+    NIGHTLY_RUNS: 10
+    # Seconds since the job started after which no further run starts, so that a
+    # slow runner does fewer runs instead of hitting the 1h job timeout.  Leaves
+    # room for the artifact upload.
+    NIGHTLY_TIME_BUDGET: 3300
   script: |
-    for ((i=1; i<=10; i++)); do
+    job_start=$(date -d "${CI_JOB_STARTED_AT}" +%s 2>/dev/null || date +%s)
+    longest=0
+    for ((i=1; i<=NIGHTLY_RUNS; i++)); do
+      used=$(( $(date +%s) - job_start ))
+      if (( i > 1 && used + longest > NIGHTLY_TIME_BUDGET )); then
+        echo "=== stopping after $((i - 1)) of ${NIGHTLY_RUNS} runs: ${used}s used, the longest run took ${longest}s, the budget is ${NIGHTLY_TIME_BUDGET}s ==="
+        break
+      fi
       SECONDS=0
       echo "test run ${i}\n"
       XDG_CACHE_HOME="${CI_PROJECT_DIR}/.cache" \
@@ -117,6 +130,7 @@ combine-coverage:
         --cov-report=term-missing
       mv .coverage ".coverage.${PYTHON_VERSION}.${i}"
       elapsed=$SECONDS
+      if (( elapsed > longest )); then longest=$elapsed; fi
       echo "=== required ${elapsed} seconds for run ${i} ===\n\n"
     done
   artifacts:
