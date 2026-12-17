@@ -102,13 +102,29 @@ combine-coverage:
     - schedules
   stage: test
   before_script:
+    - date +%s > .nightly-start
     - python --version
     - pip install poetry
     - poetry config virtualenvs.in-project true
     - poetry install --extras "openai numpy fandango-faker"
     - poetry add --group dev pytest-random-order
+  variables:
+    NIGHTLY_RUNS: 10
+    # No further run starts once this many seconds have passed since the setup
+    # began, so that a slow runner does fewer runs instead of hitting the 1h job
+    # timeout.  The job spends about 15s outside the script (cache, artifacts).
+    NIGHTLY_START_DEADLINE: 2700
+    # Nor does one start if it would end after this, judged by the longest run so far.
+    NIGHTLY_END_DEADLINE: 3300
   script: |
-    for ((i=1; i<=10; i++)); do
+    job_start=$(cat .nightly-start)
+    longest=0
+    for ((i=1; i<=NIGHTLY_RUNS; i++)); do
+      used=$(( $(date +%s) - job_start ))
+      if (( i > 1 && (used >= NIGHTLY_START_DEADLINE || used + longest > NIGHTLY_END_DEADLINE) )); then
+        echo "=== stopping after $((i - 1)) of ${NIGHTLY_RUNS} runs: ${used}s passed, the longest run took ${longest}s ==="
+        break
+      fi
       SECONDS=0
       echo "test run ${i}\n"
       XDG_CACHE_HOME="${CI_PROJECT_DIR}/.cache" \
@@ -117,6 +133,7 @@ combine-coverage:
         --cov-report=term-missing
       mv .coverage ".coverage.${PYTHON_VERSION}.${i}"
       elapsed=$SECONDS
+      if (( elapsed > longest )); then longest=$elapsed; fi
       echo "=== required ${elapsed} seconds for run ${i} ===\n\n"
     done
   artifacts:
