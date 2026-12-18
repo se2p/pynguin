@@ -110,14 +110,22 @@ combine-coverage:
     - poetry add --group dev pytest-random-order
   variables:
     NIGHTLY_RUNS: 10
-    # No further run starts once this many seconds have passed since the setup
-    # began, so that a slow runner does fewer runs instead of hitting the 1h job
-    # timeout.  The job spends about 15s outside the script (cache, artifacts).
+    # No further run starts once this many seconds have passed since the job
+    # started, so that a slow runner does fewer runs instead of hitting the 1h job
+    # timeout.
     NIGHTLY_START_DEADLINE: 2700
     # Nor does one start if it would end after this, judged by the longest run so far.
     NIGHTLY_END_DEADLINE: 3300
   script: |
+    # The job timeout counts from the job's start, and the checkout and cache
+    # restore before the script can take minutes on a busy runner, so take the
+    # job's start time from GitLab if it is earlier than the setup's.
     job_start=$(cat .nightly-start)
+    if [[ -n "${CI_JOB_STARTED_AT:-}" ]] && started=$(date -d "${CI_JOB_STARTED_AT}" +%s 2>/dev/null) \
+        && (( started < job_start )); then
+      job_start=$started
+    fi
+    echo "=== $(( $(date +%s) - job_start ))s passed before the first run ==="
     longest=0
     for ((i=1; i<=NIGHTLY_RUNS; i++)); do
       used=$(( $(date +%s) - job_start ))
