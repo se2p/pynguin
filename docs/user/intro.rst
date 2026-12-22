@@ -230,6 +230,10 @@ Theses on Pynguin
 
 This is an (incomplete) list of theses done on Pynguin.
 
+* A. Akbar: **Island-Model Parallelism with Asynchronous LLM Guidance for Python Test Generation**. Master's Thesis. University of Passau, 2026.
+
+  Added island-model parallel DynaMOSA with asynchronous LLM-guided stall recovery.
+
 * H. Lippl: **LLM-Based Generator Sequence Templates for Search-Based Unit Test Generation**.
   Bachelor's Thesis. University of Passau, 2026.
 

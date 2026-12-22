@@ -131,6 +131,7 @@ Maintainer: [Lukas Krodinger](https://github.com/LuKrO2011)
 Former Maintainer: [Stephan Lukasczyk](https://codeberg.org/stephanlukasczyk)
 
 Contributors:
+- [Ali Akbar](https://github.com/AliAkbarBaloch)
 - [Hannah Lippl](https://github.com/hannah-lippl)
 - [Konstantinos Kitsios](https://github.com/kitsiosk)
 - [Yaren Durgun](https://github.com/YarenDurgun)
