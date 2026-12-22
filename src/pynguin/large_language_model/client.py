@@ -95,28 +95,45 @@ def _retry_fits_in_budget(
     return elapsed + wait + timeout <= budget
 
 
-def _interrupt_open_requests(client: openai.OpenAI) -> None:
+class _RequestCancelledError(Exception):
+    """Raised when ``cancel_all`` ended the wait for a request's answer."""
+
+
+def _interrupt_open_requests(client: openai.OpenAI, *, requests_in_flight: int = 0) -> None:
     """Shuts down the sockets of a client's open connections.
 
-    Closing the client alone does not wake a thread that waits for an answer: it keeps
-    waiting until the server answers or the request times out. Shutting its socket down
-    makes the request fail at once. httpx has no public access to the socket, so that a
-    changed internal structure only means that the request is not interrupted.
+    A request that ``cancel_all`` abandoned keeps its thread and connection until the server
+    answers or the request times out. Shutting its socket down ends it at once. This is only
+    cleanup: ``send`` does not wait for it, because some systems (macOS) do not reliably wake
+    a thread that is already blocked reading the socket. httpx has no public access to the
+    socket, so that a changed internal structure only means that the request runs on.
 
     Args:
         client: The client whose requests are interrupted.
+        requests_in_flight: The number of requests that were waiting for an answer; if
+            there were any and no socket could be shut down, a warning is logged.
     """
     try:
         connections = list(client._client._transport._pool.connections)  # type: ignore[attr-defined]  # noqa: SLF001
     except Exception:  # noqa: BLE001
         _logger.debug("Could not access the client's connections.", exc_info=True)
-        return
+        connections = []
+    interrupted = 0
     for connection in connections:
         try:
             stream = connection._connection._network_stream  # noqa: SLF001
             stream.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+            interrupted += 1
         except Exception:  # noqa: BLE001, PERF203
+            # Idle connections that the server already closed fail here too (ENOTCONN on
+            # macOS), so a single failure is no reason to warn.
             _logger.debug("Could not interrupt an open request.", exc_info=True)
+    if requests_in_flight > 0 and interrupted == 0:
+        _logger.warning(
+            "Could not shut down the connection of %d cancelled LLM request(s); they "
+            "keep running in the background until they end or time out.",
+            requests_in_flight,
+        )
 
 
 def extract_python_code(text: str | None) -> str:
@@ -353,6 +370,9 @@ class OpenAIClient(LLMClient):
         self._calls_with_no_python_code = 0
         self._is_cancelled = False
         self._cancel_event = threading.Event()
+        # One event per synchronous request waiting for its answer; ``cancel_all`` sets
+        # them so that ``send`` stops waiting at once.
+        self._requests_in_flight: set[threading.Event] = set()
         self._logical_queries = 0
         self._endpoint_requests = 0
         self._cache_hits = 0
@@ -615,6 +635,50 @@ class OpenAIClient(LLMClient):
         """
         return self._cancel_event.wait(seconds)
 
+    def _create_unless_cancelled(self, kwargs: dict[str, Any]) -> Any:
+        """Sends one synchronous request and waits for its answer or ``cancel_all``.
+
+        The request runs on a daemon thread, so that ``cancel_all`` ends the wait
+        without having to wake a thread blocked in a socket read. A cancelled
+        request is abandoned: it ends when ``cancel_all`` shuts its connection down,
+        or when it times out.
+
+        Args:
+            kwargs: The arguments of ``chat.completions.create``.
+
+        Returns:
+            The response.
+
+        Raises:
+            _RequestCancelledError: If ``cancel_all`` was called before the answer came.
+        """
+        finished = threading.Event()
+        with self._lock:
+            if self._is_cancelled:
+                raise _RequestCancelledError
+            self._requests_in_flight.add(finished)
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                outcome["response"] = self._client.chat.completions.create(**kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                outcome["error"] = exc
+            finally:
+                finished.set()
+
+        try:
+            threading.Thread(target=run, name="PynguinLLMRequest", daemon=True).start()
+            finished.wait()
+        finally:
+            with self._lock:
+                self._requests_in_flight.discard(finished)
+        if "error" in outcome:
+            raise outcome["error"]
+        if "response" not in outcome:
+            raise _RequestCancelledError
+        return outcome["response"]
+
     async def _wait_before_retry_async(self, seconds: float) -> None:
         """Waits the back-off before the next attempt of an asynchronous request.
 
@@ -676,11 +740,11 @@ class OpenAIClient(LLMClient):
                 kwargs = self._build_request_kwargs(request, temperature, timeout, seed)
                 with self._lock:
                     self._endpoint_requests += 1
-                response = self._client.chat.completions.create(**kwargs)
+                response = self._create_unless_cancelled(kwargs)
                 elapsed = time.perf_counter() - start_time
                 return self._record_response(request, response, elapsed, usage)
             except Exception as exc:  # noqa: BLE001
-                if self._is_cancelled:
+                if self._is_cancelled or isinstance(exc, _RequestCancelledError):
                     return None
                 elapsed = time.perf_counter() - start_time
                 with self._lock:
@@ -816,9 +880,12 @@ class OpenAIClient(LLMClient):
         """Forcefully cancel all in-flight requests and close client connections."""
         with self._lock:
             self._is_cancelled = True
+            requests_in_flight = list(self._requests_in_flight)
         self._cancel_event.set()
+        for finished in requests_in_flight:
+            finished.set()
         if hasattr(self, "_client") and self._client is not None:
-            _interrupt_open_requests(self._client)
+            _interrupt_open_requests(self._client, requests_in_flight=len(requests_in_flight))
             try:
                 self._client.close()
             except Exception:

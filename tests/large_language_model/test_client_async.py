@@ -338,3 +338,93 @@ def test_cancel_all_interrupts_a_request_that_waits_for_its_answer(monkeypatch):
 )
 def test_interrupting_requests_tolerates_an_unknown_client_structure(client):
     client_module._interrupt_open_requests(client)
+
+
+def test_cancel_all_ends_the_wait_even_if_the_request_is_not_woken(monkeypatch):
+    # Simulates an OS that does not wake a thread blocked reading the socket (macOS).
+    client = _make_client(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_create(**_kwargs):
+        started.set()
+        release.wait(timeout=30.0)
+        return _make_response("too late")
+
+    client._client.chat.completions.create = MagicMock(side_effect=blocking_create)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(client.send(_request())))
+    try:
+        thread.start()
+        assert started.wait(timeout=5.0)
+
+        client.cancel_all()
+        thread.join(timeout=5.0)
+
+        assert not thread.is_alive()
+        assert results == [None]
+        assert client._requests_in_flight == set()
+    finally:
+        release.set()
+
+
+def test_send_does_not_start_a_request_after_cancel_all(monkeypatch):
+    client = _make_client(monkeypatch)
+    client.cancel_all()
+
+    with pytest.raises(client_module._RequestCancelledError):
+        client._create_unless_cancelled({})
+
+    client._client.chat.completions.create.assert_not_called()
+
+
+def test_send_returns_the_answer_of_the_request_thread(monkeypatch):
+    client = _make_client(monkeypatch)
+    client._client.chat.completions.create = MagicMock(return_value=_make_response("ok"))
+
+    assert client.send(_request()) == "ok"
+    assert client._requests_in_flight == set()
+
+
+def test_send_retries_an_error_raised_in_the_request_thread(monkeypatch):
+    monkeypatch.setattr(config.configuration.large_language_model, "max_retries", 2)
+    client = _make_client(monkeypatch)
+    client._client.chat.completions.create = MagicMock(
+        side_effect=[
+            client_module.openai.APIConnectionError(request=MagicMock()),
+            _make_response("ok"),
+        ]
+    )
+
+    assert client.send(_request()) == "ok"
+    assert client._client.chat.completions.create.call_count == 2
+
+
+def test_interrupting_requests_warns_if_no_socket_of_a_waiting_request_closes(caplog):
+    with caplog.at_level("WARNING", logger=client_module.__name__):
+        client_module._interrupt_open_requests(SimpleNamespace(), requests_in_flight=1)
+
+    assert "Could not shut down the connection of 1 cancelled LLM request" in caplog.text
+
+
+def test_interrupting_requests_does_not_warn_without_waiting_requests(caplog):
+    with caplog.at_level("WARNING", logger=client_module.__name__):
+        client_module._interrupt_open_requests(SimpleNamespace())
+
+    assert not caplog.records
+
+
+def test_interrupting_requests_does_not_warn_if_a_socket_was_shut_down(caplog):
+    sock = MagicMock()
+    stream = SimpleNamespace(get_extra_info=lambda _name: sock)
+    connection = SimpleNamespace(_connection=SimpleNamespace(_network_stream=stream))
+    client = SimpleNamespace(
+        _client=SimpleNamespace(
+            _transport=SimpleNamespace(_pool=SimpleNamespace(connections=[object(), connection]))
+        )
+    )
+    with caplog.at_level("WARNING", logger=client_module.__name__):
+        client_module._interrupt_open_requests(client, requests_in_flight=1)
+
+    sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    assert not caplog.records
